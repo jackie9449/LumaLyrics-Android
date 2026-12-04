@@ -2,6 +2,16 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-04 · 移植悬浮歌词与批量获取核心功能至 Android（.NET for Android）
+
+- **共享基础设施扩展**：在 `LibraryPrefetcher` 新增 `RunAsync(LibrarySnapshot, CancellationToken, int?)` 重载（与原有 `Library.musicdb` 路径入口共享 `RunCoreAsync` 锁、暂停、去重、两阶段查词与限流退避逻辑），并在 `LibraryTests` 补充对应单测；在 `PersonalLibraryArchive.EnsureOutsideSoftware` 为 Android（`OperatingSystem.IsAndroid()`）放行应用沙盒 `FilesDir` 数据目录，不影响非 Android 平台原有边界校验。
+- **新增 `src/LumaLyrics.Android` 项目与构建脚本**：保持独立于 `LumaLyrics.slnx`，通过项目级 `Directory.Build.props` 隔离 `AndroidRid` 与 `RestorePackagesWithLockFile=false`，不改动任何既有 `packages.lock.json`；复用 `LumaLyrics.Core` 与 `LumaLyrics.Infrastructure`，实现 `LyricsNotificationListenerService` + `AndroidMediaSessionSource`（接入 `MediaSessionManager` / `MediaController` 优先捕获 `com.apple.android.music` 元数据与实时进度并驱动 `PlaybackClock`）、`AndroidAppRuntime`（SQLite 原词/译文缓存、`ResilientLyricsProvider`、`TranslationWorkflow`、`ChineseScript` 展示转换与播放历史收集）、`LyricsOverlayService`（`WindowManager` `TYPE_APPLICATION_OVERLAY` 圆角悬浮歌词、锁定穿透与 Android 12+ 透明度上限适配、解锁拖拽、前台通知快捷控制与 ADB Intent 动作）、`AndroidBatchPrefetchController`（支持 `history` / `mediastore` / `json` / `musicdb` 四类来源构建 `LibrarySnapshot` 并交由 `LibraryPrefetcher` 执行）及 `MainActivity`（权限引导、实时播放预览、悬浮窗控制、批量获取面板与 API 35+ 系统栏安全边距适配）；补充 `scripts/build-android.ps1` 与 `README.md` 说明。
+- **验证结果**：
+  - Windows 全量单测（最后一次代码修改后执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`）：Core 493/493、Infrastructure 1,006/1,006，共 1,499 项全部通过（0 失败、0 跳过），`packages.lock.json` 无改动。
+  - Android `android-x64` Debug 构建 0 警告、0 错误，产出签名包 `com.lumalyrics.android-Signed.apk`。
+  - Android Studio 模拟器 `emulator-5554`（`Moment_API_37`，API 37，`x86_64`）实测：安装并授予悬浮窗、通知使用权与通知权限后，`MainActivity` 与 `LyricsOverlayService` 稳定运行；在登录状态的 Apple Music（`com.apple.android.music`）播放《A Cloudy Sky》（DOES）时成功捕获 `MediaSession` 曲目与播放进度，自动匹配并缓存 `LRCLIB #21147554` 动态歌词，在 Apple Music 上方正常渲染 `TYPE_APPLICATION_OVERLAY` 悬浮歌词卡，验证锁定穿透（`NOT_TOUCHABLE`）与解锁状态标志切换及 `MainActivity` 系统栏边距修正截图正常；通过 `ACTION_RUN_BATCH` 导入 3 首测试曲目 JSON 清单跑通批量获取（`total=3 synced=3 pending=0 errors=0`），`lyrics.db` 持久化记录核对无误。
+- **待确认范围**：`android-arm64` 真机及各厂商 ROM 后台保活、`MediaStore` 本机扫描、`Library.musicdb` 系统文件选择器导入、解锁单指拖拽手势以及中文曲目/译文的简繁实机切换尚待真机验证。
+
 ## 2026-12-03 · 移除冷启动及常规读取路径的整文件 SHA-256 防御性校验
 
 - **封面冷启动与读路径去全文件读盘与哈希**：在 `ImageDimensions` 新增仅读取 PNG 头尾块与 JPEG 标记头尾段的快速校验入口 `ReadHeader` 与 `ReadFileHeader`（不扫描整张图片数据，继续拦截截断、尾部破坏及非图片字节）；`ArtworkCache` 在 `ArtworkImages` 表新增 `FileLength` 列并兼容迁移旧库（`Save()` 继续写入 `Hash` 与 `FileLength` 供个人备份校验使用），`Read()` 改用长度匹配与 `ReadHeader` 校验并移除 `SHA256.HashData`；`MusicLibraryArtworkCatalog` 在只读打开旧库时按 `PRAGMA table_info(ArtworkImages)` 自适应读取 `FileLength`，`Verify()` 改用 `FileLength` 与 `ReadFileHeader` 流式头尾校验，不再执行 `File.ReadAllBytes` 与 `SHA256.HashData`；`VerifiedImageCache` 键中同步移除 `ExpectedHash`（短 URL/路径字符串生成 `ImageKey` 保留）。

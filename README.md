@@ -6,6 +6,12 @@
 
 ![六套主应用主题](docs/screenshots-ui-v0180/theme-collection.png)
 
+## Android 开发版
+
+Android 项目支持 API 29 及以上。使用 `scripts/build-android.ps1 -Rid android-x64` 构建 x64 版本，ARM64 使用 `-Rid android-arm64`。构建需要 .NET for Android 工作负载、Android SDK 和 JDK 21。
+
+打开应用后授予通知使用权与悬浮窗权限，再启动悬浮服务。Android 13 及以上可授予通知权限，使用通知栏的显隐、锁定、译文和停止操作。批量获取支持播放历史、本机音频、JSON 清单和 `Library.musicdb`。导入文件可通过系统文件选择器授权，本机音频需要单独授予读取权限。
+
 ## 下载与安装
 
 支持 **Windows 10 2004 / build 19041 及以上、Windows 11，x64**。请先安装 Apple Music for Windows，并在 Apple Music 中登录和播放音乐。

@@ -1,0 +1,16 @@
+<Project>
+  <Import Project="$([MSBuild]::GetPathOfFileAbove('Directory.Build.props', '$(MSBuildThisFileDirectory)../'))" />
+  <PropertyGroup>
+    <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
+    <RestoreLockedMode>false</RestoreLockedMode>
+    <AndroidRid Condition="'$(AndroidRid)' == ''">android-x64</AndroidRid>
+    <RuntimeIdentifier>$(AndroidRid)</RuntimeIdentifier>
+    <RuntimeIdentifiers>$(AndroidRid)</RuntimeIdentifiers>
+  </PropertyGroup>
+  <!-- Android's inner packaging build sets these as global properties. -->
+  <ItemDefinitionGroup>
+    <ProjectReference>
+      <GlobalPropertiesToRemove>RuntimeIdentifier;SelfContained</GlobalPropertiesToRemove>
+    </ProjectReference>
+  </ItemDefinitionGroup>
+</Project>

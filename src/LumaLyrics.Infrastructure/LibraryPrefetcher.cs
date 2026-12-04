@@ -27,7 +27,13 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
     }
     public event Action<LibraryProgress>? Progress;
     public event Action<Track>? Cached;
-    public async Task RunAsync(string libraryPath,CancellationToken token,int? maximum=null)
+    public Task RunAsync(string libraryPath,CancellationToken token,int? maximum=null)
+        =>RunCoreAsync(runToken=>Task.Run(()=>new AppleMusicLibraryReader().Read(libraryPath),runToken),token,maximum);
+
+    public Task RunAsync(LibrarySnapshot snapshot,CancellationToken token,int? maximum=null)
+        =>RunCoreAsync(_=>Task.FromResult(snapshot),token,maximum);
+
+    private async Task RunCoreAsync(Func<CancellationToken,Task<LibrarySnapshot>> loadSnapshot,CancellationToken token,int? maximum)
     {
         long started=Environment.TickCount64;
         using var repository=new LyricsRepository(databasePath);
@@ -48,7 +54,7 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
         try
         {
             LibrarySnapshot snapshot;
-            try{snapshot=await Task.Run(()=>new AppleMusicLibraryReader().Read(libraryPath),runToken);}
+            try{snapshot=await loadSnapshot(runToken);}
             catch(Exception ex) when(ex is not OperationCanceledException)
             {
                 stopReason="scan-failed";

@@ -16,6 +16,7 @@ public static class PersonalLibraryArchive
     static bool Inside(string child,string parent)=>Path.GetFullPath(child).StartsWith(Path.TrimEndingDirectorySeparator(Path.GetFullPath(parent))+Path.DirectorySeparatorChar,StringComparison.OrdinalIgnoreCase);
     public static void EnsureOutsideSoftware(string path)
     {
+        if (OperatingSystem.IsAndroid()) return;
         string full=Path.GetFullPath(path),software=Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
         if(full.Equals(software,StringComparison.OrdinalIgnoreCase)||Inside(full,software))throw new InvalidDataException("个人文件请保存在软件目录之外，以便独立备份和更新。");
         for(var directory=new DirectoryInfo(Directory.Exists(full)?full:Path.GetDirectoryName(full)!);directory is not null;directory=directory.Parent)
