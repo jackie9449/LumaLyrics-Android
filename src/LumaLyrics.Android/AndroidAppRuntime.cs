@@ -1,5 +1,7 @@
+using System.Text;
 using System.Text.Json;
 using Android.Content;
+using Android.Content.PM;
 using Android.OS;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
@@ -42,6 +44,7 @@ public sealed record AndroidSettings
     public bool BatchWifiOnly { get; init; }
     public bool BatchPrefetchTranslations { get; init; }
     public int BatchMaxPerRun { get; init; }
+    public bool VerboseDiagnostics { get; init; }
 }
 
 public sealed record LyricRenderFrame(string PrimaryLine, string TranslationLine, string NextLine,
@@ -93,6 +96,7 @@ public sealed class PlaybackHistoryStore
 public sealed class AndroidAppRuntime
 {
     private static AndroidAppRuntime? instance;
+    private static int crashHooksInstalled;
     public static AndroidAppRuntime Get(Context context) => instance ??= new(context.ApplicationContext!);
 
     private readonly Handler main = new(Looper.MainLooper!);
@@ -115,6 +119,7 @@ public sealed class AndroidAppRuntime
 
     public string DataRoot { get; }
     public AppLog Log { get; }
+    public string AppVersionLabel { get; }
     public AndroidSettings Settings { get; private set; }
     public OverlayAppearance EffectiveOverlayAppearance => NormalizeOverlayAppearance(Settings.OverlayAppearance);
 
@@ -146,8 +151,12 @@ public sealed class AndroidAppRuntime
         Directory.CreateDirectory(DataRoot);
         settingsPath = Path.Combine(DataRoot, "android-settings.json");
         databasePath = Path.Combine(DataRoot, "lyrics.db");
+        AppVersionLabel = GetAppVersionLabel(context);
         Log = new(DataRoot);
         Settings = AndroidData.Read(settingsPath, new AndroidSettings(), Log);
+        Log.VerboseEnabled = Settings.VerboseDiagnostics;
+        Log.LogStartup($"Android {AppVersionLabel}", AutomaticLyricsMatcher.PolicyVersion, Settings.VerboseDiagnostics);
+        InstallCrashHooks();
         if (!Settings.HasOverlayAppearance && File.Exists(settingsPath))
         {
             var legacy = FindOverlayTheme(Settings.OverlayPreset)?.Appearance ?? OverlayThemes.All[0].Appearance;
@@ -172,7 +181,36 @@ public sealed class AndroidAppRuntime
             if (track == media?.Track && (binding is null || binding.StaticFallback)) BeginLookup();
         };
         Media.Changed += OnMediaChanged;
+        Media.DiagnosticsChanged += Notify;
         _ = Media.StartAsync();
+    }
+
+    private static string GetAppVersionLabel(Context context)
+    {
+        try
+        {
+            using var info = context.PackageManager?.GetPackageInfo(context.PackageName!, 0);
+            if (info?.VersionName is { Length: > 0 } name) return $"{name} ({info.LongVersionCode})";
+        }
+        catch (PackageManager.NameNotFoundException) { }
+        return "unknown";
+    }
+
+    private void InstallCrashHooks()
+    {
+        if (Interlocked.Exchange(ref crashHooksInstalled, 1) != 0) return;
+        var log = Log;
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            if (args.ExceptionObject is Exception ex)
+                log.WriteCrash("UnhandledException", ex, "Fatal unhandled managed exception.");
+            else if (args.ExceptionObject is not null)
+                log.WriteCrash("UnhandledException", null, $"Fatal unhandled object: {args.ExceptionObject}");
+        };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+            log.WriteCrash("UnobservedTask", args.Exception, "Unobserved task exception.");
+        global::Android.Runtime.AndroidEnvironment.UnhandledExceptionRaiser += (_, args) =>
+            log.WriteCrash("AndroidRuntime", args.Exception, "Unhandled Android runtime exception.");
     }
 
     internal void Notify() => Changed?.Invoke();
@@ -257,6 +295,11 @@ public sealed class AndroidAppRuntime
         Settings = update(old);
         if (persist) PersistSettings();
         if (old == Settings) return;
+        if (old.VerboseDiagnostics != Settings.VerboseDiagnostics)
+        {
+            Log.VerboseEnabled = Settings.VerboseDiagnostics;
+            Log.Info("Diagnostics", $"Verbose diagnostics {(Settings.VerboseDiagnostics ? "enabled" : "disabled")}.");
+        }
         if (old.PreferredPackage != Settings.PreferredPackage) Media.Refresh();
         if (old.ShowChineseTranslation != Settings.ShowChineseTranslation && media is not null)
             BeginLookup(keepDisplay: true);
@@ -360,6 +403,81 @@ public sealed class AndroidAppRuntime
         }
     }
 
+    public string BuildDiagnosticSummary((bool Overlay, bool Listener, bool Notifications)? permissions = null)
+    {
+        var settings = Settings;
+        var snapshot = Media.Latest;
+        var batch = Batch.Progress;
+        var files = Log.ListFiles();
+        string listener = $"ListenerConnected={LyricsNotificationListenerService.IsConnected}";
+        var fields = new Dictionary<string, string?>
+        {
+            ["Device"] = $"{Build.Manufacturer} {Build.Model} · Android {Build.VERSION.Release} (API {(int)Build.VERSION.SdkInt})",
+            ["Permissions"] = permissions is { } access
+                ? $"Overlay={access.Overlay} Listener={access.Listener} Notifications={access.Notifications} {listener}"
+                : listener,
+            ["Media"] = $"Preferred={settings.PreferredPackage} Active={Media.PackageName ?? "none"} " +
+                $"Sessions={string.Join(",", Media.ActiveSessionPackages)} PlayState={snapshot?.Status ?? PlayState.Closed} " +
+                $"PositionQuality={snapshot?.Quality ?? PositionQuality.Unavailable} LastRefreshIssue={Media.LastRefreshIssue ?? "none"}",
+            ["Track"] = $"{(snapshot?.Track is { } track ? $"{track.Title} · {track.Artist}" : "none")} " +
+                $"MatchSource={MatchSource ?? "none"} Manual={CurrentTrackIsManual} SongOffsetMs={SongOffsetMs} GlobalOffsetMs={settings.GlobalOffsetMs}",
+            ["Overlay"] = $"Running={OverlayRunning} Visible={settings.OverlayVisible} Locked={settings.OverlayLocked} " +
+                $"Center={settings.OverlayCenterMode} Preset={settings.OverlayPreset} Issue={OverlayIssue ?? "none"}",
+            ["Batch"] = $"Running={Batch.IsRunning} Total={batch.Total} Synced={batch.Synced} Instrumental={batch.Instrumental} " +
+                $"Unavailable={batch.Unavailable} Errors={batch.Errors} Pending={batch.Pending} " +
+                $"WifiOnly={settings.BatchWifiOnly} PrefetchTrans={settings.BatchPrefetchTranslations} Cap={settings.BatchMaxPerRun}",
+            ["Logs"] = $"Verbose={settings.VerboseDiagnostics} Files={files.Count} Crashes={files.Count(file => file.IsCrash)} " +
+                $"Bytes={files.Sum(file => file.SizeBytes)} RecentIssues={Log.RecentIssues().Count}"
+        };
+        return Log.BuildSanitizedSummary($"Android {AppVersionLabel}", AutomaticLyricsMatcher.PolicyVersion, fields, maxIssues: 25);
+    }
+
+    public Task<(IReadOnlyList<AppLogFileInfo> Files, string SelectedFile, IReadOnlyList<string> Lines, int TotalMatched, bool Truncated)>
+        LoadLogViewAsync(string? fileName, AppLogLevel? minLevel, string? keyword, int maxLines = 250, CancellationToken token = default) =>
+        Task.Run(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            var files = Log.ListFiles();
+            string selected = files.FirstOrDefault(file => file.Name == fileName)?.Name
+                ?? files.FirstOrDefault()?.Name ?? Path.GetFileName(Log.CurrentLogPath);
+            token.ThrowIfCancellationRequested();
+            var (lines, total, truncated) = Log.ReadFilteredLines(selected, minLevel, keyword, maxLines);
+            token.ThrowIfCancellationRequested();
+            return (files, selected, lines, total, truncated);
+        }, token);
+
+    public Task<string> BuildDiagnosticExportTextAsync((bool Overlay, bool Listener, bool Notifications)? permissions = null,
+        CancellationToken token = default) => Task.Run(() =>
+        {
+            token.ThrowIfCancellationRequested();
+            string bundle = Log.BuildDiagnosticBundle(BuildDiagnosticSummary(permissions));
+            token.ThrowIfCancellationRequested();
+            return bundle;
+        }, token);
+
+    public async Task ExportDiagnosticsToUriAsync(global::Android.Net.Uri destinationUri,
+        (bool Overlay, bool Listener, bool Notifications)? permissions = null, CancellationToken token = default)
+    {
+        string bundle = await BuildDiagnosticExportTextAsync(permissions, token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        var resolver = context.ContentResolver!;
+        await using (var stream = resolver.OpenOutputStream(destinationUri, "wt") ??
+            resolver.OpenOutputStream(destinationUri) ?? throw new IOException("Could not open the diagnostic export document."))
+        {
+            await using var writer = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true);
+            await writer.WriteAsync(bundle.AsMemory(), token).ConfigureAwait(false);
+            await writer.FlushAsync(token).ConfigureAwait(false);
+        }
+        Log.Info("Diagnostics", "Exported diagnostic log bundle.");
+    }
+
+    public async Task<int> ClearLogsAsync()
+    {
+        int deleted = await Task.Run(Log.ClearLogs).ConfigureAwait(false);
+        main.Post(Notify);
+        return deleted;
+    }
+
     public async Task<LyricsLookupResult> SearchManualLyricsAsync(Track query, CancellationToken token)
     {
         var result = await provider.SearchManualAsync(query, token).ConfigureAwait(false);
@@ -375,6 +493,7 @@ public sealed class AndroidAppRuntime
             return repo.Save(target, candidate.Content, candidate.SourceLabel + " · 手动选用", manual: true,
                 instrumental: candidate.Instrumental, plain: plain, providerJson: candidate.RawJson);
         }).ConfigureAwait(false);
+        Log.Info("AndroidLyrics", $"Manually selected {Log.Sanitize(candidate.SourceLabel)} for {TrackLabel(target)}.");
         RefreshAfterManualChange(target);
         return saved;
     }
@@ -386,6 +505,7 @@ public sealed class AndroidAppRuntime
             using var repo = new LyricsRepository(databasePath);
             repo.Save(target, "", "手动标记纯音乐", manual: true, instrumental: true, plain: false);
         }).ConfigureAwait(false);
+        Log.Info("AndroidLyrics", $"Manually marked instrumental for {TrackLabel(target)}.");
         RefreshAfterManualChange(target);
     }
 
@@ -396,8 +516,11 @@ public sealed class AndroidAppRuntime
             using var repo = new LyricsRepository(databasePath);
             repo.RestoreAutomatic(target);
         }).ConfigureAwait(false);
+        Log.Info("AndroidLyrics", $"Restored automatic lyrics for {TrackLabel(target)}.");
         RefreshAfterManualChange(target);
     }
+
+    private string TrackLabel(Track track) => $"{Log.Sanitize(track.Title)} · {Log.Sanitize(track.Artist)}";
 
     private void RefreshAfterManualChange(Track target) => main.Post(() =>
     {
@@ -452,6 +575,8 @@ public sealed class AndroidAppRuntime
                 token.ThrowIfCancellationRequested();
                 using var lyrics = new LyricsRepository(databasePath);
                 var current = lyrics.Find(track);
+                string cacheState = current is null ? "miss" : current.StaticFallback ? "static fallback" : "hit";
+                Log.Debug("AndroidLyrics", $"Cached binding: {cacheState}.");
                 PublishBinding(current, current is null ? "正在查找歌词…" : "");
                 if (current is null || current.StaticFallback)
                 {
@@ -466,6 +591,8 @@ public sealed class AndroidAppRuntime
                         ? lyrics.Save(track, best.Content, best.SourceLabel, false, best.Instrumental,
                             providerJson: best.RawJson, preserveReliable: true)
                         : lyrics.SaveStaticFallback(track, candidates) ?? lyrics.FindReadOnly(track);
+                    string source = choice?.Candidate.SourceLabel ?? (current?.StaticFallback == true ? "static fallback" : "none");
+                    Log.Debug("AndroidLyrics", $"Lookup completed: candidates={candidates.Count}, source={Log.Sanitize(source)}.");
                     PublishBinding(current, current is null ? "暂无可用歌词" : "");
                     if (current is not null && current != previous) Publish(() =>
                     {

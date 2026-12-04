@@ -15,6 +15,8 @@ public sealed record AppLogEntry(DateTimeOffset TimestampUtc, AppLogLevel Level,
     public override string ToString() => Prefix + Message;
 }
 
+public sealed record AppLogFileInfo(string Name, long SizeBytes, DateTimeOffset LastWriteUtc, bool IsCrash);
+
 public sealed class AppLog
 {
     const int MessageBytes = 8192;
@@ -92,6 +94,154 @@ public sealed class AppLog
     public IReadOnlyList<AppLogEntry> RecentIssues()
     {
         lock (gate) return issues.ToArray();
+    }
+
+    public IReadOnlyList<AppLogFileInfo> ListFiles()
+    {
+        lock (gate)
+        {
+            try
+            {
+                string activeName = Path.GetFileName(currentLogPath);
+                return EnumerateLogFiles()
+                    .Select(file => new AppLogFileInfo(file.Name, file.Length, file.LastWriteTimeUtc,
+                        file.Name.StartsWith("crash-", StringComparison.OrdinalIgnoreCase)))
+                    .OrderByDescending(file => file.Name == activeName)
+                    .ThenByDescending(file => file.LastWriteUtc)
+                    .ThenByDescending(file => file.Name, StringComparer.OrdinalIgnoreCase)
+                    .ToArray();
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return []; }
+        }
+    }
+
+    public (IReadOnlyList<string> Lines, int TotalMatched, bool Truncated) ReadFilteredLines(
+        string? fileName = null, AppLogLevel? minLevel = null, string? keyword = null,
+        int maxLines = 250, int maxReadBytes = 256 * 1024)
+    {
+        lock (gate)
+        {
+            string name = string.IsNullOrWhiteSpace(fileName) ? Path.GetFileName(currentLogPath) : fileName;
+            if (Path.GetFileName(name) != name || name.IndexOfAny(['/', '\\']) >= 0 ||
+                name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+                !name.EndsWith(".log", StringComparison.OrdinalIgnoreCase) ||
+                !(name.StartsWith("app-", StringComparison.OrdinalIgnoreCase) ||
+                  name.StartsWith("crash-", StringComparison.OrdinalIgnoreCase)))
+                return (Array.Empty<string>(), 0, false);
+
+            maxLines = Math.Max(1, maxLines);
+            keyword = string.IsNullOrWhiteSpace(keyword) ? null : keyword.Trim();
+            var lines = new Queue<string>();
+            int totalMatched = 0;
+            var (available, truncated) = ReadTail(Path.Combine(LogDirectory, name), Math.Max(1024, maxReadBytes), line =>
+            {
+                if (line.Length == 0) return;
+                if (minLevel is { } minimum && (ReadLevel(line) is not { } level || level < minimum)) return;
+                if (keyword is not null && !line.Contains(keyword, StringComparison.OrdinalIgnoreCase)) return;
+
+                totalMatched++;
+                if (lines.Count == maxLines) lines.Dequeue();
+                lines.Enqueue(line);
+            });
+            return available
+                ? (lines.ToArray(), totalMatched, truncated || totalMatched > maxLines)
+                : (Array.Empty<string>(), 0, false);
+        }
+    }
+
+    public int ClearLogs()
+    {
+        lock (gate)
+        {
+            int deleted = 0;
+            try
+            {
+                foreach (var file in EnumerateLogFiles())
+                {
+                    try
+                    {
+                        file.Delete();
+                        deleted++;
+                    }
+                    catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                }
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+
+            issues.Clear();
+            activeDay = null;
+            activeIndex = 0;
+            lastCrashPath = null;
+            currentLogPath = AppPath(Day(clock()), 0);
+            Info("App", "Logs cleared.");
+            return deleted;
+        }
+    }
+
+    public string BuildDiagnosticBundle(string summaryText, int maxAppLogBytes = 128 * 1024,
+        int maxCrashFilesToInclude = 3, int maxCrashBytesEach = 32 * 1024)
+    {
+        lock (gate)
+        {
+            var bundle = new StringBuilder(summaryText.TrimEnd()).AppendLine();
+            AppendSection("Current Log", currentLogPath, maxAppLogBytes);
+            foreach (var file in ListFiles().Where(file => file.IsCrash).Take(maxCrashFilesToInclude))
+                AppendSection("Crash Log", Path.Combine(LogDirectory, file.Name), maxCrashBytesEach);
+            return bundle.ToString();
+
+            void AppendSection(string title, string path, int maxBytes)
+            {
+                bundle.AppendLine().AppendLine($"=== {title} ({Path.GetFileName(path)}) ===");
+                int start = bundle.Length;
+                var (available, truncated) = ReadTail(path, Math.Max(0, maxBytes), line => bundle.AppendLine(line));
+                if (!available)
+                {
+                    bundle.Length = start;
+                    bundle.AppendLine("(unavailable)");
+                    return;
+                }
+                if (bundle.Length == start) bundle.AppendLine("(empty)");
+                if (truncated) bundle.Insert(start, "(truncated)" + Environment.NewLine);
+            }
+        }
+    }
+
+    IEnumerable<FileInfo> EnumerateLogFiles()
+    {
+        var directory = new DirectoryInfo(LogDirectory);
+        var options = new EnumerationOptions
+        {
+            MatchType = MatchType.Simple, MatchCasing = MatchCasing.CaseInsensitive, AttributesToSkip = 0,
+            IgnoreInaccessible = false
+        };
+        return directory.EnumerateFiles("app-*.log", options).Concat(directory.EnumerateFiles("crash-*.log", options));
+    }
+
+    static (bool Available, bool Truncated) ReadTail(string path, int maxBytes, Action<string> readLine)
+    {
+        try
+        {
+            using var file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            long offset = Math.Max(0, file.Length - maxBytes);
+            file.Seek(offset, SeekOrigin.Begin);
+            using var reader = new StreamReader(file, Utf8, detectEncodingFromByteOrderMarks: false);
+            if (offset > 0) reader.ReadLine();
+            while (reader.ReadLine() is { } line) readLine(line);
+            return (true, offset > 0);
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return (false, false); }
+    }
+
+    static AppLogLevel? ReadLevel(string line)
+    {
+        int separator = line.IndexOf(' ');
+        if (separator < 0) return null;
+        var prefix = line.AsSpan(separator + 1);
+        if (prefix.StartsWith("[DEBUG] ", StringComparison.Ordinal)) return AppLogLevel.Debug;
+        if (prefix.StartsWith("[INFO] ", StringComparison.Ordinal)) return AppLogLevel.Info;
+        if (prefix.StartsWith("[WARN] ", StringComparison.Ordinal)) return AppLogLevel.Warn;
+        if (prefix.StartsWith("[ERROR] ", StringComparison.Ordinal)) return AppLogLevel.Error;
+        return null;
     }
 
     public string Sanitize(string? text)

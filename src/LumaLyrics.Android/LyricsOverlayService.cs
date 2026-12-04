@@ -128,6 +128,7 @@ public sealed class LyricsOverlayService : Service
         }
         if (intent?.Action == StopAction)
         {
+            runtime.Log.Debug("AndroidOverlay", "Foreground command: stop overlay.");
             StopSelf();
             return StartCommandResult.NotSticky;
         }
@@ -135,6 +136,7 @@ public sealed class LyricsOverlayService : Service
         runtime.OverlayRunning = true;
         switch (intent?.Action)
         {
+            case StartAction: runtime.Log.Debug("AndroidOverlay", "Foreground command: start overlay."); break;
             case VisibleAction: runtime.UpdateSettings(s => s with { OverlayVisible = !s.OverlayVisible }); break;
             case LockAction: runtime.UpdateSettings(s => s with { OverlayLocked = !s.OverlayLocked }); break;
             case TranslationAction: runtime.UpdateSettings(s => s with { ShowChineseTranslation = !s.ShowChineseTranslation }); break;
@@ -180,11 +182,13 @@ public sealed class LyricsOverlayService : Service
                 _ = ImportDesktop(intent.GetStringExtra("path"));
                 break;
             case BatchAction:
+                runtime.Log.Debug("AndroidOverlay", "Foreground command: run batch.");
                 int maximum = intent.GetIntExtra("max", -1);
                 runtime.Batch.Start(intent.GetStringExtra("source") ?? "history", intent.GetStringExtra("path"),
                     maximum >= 0 ? maximum : null);
                 break;
             case PrefetchAlbumAction:
+                runtime.Log.Debug("AndroidOverlay", "Foreground command: prefetch album.");
                 int cap = runtime.Settings.BatchMaxPerRun;
                 runtime.Batch.Start("album", null, cap > 0 ? cap : null);
                 break;
@@ -374,6 +378,7 @@ public sealed class LyricsOverlayService : Service
             {
                 window.AddView(card!, layout!);
                 attached = true;
+                runtime.Log.Debug("AndroidOverlay", "Overlay attached.");
             }
             else if (changed) window.UpdateViewLayout(card!, layout!);
             if (changed) ScheduleMenuPlacement();
@@ -448,6 +453,8 @@ public sealed class LyricsOverlayService : Service
     private void ApplyAppearance(AndroidSettings settings, DisplayViewport viewport)
     {
         bool viewportChanged = lastViewport.Width != viewport.Width || lastViewport.Height != viewport.Height;
+        if (viewportChanged)
+            runtime.Log.Debug("AndroidOverlay", $"Viewport: {(viewport.IsLandscape ? "landscape" : "portrait")} {viewport.Width}x{viewport.Height}.");
         bool positionChanged = applied is null || viewportChanged || applied.OverlayCenterMode != settings.OverlayCenterMode ||
             (viewport.IsLandscape
                 ? applied.LandscapeOverlayX != settings.LandscapeOverlayX || applied.LandscapeOverlayY != settings.LandscapeOverlayY ||
@@ -877,8 +884,15 @@ public sealed class LyricsOverlayService : Service
         applied = null;
         if (!attached) return;
         attached = false;
-        try { window.RemoveViewImmediate(card!); }
-        catch (Java.Lang.IllegalArgumentException) { }
+        try
+        {
+            window.RemoveViewImmediate(card!);
+            runtime.Log.Debug("AndroidOverlay", "Overlay detached.");
+        }
+        catch (Java.Lang.IllegalArgumentException e)
+        {
+            runtime.Log.Warn("AndroidOverlay", "Could not remove the overlay window.", e);
+        }
     }
 
     public override void OnDestroy()

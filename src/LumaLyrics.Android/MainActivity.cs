@@ -16,10 +16,12 @@ using Settings = Android.Provider.Settings;
 namespace LumaLyrics.Android;
 
 [Activity(Name = "com.lumalyrics.android.MainActivity", Label = "Luma Lyrics", MainLauncher = true, Exported = true,
+    LaunchMode = LaunchMode.SingleTop,
     ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.SmallestScreenSize | ConfigChanges.ScreenLayout)]
 public sealed class MainActivity : Activity
 {
-    private const int AudioRequest = 1, NotificationRequest = 2, BatchDocument = 3, DesktopDocument = 4, FontDocument = 5;
+    private const int AudioRequest = 1, NotificationRequest = 2, BatchDocument = 3, DesktopDocument = 4, FontDocument = 5,
+        LogExportDocument = 6;
     private static readonly string[] Pages = ["播放", "词库", "设置"];
     private static readonly string[] Sources = ["history", "album", "mediastore", "json", "musicdb"];
     private static readonly string[] LibraryFilterKeys = ["unavailable", "error", "synced", "instrumental", "all"];
@@ -34,9 +36,11 @@ public sealed class MainActivity : Activity
     private CancellationTokenSource? previewCts;
     private CancellationTokenSource? listCts;
     private AlertDialog? manualLyricsDialog;
+    private AlertDialog? logViewerDialog, logFileDialog, clearLogsDialog;
     private TextView? cacheLogs;
-    private Action? pendingCacheRead;
+    private Action? pendingCacheRead, reloadCache;
     private long lastCacheReadTicks;
+    private long nextLogStatsReadAt;
     private bool cacheReadRunning;
     private Bitmap? palette;
     private AndroidSettings? lastSettings;
@@ -71,8 +75,10 @@ public sealed class MainActivity : Activity
         overlayEditorTab = state?.GetInt("overlayEditorTab") ?? 0;
         previewDesktop = state?.GetInt("previewDesktop") ?? 0;
         if (state?.GetIntArray("positions") is { Length: 3 } savedPos) Array.Copy(savedPos, positions, 3);
-        if (state is null) ApplyPageIntent(Intent);
+        bool openLogs = Intent?.GetBooleanExtra("openLogs", false) == true;
+        if (state is null || openLogs) ApplyPageIntent(Intent);
         Render(false);
+        if (openLogs) handler.Post(OpenLogViewerDialog);
         if (state is null && Intent?.GetBooleanExtra("focusOverlay", false) == true) FocusOverlayEditor();
     }
 
@@ -87,11 +93,12 @@ public sealed class MainActivity : Activity
             Render(false);
         }
         if (intent?.GetBooleanExtra("focusOverlay", false) == true) FocusOverlayEditor();
+        if (intent?.GetBooleanExtra("openLogs", false) == true) handler.Post(OpenLogViewerDialog);
     }
 
     private void ApplyPageIntent(Intent? intent)
     {
-        if (intent?.GetBooleanExtra("focusOverlay", false) == true) page = 2;
+        if (intent?.GetBooleanExtra("openLogs", false) == true || intent?.GetBooleanExtra("focusOverlay", false) == true) page = 2;
         else if (intent?.GetIntExtra("tab", -1) is >= 0 and < 3 and var tab) page = tab;
     }
 
@@ -133,6 +140,7 @@ public sealed class MainActivity : Activity
     {
         base.OnConfigurationChanged(newConfig);
         manualLyricsDialog?.Dismiss();
+        DismissLogDialogs();
         if (scroll is not null) positions[page] = scroll.ScrollY;
         Render(false);
     }
@@ -168,14 +176,23 @@ public sealed class MainActivity : Activity
     protected override void OnDestroy()
     {
         manualLyricsDialog?.Dismiss();
+        DismissLogDialogs();
         base.OnDestroy();
+    }
+
+    private void DismissLogDialogs()
+    {
+        handler.RemoveCallbacks(OpenLogViewerDialog);
+        clearLogsDialog?.Dismiss();
+        logFileDialog?.Dismiss();
+        logViewerDialog?.Dismiss();
     }
 
     private void Render(bool animate)
     {
         CancelLibraryReads();
         cacheLogs = null;
-        pendingCacheRead = null;
+        pendingCacheRead = reloadCache = null;
         body?.Animate()?.Cancel();
         styles.Clear();
         refresh = tick = batchRefresh = reloadTrackList = null;
@@ -533,6 +550,10 @@ public sealed class MainActivity : Activity
             logScroll.Parent?.RequestDisallowInterceptTouchEvent(active);
             args.Handled = false;
         };
+        var logActions = Row(cache);
+        Button(logActions, "查看完整日志", OpenLogViewerDialog);
+        Button(logActions, "导出诊断日志", StartExportDiagnostics);
+        reloadCache = () => ReadCache(true);
 
         refresh = () =>
         {
@@ -709,12 +730,8 @@ public sealed class MainActivity : Activity
                 catch (Exception e) when (e is IOException or Microsoft.Data.Sqlite.SqliteException) { }
                 try
                 {
-                    using var file = new FileStream(runtime.Log.CurrentLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                    long offset = Math.Max(0, file.Length - 8192);
-                    file.Seek(offset, SeekOrigin.Begin);
-                    using var reader = new StreamReader(file);
-                    if (offset > 0) reader.ReadLine();
-                    logText = string.Join("\n", reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries).TakeLast(12));
+                    var (lines, _, _) = runtime.Log.ReadFilteredLines(maxLines: 12, maxReadBytes: 8192);
+                    logText = lines.Count == 0 ? "暂无日志" : string.Join("\n", lines);
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
                 finally
@@ -926,6 +943,268 @@ public sealed class MainActivity : Activity
 
     private void ToastText(string message) => Toast.MakeText(this, message, ToastLength.Short)?.Show();
 
+    private void CopyDiagnosticSummary()
+    {
+        var clipboard = (ClipboardManager)GetSystemService(ClipboardService)!;
+        using var clip = ClipData.NewPlainText("Luma Lyrics 诊断摘要", runtime.BuildDiagnosticSummary(Permissions()));
+        clipboard.PrimaryClip = clip;
+        ToastText("已复制诊断摘要");
+    }
+
+    private void StartExportDiagnostics()
+    {
+        using var intent = new Intent(Intent.ActionCreateDocument);
+        intent.AddCategory(Intent.CategoryOpenable);
+        intent.SetType("text/plain");
+        intent.PutExtra(Intent.ExtraTitle, $"luma-lyrics-diagnostics-{DateTime.Now:yyyyMMdd-HHmmss}.txt");
+        try { StartActivityForResult(intent, LogExportDocument); }
+        catch (ActivityNotFoundException e)
+        {
+            runtime.Log.Warn("Diagnostics", "No document picker is available.", e);
+            ToastText("导出日志失败");
+        }
+    }
+
+    private async void ExportDiagnostics(global::Android.Net.Uri uri)
+    {
+        try
+        {
+            await runtime.ExportDiagnosticsToUriAsync(uri, Permissions());
+            nextLogStatsReadAt = 0;
+            if (!IsDestroyed) ToastText("已导出诊断日志");
+        }
+        catch (Exception e)
+        {
+            runtime.Log.Warn("Diagnostics", "Could not export the diagnostic log bundle.", e);
+            if (!IsDestroyed) ToastText("导出日志失败");
+        }
+        if (!IsDestroyed) Refresh();
+    }
+
+    private void ConfirmClearLogs(Action? onCleared = null)
+    {
+        if (clearLogsDialog?.IsShowing == true) return;
+        var content = Column();
+        content.Background = theme.Card(true);
+        content.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+        Label(content, "清空日志", 18, title: true).AccessibilityHeading = true;
+        Label(content, "确定清空所有本地应用日志和崩溃记录吗？", 14);
+        using var builder = new AlertDialog.Builder(this);
+        var dialog = clearLogsDialog = builder.SetView(content)!.Create()!;
+        var actions = Row(content);
+        Button(actions, "取消", dialog.Dismiss, trackTheme: false);
+        Button(actions, "清空", Clear, primary: true, trackTheme: false);
+        dialog.DismissEvent += (_, _) =>
+        {
+            if (clearLogsDialog == dialog) clearLogsDialog = null;
+            dialog.Dispose();
+        };
+        dialog.Show();
+
+        async void Clear()
+        {
+            dialog.Dismiss();
+            await runtime.ClearLogsAsync();
+            if (IsDestroyed) return;
+            nextLogStatsReadAt = 0;
+            ToastText("已清空日志");
+            onCleared?.Invoke();
+            reloadCache?.Invoke();
+            Refresh();
+        }
+    }
+
+    private void OpenLogViewerDialog()
+    {
+        if (IsFinishing || IsDestroyed || logViewerDialog?.IsShowing == true) return;
+        logViewerDialog?.Dismiss();
+        var content = Column();
+        content.Background = theme.Card(true);
+        content.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+        content.FocusableInTouchMode = true;
+        Label(content, "诊断与日志", 18, title: true).AccessibilityHeading = true;
+        var status = Label(content, "正在读取日志…", 12, muted: true);
+
+        var outerScroll = new ScrollView(this) { FillViewport = true };
+        outerScroll.AddView(content, -1, -2);
+        using var builder = new AlertDialog.Builder(this);
+        var dialog = logViewerDialog = builder.SetView(outerScroll)!.Create()!;
+        CancellationTokenSource? load = null;
+        IReadOnlyList<AppLogFileInfo> files = [];
+        string? selectedFile = null;
+        AppLogLevel? minimum = null;
+        string keyword = "";
+
+        var fileActions = Row(content);
+        var file = CompactButton(fileActions, "当前文件: …", null, trackTheme: false);
+        file.LayoutParameters = new LinearLayout.LayoutParams(0, -2, 3)
+        {
+            LeftMargin = Dp(2), RightMargin = Dp(2), TopMargin = Dp(3), BottomMargin = Dp(3)
+        };
+        file.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
+        Enable(file, false);
+        var reloadButton = CompactButton(fileActions, "刷新", null, trackTheme: false);
+
+        var levelsRow = Row(content);
+        (string Label, AppLogLevel? Level)[] levels =
+            [("全部", null), ("详细", AppLogLevel.Debug), ("信息+", AppLogLevel.Info), ("警告/错误", AppLogLevel.Warn)];
+        var levelButtons = new Button[levels.Length];
+        for (int i = 0; i < levels.Length; i++)
+        {
+            var (label, level) = levels[i];
+            levelButtons[i] = CompactButton(levelsRow, label, null, selected: () => minimum == level, trackTheme: false);
+        }
+
+        var keywordInput = Input(content, "筛选关键词或模块", keyword, trackTheme: false);
+        var outputScroll = new DetailScrollView(this);
+        int outputHeight = IsLandscape
+            ? Math.Max(Dp(110), Math.Min(Dp(155), Resources!.DisplayMetrics!.HeightPixels * 24 / 100))
+            : Math.Min(Dp(320), Resources!.DisplayMetrics!.HeightPixels * 45 / 100);
+        content.AddView(outputScroll, new LinearLayout.LayoutParams(-1, outputHeight)
+        {
+            TopMargin = Dp(4), BottomMargin = Dp(6)
+        });
+        var output = new TextView(this) { TextSize = 11, Typeface = Typeface.Monospace };
+        output.SetTextColor(theme.Text);
+        output.SetTextIsSelectable(true);
+        outputScroll.AddView(output, -1, -2);
+
+        file.Click += (_, _) => ChooseLogFile();
+        reloadButton.Click += (_, _) => Reload(keepScroll: true);
+        for (int i = 0; i < levels.Length; i++)
+        {
+            var level = levels[i].Level;
+            levelButtons[i].Click += (_, _) => SetLevel(level);
+        }
+        keywordInput.TextChanged += (_, _) =>
+        {
+            keyword = keywordInput.Text ?? "";
+            Reload(debounce: true);
+        };
+
+        var actions = Row(content);
+        CompactButton(actions, "复制摘要", CopyDiagnosticSummary, trackTheme: false);
+        CompactButton(actions, "导出日志", StartExportDiagnostics, trackTheme: false);
+        var remainingActions = IsLandscape ? actions : Row(content);
+        CompactButton(remainingActions, "清空日志", () => ConfirmClearLogs(() =>
+        {
+            selectedFile = null;
+            Reload();
+        }), trackTheme: false);
+        CompactButton(remainingActions, "关闭", dialog.Dismiss, trackTheme: false);
+
+        dialog.DismissEvent += (_, _) =>
+        {
+            load?.Cancel();
+            if (logViewerDialog == dialog)
+            {
+                logViewerDialog = null;
+                logFileDialog?.Dismiss();
+            }
+            dialog.Dispose();
+        };
+        dialog.Window?.SetSoftInputMode(SoftInput.StateAlwaysHidden | SoftInput.AdjustResize);
+        dialog.Show();
+        content.RequestFocus();
+        Reload();
+
+        void SetLevel(AppLogLevel? level)
+        {
+            if (minimum == level) return;
+            minimum = level;
+            for (int i = 0; i < levels.Length; i++) Select(levelButtons[i], levels[i].Level == level);
+            Reload();
+        }
+
+        void ChooseLogFile()
+        {
+            if (files.Count == 0 || logFileDialog?.IsShowing == true) return;
+            var pickerContent = Column();
+            pickerContent.Background = theme.Card(true);
+            pickerContent.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+            Label(pickerContent, "选择日志文件", 18, title: true).AccessibilityHeading = true;
+            var pickerScroll = new ScrollView(this);
+            var options = Column();
+            pickerScroll.AddView(options, -1, -2);
+            pickerContent.AddView(pickerScroll, -1, Math.Min(Dp(350), Resources!.DisplayMetrics!.HeightPixels / 2));
+            using var pickerBuilder = new AlertDialog.Builder(this);
+            var picker = logFileDialog = pickerBuilder.SetView(pickerContent)!.Create()!;
+            foreach (var item in files)
+            {
+                string label = $"{(item.IsCrash ? "[崩溃] " : "")}{item.Name} · {FormatLogSize(item.SizeBytes)}";
+                Button(options, label, () =>
+                {
+                    selectedFile = item.Name;
+                    picker.Dismiss();
+                    Reload();
+                }, selected: () => selectedFile == item.Name, trackTheme: false);
+            }
+            CompactButton(Row(pickerContent), "取消", picker.Dismiss, trackTheme: false);
+            picker.DismissEvent += (_, _) =>
+            {
+                if (logFileDialog == picker) logFileDialog = null;
+                picker.Dispose();
+            };
+            picker.Show();
+        }
+
+        async void Reload(bool debounce = false, bool keepScroll = false)
+        {
+            if (logViewerDialog != dialog || !dialog.IsShowing) return;
+            load?.Cancel();
+            var request = load = new CancellationTokenSource();
+            var token = request.Token;
+            string? requestedFile = selectedFile;
+            var requestedLevel = minimum;
+            string requestedKeyword = keyword;
+            try
+            {
+                if (debounce) await Task.Delay(200, token);
+                var result = await runtime.LoadLogViewAsync(requestedFile, requestedLevel, requestedKeyword, token: token);
+                if (token.IsCancellationRequested || logViewerDialog != dialog || !dialog.IsShowing) return;
+
+                bool preserveScroll = keepScroll && requestedFile == result.SelectedFile;
+                bool scrollToEnd = string.IsNullOrWhiteSpace(requestedKeyword) &&
+                    (!preserveScroll || !outputScroll.CanScrollVertically(1));
+                int scrollY = preserveScroll ? outputScroll.ScrollY : 0;
+                files = result.Files;
+                selectedFile = result.SelectedFile;
+                var selected = files.FirstOrDefault(item => item.Name == selectedFile);
+                Set(file, $"当前文件: {selectedFile}");
+                Enable(file, files.Count > 0);
+                string size = selected is null ? "—" : FormatLogSize(selected.SizeBytes);
+                string truncated = result.Truncated ? " · 已截断" : "";
+                string verbose = runtime.Settings.VerboseDiagnostics ? "开启" : "关闭";
+                Set(status, $"{selectedFile} · {size} · 匹配 {result.TotalMatched} 行{truncated} · 详细日志{verbose}");
+                Set(output, result.Lines.Count > 0 ? string.Join("\n", result.Lines) : "没有匹配的日志");
+                outputScroll.Post(() =>
+                {
+                    if (token.IsCancellationRequested || logViewerDialog != dialog || !dialog.IsShowing) return;
+                    outputScroll.ScrollTo(0, scrollToEnd ? Math.Max(0, output.Height - outputScroll.Height) : scrollY);
+                });
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception e)
+            {
+                if (token.IsCancellationRequested || logViewerDialog != dialog || !dialog.IsShowing) return;
+                runtime.Log.Warn("Diagnostics", "Could not load the log viewer.", e);
+                Set(status, "暂时无法读取日志");
+            }
+            finally
+            {
+                if (load == request) load = null;
+                request.Dispose();
+            }
+        }
+    }
+
+    private static string FormatLogSize(long bytes) => bytes switch
+    {
+        >= 1024 * 1024 => $"{bytes / (1024d * 1024):0.#} MB",
+        >= 1024 => $"{bytes / 1024d:0.#} KB",
+        _ => $"{bytes} B"
+    };
+
     private void Preferences()
     {
         bool landscape = IsLandscape;
@@ -993,6 +1272,19 @@ public sealed class MainActivity : Activity
         var package = Input(access, "首选播放器包名", runtime.Settings.PreferredPackage);
         Button(access, "保存首选播放器", () => runtime.UpdateSettings(s => s with { PreferredPackage = package.Text?.Trim() ?? "" }));
 
+        var diagnostics = Card("诊断与日志");
+        var verbose = Toggle(diagnostics, "详细诊断日志", s => s.VerboseDiagnostics,
+            (s, v) => s with { VerboseDiagnostics = v });
+        var diagnosticStatus = Label(diagnostics, "", 12, muted: true);
+        var diagnosticActions = Row(diagnostics);
+        Button(diagnosticActions, "查看日志", OpenLogViewerDialog, primary: true);
+        Button(diagnosticActions, "复制诊断摘要", CopyDiagnosticSummary);
+        diagnosticActions = Row(diagnostics);
+        Button(diagnosticActions, "导出诊断日志", StartExportDiagnostics);
+        Button(diagnosticActions, "清空日志", () => ConfirmClearLogs());
+        int logFiles = 0, crashFiles = 0;
+        nextLogStatsReadAt = 0;
+
         refresh = () =>
         {
             if (lastSettings != runtime.Settings) refreshOverlay();
@@ -1003,21 +1295,21 @@ public sealed class MainActivity : Activity
             Set(listenerAccess, state.Listener ? "通知使用权已授权" : "授予通知使用权");
             Set(notifications, state.Notifications ? "通知已允许" : "允许显示通知");
             Enable(notifications, !state.Notifications);
+            verbose();
+            long now = System.Environment.TickCount64;
+            if (now >= nextLogStatsReadAt || lastSettings?.VerboseDiagnostics != runtime.Settings.VerboseDiagnostics)
+            {
+                var files = runtime.Log.ListFiles();
+                logFiles = files.Count;
+                crashFiles = files.Count(file => file.IsCrash);
+                nextLogStatsReadAt = now + 15_000;
+            }
+            string connection = LyricsNotificationListenerService.IsConnected ? "已连接" : "未连接";
+            Set(diagnosticStatus, $"通知监听 {connection} · 媒体会话 {runtime.Media.PackageName ?? "无"} · " +
+                $"日志文件 {logFiles} 个 · 崩溃 {crashFiles} 份 · 近期告警 {runtime.Log.RecentIssues().Count} 条");
         };
 
-        string versionText = "Luma Lyrics";
-        try
-        {
-            var info = PackageManager?.GetPackageInfo(PackageName!, 0);
-            if (info is not null)
-            {
-#pragma warning disable CS0618
-                long code = OperatingSystem.IsAndroidVersionAtLeast(28) ? info.LongVersionCode : info.VersionCode;
-#pragma warning restore CS0618
-                versionText = $"Luma Lyrics v{info.VersionName} ({code})";
-            }
-        }
-        catch (PackageManager.NameNotFoundException) { }
+        string versionText = runtime.AppVersionLabel == "unknown" ? "Luma Lyrics" : $"Luma Lyrics v{runtime.AppVersionLabel}";
         var versionLabel = Label(body, versionText, 12, muted: true);
         versionLabel.Gravity = GravityFlags.Center;
         versionLabel.SetPadding(0, Dp(4), 0, Dp(12));
@@ -1336,7 +1628,11 @@ public sealed class MainActivity : Activity
     {
         base.OnActivityResult(requestCode, resultCode, data);
         if (resultCode != Result.Ok || data?.Data is not { } uri) return;
-        if (requestCode == FontDocument)
+        if (requestCode == LogExportDocument)
+        {
+            ExportDiagnostics(uri);
+        }
+        else if (requestCode == FontDocument)
         {
             ImportOverlayFont(uri.ToString()!);
         }
@@ -1555,7 +1851,7 @@ public sealed class MainActivity : Activity
         return button;
     }
 
-    private Button CompactButton(LinearLayout row, string text, Action click, Func<bool>? selected = null,
+    private Button CompactButton(LinearLayout row, string text, Action? click, Func<bool>? selected = null,
         bool trackTheme = true)
     {
         var button = Button(row, text, click, selected: selected, trackTheme: trackTheme);

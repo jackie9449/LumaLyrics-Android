@@ -2,6 +2,26 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-04 · Android v1.3.5 (6)：故障排查诊断与日志功能
+
+- **共享日志检索、清空与诊断包组装（`AppLog`、`AppLogDiagnosticsTests`）**：
+  - 在 `LumaLyrics.Infrastructure.AppLog` 新增 `AppLogFileInfo`、`ListFiles()`（活跃日志优先，按修改时间倒序，标识崩溃日志）、`ReadFilteredLines()`（禁止路径穿越、支持 `[DEBUG]`/`[INFO]`/`[WARN]`/`[ERROR]` 级别过滤、关键词筛选与尾部截断计数）、`ClearLogs()`（原子清空日志与近期告警并重建起始日志）及 `BuildDiagnosticBundle()`（合并脱敏摘要、当前日志尾段与最新崩溃日志尾段）。
+  - 新增 `tests/LumaLyrics.Infrastructure.Tests/AppLogDiagnosticsTests.cs`（15 项确定性单测）覆盖文件排序、级别/关键词过滤、路径穿越拦截、清理与诊断包生成。
+- **Android 启动/崩溃/状态变更日志与脱敏诊断报告（`AndroidAppRuntime`、`AndroidMediaSessionSource`、`LyricsOverlayService`）**：
+  - 在 `AndroidSettings` 新增 `VerboseDiagnostics`（默认关闭），启动时调用 `Log.LogStartup("Android 1.3.5 (6)", ...)` 并一次性挂载 `AppDomain.UnhandledException`、`TaskScheduler.UnobservedTaskException` 与 `AndroidEnvironment.UnhandledExceptionRaiser` 写入 `crash-*.log`；按需同步 `Log.VerboseEnabled`。
+  - `AndroidMediaSessionSource` 仅在监听连接、活跃媒体包清单、选中播放器或刷新异常发生状态变化时写日志（不在 1 秒轮询中刷屏）；`AndroidAppRuntime` 与 `LyricsOverlayService` 补充歌词检索来源、手动选词操作、悬浮窗挂载/视口变化等脱敏日志，并提供 `BuildDiagnosticSummary()`、`LoadLogViewAsync()`、`ExportDiagnosticsToUriAsync()`（经 SAF `ACTION_CREATE_DOCUMENT` 导出）与 `ClearLogsAsync()`。
+- **诊断与日志界面（`MainActivity`）**：
+  - 设置页新增「诊断与日志」卡片，含「详细诊断日志」开关、通知监听/媒体会话/文件数/崩溃数/告警数状态摘要，以及「查看日志」「复制诊断摘要」「导出诊断日志」「清空日志」操作；「词库 → 本地缓存与日志」保留预览并补充「查看完整日志」「导出诊断日志」。
+  - 新增主题化 `OpenLogViewerDialog` 弹窗，支持切换当前/历史/崩溃日志、按「全部 / 详细 / 信息+ / 警告/错误」筛选、200ms 防抖关键词过滤、可选文本滚动查看、复制摘要、SAF 导出及二次确认清空；为 `MainActivity` 启用 `LaunchMode.SingleTop` 以便从外部 Intent（如 `openLogs` / `focusOverlay`）热唤起并适配横竖屏弹窗高度。
+- **版本号更新**：将 `LumaLyrics.Android.csproj` 递进至 `1.3.5`（`versionCode=6`），并同步更新 `README.md`。
+- **验证结果**：
+  - 静态检查与 Windows 全量单元测试（`check-q.py` 与 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`）：Core 493/493、Infrastructure 1,026/1,026（含新增 `AppLogDiagnosticsTests` 15/15），合计 1,519 项全部通过（0 失败、0 跳过）；`packages.lock.json` 未变动。
+  - Android Studio 模拟器 `emulator-5554`（`Moment_API_37`，API 37）实测：
+    - 核验 `files/LumaLyricsData/logs/app-20261204.log` 写入 `[Startup] Version=Android 1.3.5 (6) OS=Unix 37.0.0.0 PolicyVersion=35 Verbose=False` 与 `[AndroidMedia]` 监听断开/重连状态变更记录。
+    - 截图核验「设置 → 诊断与日志」卡片与 `Luma Lyrics v1.3.5 (6)` 页脚、「词库 → 本地缓存与日志」新增按钮、「诊断与日志」弹窗竖屏/横屏渲染、`SingleTop` 热投递及 `警告/错误` 过滤（匹配 2 条 `[WARN]`）；`logcat` 无崩溃与 `WindowLeaked`。
+  - `scripts/build-android.ps1 -Configuration Debug -Rid android-arm64`（指定 `ANDROID_HOME` 至本地完整 SDK）构建 0 警告、0 错误，`aapt2 dump badging` 与压缩包目录核验确认 `versionCode='6'`、`versionName='1.3.5'` 与 `lib/arm64-v8a/` 原生库完整，产出 [LumaLyrics-android-arm64-v1.3.5-Signed.apk](file:///e:/Luma%20Lyrics/artifacts/LumaLyrics-android-arm64-v1.3.5-Signed.apk)。
+- **待确认范围**：真机系统文档选择器（SAF `ACTION_CREATE_DOCUMENT`）实写导出文件与真实未捕获异常写入 `crash-*.log` 尚待真机/故障现场验证。
+
 ## 2026-12-04 · Android v1.3.4 (5)：批量获取第二批改进（专辑目录预缓存、曲目明细与移动端手动搜词）
 
 - **当前播放专辑一键预缓存（`AppleAlbumCatalog`、`AppleReleaseCatalog`、`AndroidBatchPrefetchController`、`LyricsOverlayService`）**：

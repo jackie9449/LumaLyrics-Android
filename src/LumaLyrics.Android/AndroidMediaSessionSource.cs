@@ -3,7 +3,6 @@ using Android.Graphics;
 using Android.Media;
 using Android.Media.Session;
 using Android.OS;
-using Android.Util;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
 using MediaController = global::Android.Media.Session.MediaController;
@@ -20,11 +19,17 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
     private MediaController? controller;
     private long generation, revision, nativeTimeline;
     private DateTimeOffset? timelineUtc;
+    private bool? lastConnected;
+    private string lastSessionsKey = "";
+    private string? lastSelectedPkg, lastIssue;
 
     public string? PackageName => controller?.PackageName;
+    public IReadOnlyList<string> ActiveSessionPackages { get; private set; } = [];
+    public string? LastRefreshIssue { get; private set; }
     public PlaybackSnapshot? Latest { get; private set; }
     public Bitmap? CurrentArtwork { get; private set; }
     public event Action<PlaybackSnapshot?>? Changed;
+    internal event Action? DiagnosticsChanged;
 
     public Task StartAsync(CancellationToken token = default)
     {
@@ -46,10 +51,13 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
     internal void Refresh()
     {
         if (listener is null) return;
+        bool connected = LyricsNotificationListenerService.IsConnected;
+        string? issue = null;
         try
         {
-            if (!LyricsNotificationListenerService.IsConnected)
+            if (!connected)
             {
+                ActiveSessionPackages = [];
                 UnregisterListener();
                 Select(null);
                 return;
@@ -62,6 +70,8 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
             }
 
             var sessions = manager.GetActiveSessions(LyricsNotificationListenerService.ComponentName);
+            ActiveSessionPackages = sessions.Select(item => item.PackageName)
+                .OfType<string>().Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
             var preferred = preferredPackage();
             var selected = sessions.FirstOrDefault(item => item.PackageName == preferred &&
                     item.PlaybackState?.State == PlaybackStateCode.Playing)
@@ -70,11 +80,46 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
             Select(selected);
             Sample();
         }
-        catch (Java.Lang.SecurityException)
+        catch (Java.Lang.RuntimeException e)
         {
+            issue = e is Java.Lang.SecurityException
+                ? "Media session access denied." : $"Media session refresh failed ({e.GetType().Name}).";
+            ActiveSessionPackages = [];
             UnregisterListener();
             Select(null);
         }
+        finally
+        {
+            LastRefreshIssue = issue;
+            LogRefreshTransitions(connected);
+        }
+    }
+
+    private void LogRefreshTransitions(bool connected)
+    {
+        string sessionsKey = string.Join(",", ActiveSessionPackages);
+        string? selected = PackageName;
+        string? issue = LastRefreshIssue;
+        if (lastConnected == connected && lastSessionsKey == sessionsKey && lastSelectedPkg == selected && lastIssue == issue)
+            return;
+
+        if (lastConnected != connected)
+            log.Info("AndroidMedia", $"Notification listener {(connected ? "connected" : "disconnected")}.");
+        if (lastSessionsKey != sessionsKey)
+            log.Debug("AndroidMedia", $"Active sessions: {(sessionsKey.Length == 0 ? "none" : sessionsKey)}.");
+        if (lastSelectedPkg != selected)
+            log.Info("AndroidMedia", $"Selected media package: {selected ?? "none"}.");
+        if (lastIssue != issue)
+        {
+            if (issue is null) log.Info("AndroidMedia", "Media session refresh recovered.");
+            else log.Warn("AndroidMedia", issue);
+        }
+
+        lastConnected = connected;
+        lastSessionsKey = sessionsKey;
+        lastSelectedPkg = selected;
+        lastIssue = issue;
+        DiagnosticsChanged?.Invoke();
     }
 
     private void UnregisterListener()
@@ -96,7 +141,6 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
         nativeTimeline = 0;
         timelineUtc = null;
         if (selected is not null && callback is not null) selected.RegisterCallback(callback, handler);
-        Trace($"Session selected: {PackageName ?? "(none)"}");
         if (selected is null) Publish(null);
     }
 
@@ -117,11 +161,7 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
             metadata.GetString(MediaMetadata.MetadataKeyAlbum) ?? "", duration > 0 ? duration : null);
         if (PackageName == "com.apple.android.music") track = TrackMetadata.FromAppleSession(track);
         bool recordingChanged = Latest?.Track != track || Latest.Generation != generation;
-        if (recordingChanged)
-        {
-            revision++;
-            Trace($"Recording changed: revision={revision}");
-        }
+        if (recordingChanged) revision++;
         bool artworkChanged = false;
         if (recordingChanged || CurrentArtwork is null)
         {
@@ -176,10 +216,6 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
         var previous = Latest;
         Latest = snapshot;
         if (!artworkChanged && (snapshot is null ? previous is null : snapshot.HasSameMediaState(previous))) return;
-        if (previous is null || snapshot is null || previous.Generation != snapshot.Generation
-            || previous.Revision != snapshot.Revision || previous.Status != snapshot.Status
-            || previous.Quality != snapshot.Quality)
-            Trace($"Playback changed: state={snapshot?.Status}, positionMs={snapshot?.PositionMs}");
         Changed?.Invoke(snapshot);
     }
 
@@ -198,12 +234,6 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
             case "seek" when state.CanSeek && seekMs is >= 0: controls.SeekTo(seekMs.Value); break;
         }
         return Task.CompletedTask;
-    }
-
-    private void Trace(string text)
-    {
-        Log.Info("LumaLyrics", text);
-        log.Info("AndroidMedia", text);
     }
 
     public ValueTask DisposeAsync()
