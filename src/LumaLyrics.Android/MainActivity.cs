@@ -151,7 +151,7 @@ public sealed class MainActivity : Activity
         resumed = true;
         runtime.Changed += Refresh;
         runtime.Batch.Changed += RefreshBatch;
-        runtime.Media.Refresh();
+        runtime.Media.Refresh(requestRebindIfNeeded: true);
         Refresh();
         RefreshBatch();
         if (listCts is null) reloadTrackList?.Invoke();
@@ -1304,7 +1304,7 @@ public sealed class MainActivity : Activity
                 crashFiles = files.Count(file => file.IsCrash);
                 nextLogStatsReadAt = now + 15_000;
             }
-            string connection = LyricsNotificationListenerService.IsConnected ? "已连接" : "未连接";
+            string connection = LyricsNotificationListenerService.IsConnected ? "已连接" : state.Listener ? "已授权(待重连)" : "未授权";
             Set(diagnosticStatus, $"通知监听 {connection} · 媒体会话 {runtime.Media.PackageName ?? "无"} · " +
                 $"日志文件 {logFiles} 个 · 崩溃 {crashFiles} 份 · 近期告警 {runtime.Log.RecentIssues().Count} 条");
         };

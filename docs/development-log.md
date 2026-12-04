@@ -2,6 +2,24 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-04 · Android v1.3.6 (7)：通知监听未绑定时直接查询媒体会话并修复手动搜词线程异常
+
+- **问题根因（来自真机 `Xiaomi Android 17` 诊断日志）**：
+  - `Listener=True` 且 `ListenerConnected=False`（更新覆盖安装或系统回收后台后 `OnListenerConnected` 尚未重新绑定）时，`AndroidMediaSessionSource.Refresh()` 旧逻辑提前 `return`，既未查询 `MediaSessionManager.GetActiveSessions()` 也未请求重新绑定。
+  - `AndroidAppRuntime.SearchManualLyricsAsync()` 直接在调用线程上下文 `await provider.SearchManualAsync(...)`，触发 `NetworkOnMainThreadException`（`Java.IO.InputStream.Close` 在 `[T1]` 主线程同步执行）。
+- **修复内容**：
+  - **通知监听重连与媒体会话直连（`LyricsNotificationListenerService`、`AndroidMediaSessionSource`、`MainActivity`）**：
+    - 新增节流 `LyricsNotificationListenerService.TryRequestRebind(AppLog, force)`（默认 30 秒冷却、`force` 3 秒冷却，`SetConnected(true)` 重置），在 `MainActivity.OnResume()` 与轮询期间触发系统重新绑定。
+    - `AndroidMediaSessionSource.Refresh()` 结合 `NotificationManager.IsNotificationListenerAccessGranted(ComponentName)` 与 `IsConnected` 判断：只要通知使用权已授予即触发重连请求并继续调用 `GetActiveSessions()`，不因服务暂未绑定放弃选取播放器；状态变更日志细化区分「未授权 / 已授权(待重连) / 已连接」（「设置 → 诊断与日志」同步显示该三态）。
+  - **手动搜词后台线程隔离（`AndroidAppRuntime`）**：
+    - `SearchManualLyricsAsync()` 改用 `Task.Run(() => provider.SearchManualAsync(query, token), token)` 完全切离 Android 主线程，避免 `NetworkOnMainThreadException`。
+- **版本号更新**：将 `LumaLyrics.Android.csproj` 递进至 `1.3.6`（`versionCode=7`），并同步更新 `README.md`。
+- **验证结果**：
+  - 静态检查与 Windows 全量单元测试（`check-q.py` 与 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`）：Core 493/493、Infrastructure 1,026/1,026，合计 1,519 项全部通过（0 失败、0 跳过）；`packages.lock.json` 未变动。
+  - Android Studio 模拟器 `emulator-5554`（`Moment_API_37`，API 37）实测：强退冷启动 `v1.3.6 (7)` 后，在 `app-20261204.log` 实测确认监听服务未完成绑定前即记录 `Requested notification listener rebind.` 与 `Notification listener permission granted (service unbound); querying active media sessions directly.` 并即时选中 `com.apple.android.music`，随后触发 `Notification listener connected.`；`logcat` 无崩溃与 `NetworkOnMainThreadException`。
+  - `scripts/build-android.ps1 -Configuration Debug -Rid android-arm64` 构建 0 警告、0 错误，`aapt2 dump badging` 与压缩包目录核验确认 `versionCode='7'`、`versionName='1.3.6'` 与 `lib/arm64-v8a/` 原生库完整，产出 [LumaLyrics-android-arm64-v1.3.6-Signed.apk](file:///e:/Luma%20Lyrics/artifacts/LumaLyrics-android-arm64-v1.3.6-Signed.apk)。
+- **待确认范围**：小米 HyperOS 真机在 `Listener=True, ListenerConnected=False` 场景下系统 `GetActiveSessions()` 与手动搜词联网表现尚待真机覆盖安装验证。
+
 ## 2026-12-04 · Android v1.3.5 (6)：故障排查诊断与日志功能
 
 - **共享日志检索、清空与诊断包组装（`AppLog`、`AppLogDiagnosticsTests`）**：

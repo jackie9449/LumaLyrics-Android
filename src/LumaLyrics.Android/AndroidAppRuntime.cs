@@ -480,7 +480,7 @@ public sealed class AndroidAppRuntime
 
     public async Task<LyricsLookupResult> SearchManualLyricsAsync(Track query, CancellationToken token)
     {
-        var result = await provider.SearchManualAsync(query, token).ConfigureAwait(false);
+        var result = await Task.Run(() => provider.SearchManualAsync(query, token), token).ConfigureAwait(false);
         return result as LyricsLookupResult ?? new LyricsLookupResult(result);
     }
 

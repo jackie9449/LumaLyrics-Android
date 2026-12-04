@@ -1,3 +1,4 @@
+using Android.App;
 using Android.Content;
 using Android.Graphics;
 using Android.Media;
@@ -14,16 +15,18 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
 {
     private readonly Handler handler = new(Looper.MainLooper!);
     private readonly MediaSessionManager manager = (MediaSessionManager)context.GetSystemService(Context.MediaSessionService)!;
+    private readonly NotificationManager notifications = (NotificationManager)context.GetSystemService(Context.NotificationService)!;
     private SessionListener? listener;
     private ControllerCallback? callback;
     private MediaController? controller;
     private long generation, revision, nativeTimeline;
     private DateTimeOffset? timelineUtc;
-    private bool? lastConnected;
+    private bool? lastConnected, lastGranted;
     private string lastSessionsKey = "";
     private string? lastSelectedPkg, lastIssue;
 
     public string? PackageName => controller?.PackageName;
+    public bool IsListenerAccessGranted { get; private set; }
     public IReadOnlyList<string> ActiveSessionPackages { get; private set; } = [];
     public string? LastRefreshIssue { get; private set; }
     public PlaybackSnapshot? Latest { get; private set; }
@@ -48,20 +51,36 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
         handler.PostDelayed(Poll, 1000);
     }
 
-    internal void Refresh()
+    internal void Refresh() => Refresh(false);
+
+    internal void Refresh(bool requestRebindIfNeeded)
     {
         if (listener is null) return;
         bool connected = LyricsNotificationListenerService.IsConnected;
+        bool granted;
+        try
+        {
+            granted = notifications.IsNotificationListenerAccessGranted(LyricsNotificationListenerService.ComponentName);
+        }
+        catch (Java.Lang.RuntimeException)
+        {
+            granted = connected;
+        }
+
+        IsListenerAccessGranted = granted;
         string? issue = null;
         try
         {
-            if (!connected)
+            if (!granted && !connected)
             {
                 ActiveSessionPackages = [];
                 UnregisterListener();
                 Select(null);
                 return;
             }
+
+            if (granted && !connected)
+                LyricsNotificationListenerService.TryRequestRebind(log, force: requestRebindIfNeeded);
 
             if (!listener.Registered)
             {
@@ -91,20 +110,28 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
         finally
         {
             LastRefreshIssue = issue;
-            LogRefreshTransitions(connected);
+            LogRefreshTransitions(granted, connected);
         }
     }
 
-    private void LogRefreshTransitions(bool connected)
+    private void LogRefreshTransitions(bool granted, bool connected)
     {
         string sessionsKey = string.Join(",", ActiveSessionPackages);
         string? selected = PackageName;
         string? issue = LastRefreshIssue;
-        if (lastConnected == connected && lastSessionsKey == sessionsKey && lastSelectedPkg == selected && lastIssue == issue)
+        if (lastGranted == granted && lastConnected == connected && lastSessionsKey == sessionsKey &&
+            lastSelectedPkg == selected && lastIssue == issue)
             return;
 
-        if (lastConnected != connected)
-            log.Info("AndroidMedia", $"Notification listener {(connected ? "connected" : "disconnected")}.");
+        if (lastConnected != connected || lastGranted != granted)
+        {
+            if (connected)
+                log.Info("AndroidMedia", "Notification listener connected.");
+            else if (granted)
+                log.Info("AndroidMedia", "Notification listener permission granted (service unbound); querying active media sessions directly.");
+            else
+                log.Info("AndroidMedia", "Notification listener permission not granted.");
+        }
         if (lastSessionsKey != sessionsKey)
             log.Debug("AndroidMedia", $"Active sessions: {(sessionsKey.Length == 0 ? "none" : sessionsKey)}.");
         if (lastSelectedPkg != selected)
@@ -116,6 +143,7 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
         }
 
         lastConnected = connected;
+        lastGranted = granted;
         lastSessionsKey = sessionsKey;
         lastSelectedPkg = selected;
         lastIssue = issue;
