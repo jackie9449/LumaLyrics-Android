@@ -2,6 +2,17 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-04 · Android 端多主题美化 UI、桌面端歌词导入、悬浮窗调尺寸与居中模式
+
+- **共享桌面端歌词导入（`DesktopLyricsImport`）**：在 `LumaLyrics.Infrastructure` 新增 `DesktopLyricsImport.Import` 及 `LyricsRepository.MergeDesktop` / `TranslationRepository.MergeDesktop`，支持直接导入桌面端导出的个人资料 ZIP（`.lumalibrary.zip` / `.zip`，含 Zip-Slip 与体积/链接校验）、备份目录或直拷贝的 `lyrics.db` / `translations.db`；合并时自动保留已有手动绑定与高可靠定时歌词并同步写入 `SyncOffsets`。在 `DesktopLyricsImportTests` 新增 3 项单元测试。
+- **Android 端多主题美化 UI**：新增 `AndroidThemeRenderer` 对接桌面端 `AppThemes.All` 6 套主题（液态玻璃、雾白、柔塑、纸间、夜航、构成），重构 `MainActivity` 为「播放 / 词库 / 设置」三页签导航结构；在 `AndroidMediaSessionSource` 补充专辑封面读取，播放页展示圆角专辑封面、实时进度条与快捷控制条，词库页接入系统文件选择器与路径导入桌面备份，设置页提供 6 套应用主题色卡、8 套独立 `OverlayThemes.All` 悬浮预设与实时嵌入式预览。
+- **悬浮窗尺寸调节与居中模式**：抽取 `AndroidOverlayCard` 并扩展 `LyricsOverlayService` / `AndroidAppRuntime`，支持通过设置滑块或解锁态右下角矢量圆点手柄实时调整悬浮窗宽度比例（`45%–100%`）、字号（`12–36 sp`）、内边距（`6–24 dp`）与两行显示开关；新增 `OverlayCenterMode`（水平居中模式），开启时锁定 `TOP | CENTER_HORIZONTAL` 且仅纵向拖拽，关闭时恢复自由位置拖拽。
+- **验证结果**：
+  - Windows 全量单元测试（`./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`）：Core 493/493、Infrastructure 1,009/1,009（含新增 `DesktopLyricsImportTests` 3/3），合计 1,502 项全部通过（0 失败、0 跳过）；`packages.lock.json` 无改动。
+  - Android Studio 模拟器 `emulator-5554`（`Moment_API_37`，API 37，`x86_64`）实测：截图验证「播放」「词库」「设置」三页签及「液态玻璃」「纸间」「雾白」主题切换与独立悬浮预览渲染正常；通过 `ACTION_IMPORT_DESKTOP` 导入桌面测试备份 ZIP（`lyrics=1, translations=1`，含 `450.0ms` 偏移），核对拉取的 `lyrics.db` 与 `translations.db` 落库一致；通过 `ACTION_SET_OVERLAY_SIZE`（64% 宽度 `691px`）、`ACTION_TOGGLE_CENTER`（`TOP CENTER` vs `TOP LEFT`）及解锁态圆形拖角手柄截图核查正常。
+  - `scripts/build-android.ps1 -Configuration Debug -Rid android-arm64` 构建 0 警告、0 错误，核对 `artifacts/LumaLyrics-android-arm64-Signed.apk` 内含 `lib/arm64-v8a/libmonodroid.so` 与 `lib/arm64-v8a/libe_sqlite3.so`。
+- **待确认范围**：物理 ARM64 真机安装运行、真机系统文件选择器授权导入桌面端大库、解锁态触摸手势实操拖角调尺寸，以及其余 3 套主题（`material` / `studio` / `bauhaus`）真机屏摄尚待真机验证。
+
 ## 2026-12-04 · 移植悬浮歌词与批量获取核心功能至 Android（.NET for Android）
 
 - **共享基础设施扩展**：在 `LibraryPrefetcher` 新增 `RunAsync(LibrarySnapshot, CancellationToken, int?)` 重载（与原有 `Library.musicdb` 路径入口共享 `RunCoreAsync` 锁、暂停、去重、两阶段查词与限流退避逻辑），并在 `LibraryTests` 补充对应单测；在 `PersonalLibraryArchive.EnsureOutsideSoftware` 为 Android（`OperatingSystem.IsAndroid()`）放行应用沙盒 `FilesDir` 数据目录，不影响非 Android 平台原有边界校验。

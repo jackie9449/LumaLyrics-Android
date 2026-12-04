@@ -3,6 +3,7 @@ using Android.Content;
 using Android.OS;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
+using Microsoft.Data.Sqlite;
 using OperationCanceledException = System.OperationCanceledException;
 
 namespace LumaLyrics.Android;
@@ -11,6 +12,12 @@ public sealed record AndroidSettings
 {
     public bool OverlayVisible { get; init; } = true;
     public bool OverlayLocked { get; init; } = true;
+    public string UiTheme { get; init; } = AppThemes.Default;
+    public string OverlayPreset { get; init; } = "液态玻璃";
+    public int OverlayWidthPercent { get; init; } = 92;
+    public int OverlayPaddingDp { get; init; } = 12;
+    public bool OverlayTwoLines { get; init; } = true;
+    public bool OverlayCenterMode { get; init; } = true;
     public bool ShowChineseTranslation { get; init; }
     public string ChineseScript { get; init; } = "original";
     public float OverlayFontSizeSp { get; init; } = 20;
@@ -73,6 +80,7 @@ public sealed class AndroidAppRuntime
     public static AndroidAppRuntime Get(Context context) => instance ??= new(context.ApplicationContext!);
 
     private readonly Handler main = new(Looper.MainLooper!);
+    private readonly Context context;
     private readonly string settingsPath, databasePath;
     private readonly ResilientLyricsProvider provider;
     private readonly TranslationWorkflow workflow;
@@ -97,10 +105,14 @@ public sealed class AndroidAppRuntime
     public bool OverlayRunning { get; internal set; }
     public string? OverlayIssue { get; internal set; }
     public string? MatchSource => binding?.DisplaySource;
+    public string LastImportStatus { get; private set; } = "尚未导入";
+    public bool Importing { get; private set; }
+    public bool HasChineseOriginal { get; private set; }
     public event Action? Changed;
 
     private AndroidAppRuntime(Context context)
     {
+        this.context = context;
         DataRoot = Path.Combine(context.FilesDir!.AbsolutePath, "LumaLyricsData");
         PersonalLibraryArchive.EnsureOutsideSoftware(DataRoot);
         Directory.CreateDirectory(DataRoot);
@@ -124,17 +136,113 @@ public sealed class AndroidAppRuntime
 
     internal void Notify() => Changed?.Invoke();
 
-    public void UpdateSettings(Func<AndroidSettings, AndroidSettings> update)
+    public void UpdateSettings(Func<AndroidSettings, AndroidSettings> update, bool persist = true)
     {
         var old = Settings;
         Settings = update(old);
+        if (persist) PersistSettings();
         if (old == Settings) return;
-        try { AndroidData.Write(settingsPath, Settings); }
-        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Warn("AndroidData", "Could not save settings.", e); }
         if (old.PreferredPackage != Settings.PreferredPackage) Media.Refresh();
         if (old.ShowChineseTranslation != Settings.ShowChineseTranslation && media is not null)
             BeginLookup(keepDisplay: true);
         Notify();
+    }
+
+    internal void PersistSettings()
+    {
+        try { AndroidData.Write(settingsPath, Settings); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Warn("AndroidData", "Could not save settings.", e); }
+    }
+
+    public Task<DesktopImportResult> ImportDesktopAsync(string pathOrUri, CancellationToken token = default)
+    {
+        var completion = new TaskCompletionSource<DesktopImportResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+        main.Post(() => Start());
+        return completion.Task;
+
+        async void Start()
+        {
+            if (Importing)
+            {
+                completion.TrySetException(new InvalidOperationException("已有桌面导入正在运行。"));
+                return;
+            }
+            Importing = true;
+            LastImportStatus = "正在导入…";
+            Notify();
+            DesktopImportResult? result = null;
+            Exception? failure = null;
+            try { result = await Task.Run(() => ImportLocalAsync(pathOrUri, token)).ConfigureAwait(false); }
+            catch (Exception e) { failure = e; }
+            main.Post(() =>
+            {
+                Importing = false;
+                if (result is not null)
+                {
+                    LastImportStatus = $"已导入 {result.ImportedLyrics} 首原词、{result.ImportedTranslations} 条译文，跳过 {result.SkippedLyrics} 首原词、{result.SkippedTranslations} 条译文。";
+                    completion.TrySetResult(result);
+                }
+                else if (failure is OperationCanceledException)
+                {
+                    LastImportStatus = "导入已取消。";
+                    completion.TrySetCanceled(token);
+                }
+                else
+                {
+                    LastImportStatus = failure is InvalidDataException ? failure.Message : "导入失败，请检查文件及读取权限。";
+                    Log.Warn("AndroidImport", "Desktop import failed.", failure!);
+                    completion.TrySetException(failure!);
+                }
+                if (media is not null) BeginLookup(keepDisplay: true);
+                Notify();
+            });
+        }
+    }
+
+    private async Task<DesktopImportResult> ImportLocalAsync(string path, CancellationToken token)
+    {
+        string? temporary = null;
+        try
+        {
+            if (path.StartsWith("content://", StringComparison.OrdinalIgnoreCase))
+            {
+                using var uri = global::Android.Net.Uri.Parse(path)!;
+                var resolver = context.ContentResolver!;
+                string? name = null;
+                using (var cursor = resolver.Query(uri, ["_display_name"], null, null, null))
+                    if (cursor?.MoveToFirst() == true) name = cursor.GetString(0);
+                string extension = Path.GetExtension(name ?? uri.LastPathSegment ?? "").ToLowerInvariant();
+                temporary = Path.Combine(context.CacheDir!.AbsolutePath, $"desktop-{Guid.NewGuid():N}{(extension == ".zip" ? ".zip" : ".db")}");
+                using var input = resolver.OpenInputStream(uri) ?? throw new IOException("无法打开桌面文件。");
+                await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    await input.CopyToAsync(output, token).ConfigureAwait(false);
+                path = temporary;
+            }
+            return DesktopLyricsImport.Import(path, DataRoot, token);
+        }
+        finally
+        {
+            if (temporary is not null) File.Delete(temporary);
+        }
+    }
+
+    public (int Tracks, int LyricsDocs, int Translations) GetCacheSummary()
+    {
+        return (Count(databasePath, "Tracks"), Count(databasePath, "LyricsDocuments"),
+            Count(Path.Combine(DataRoot, "translations.db"), "Translations"));
+
+        static int Count(string path, string table)
+        {
+            if (!File.Exists(path)) return 0;
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = path, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 1
+            }.ToString());
+            db.Open();
+            using var query = db.CreateCommand();
+            query.CommandText = $"SELECT COUNT(*) FROM {table}";
+            return Convert.ToInt32(query.ExecuteScalar());
+        }
     }
 
     private void OnMediaChanged(PlaybackSnapshot? snapshot)
@@ -165,6 +273,7 @@ public sealed class AndroidAppRuntime
             binding = null;
             document = null;
             translation = null;
+            HasChineseOriginal = false;
             status = media is null ? "等待播放器" : "正在查找歌词…";
         }
         if (media is not { Track: var track }) return;
@@ -238,6 +347,7 @@ public sealed class AndroidAppRuntime
                     preserveOriginalScript = result?.Raw.Any(c => char.IsLetter(c) && c is
                         >= '\u3040' and <= '\u30ff' or >= '\u31f0' and <= '\u31ff' or >= '\uff66' and <= '\uff9f'
                         or >= '\u1100' and <= '\u11ff' or >= '\u3130' and <= '\u318f' or >= '\uac00' and <= '\ud7af') == true;
+                    HasChineseOriginal = !preserveOriginalScript && result?.Raw.Any(c => c is >= '\u3400' and <= '\u9fff') == true;
                     status = message;
                 });
             }

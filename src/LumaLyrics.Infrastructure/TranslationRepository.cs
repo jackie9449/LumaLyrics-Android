@@ -49,15 +49,24 @@ public sealed class TranslationRepository : IDisposable
         var translation=Read(content);
         return translation.Lines.All(l=>l.GroupIndex<document.Groups.Count && TranslationAlignment.IsLyricText(document.Groups[l.GroupIndex].Text))?translation:null;
     }
-    static ChineseTranslation Read(string content)
+    internal static ChineseTranslation Read(string content)
     {if(content.Length>4*1024*1024)throw new InvalidDataException("中文译文记录过大。");var t=JsonSerializer.Deserialize<ChineseTranslation>(content)??throw new InvalidDataException("中文译文为空。");Validate(t);return t;}
     public void Save(Track input,ChineseTranslation translation,bool manual=false)
+        => SaveCore(input,translation,manual,skipIdentical:false);
+
+    internal bool MergeDesktop(Track track,ChineseTranslation translation,bool manual)
+        => SaveCore(track,translation,manual,skipIdentical:true);
+
+    private bool SaveCore(Track input,ChineseTranslation translation,bool manual,bool skipIdentical)
     {
         Validate(translation);var track=TrackMetadata.FromAppleSession(input);
-        Execute("""
+        using var command=Command("""
             INSERT INTO Translations(Fingerprint,SourceHash,Duration,Title,Artist,Album,Content,Manual) VALUES($f,$h,$d,$t,$a,$al,$c,$m)
-            ON CONFLICT(Fingerprint,SourceHash) DO UPDATE SET Content=excluded.Content,Manual=excluded.Manual,Duration=excluded.Duration WHERE Translations.Manual=0 OR excluded.Manual=1
-            """,("$f",track.Fingerprint),("$h",translation.SourceHash),("$d",track.DurationMs),("$t",track.Title),("$a",track.Artist),("$al",track.Album),("$c",JsonSerializer.Serialize(translation)),("$m",manual));
+            ON CONFLICT(Fingerprint,SourceHash) DO UPDATE SET Content=excluded.Content,Manual=excluded.Manual,Duration=excluded.Duration
+            WHERE (Translations.Manual=0 OR excluded.Manual=1)
+              AND (NOT $skip OR Translations.Manual<>excluded.Manual OR Translations.Content<>excluded.Content)
+            """,("$f",track.Fingerprint),("$h",translation.SourceHash),("$d",track.DurationMs),("$t",track.Title),("$a",track.Artist),("$al",track.Album),("$c",JsonSerializer.Serialize(translation)),("$m",manual),("$skip",skipIdentical));
+        return command.ExecuteNonQuery()==1;
     }
     public bool SaveMissing(Track input,ChineseTranslation translation)
     {

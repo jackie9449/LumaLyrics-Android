@@ -8,6 +8,7 @@ using Android.OS;
 using Android.Runtime;
 using Android.Views;
 using Android.Widget;
+using LumaLyrics.Infrastructure;
 
 namespace LumaLyrics.Android;
 
@@ -22,6 +23,10 @@ public sealed class LyricsOverlayService : Service
     public const string LockAction = Prefix + "TOGGLE_LOCK";
     public const string TranslationAction = Prefix + "TOGGLE_TRANSLATION";
     public const string BatchAction = Prefix + "RUN_BATCH";
+    public const string CenterAction = Prefix + "TOGGLE_CENTER";
+    public const string ThemeAction = Prefix + "SET_THEME";
+    public const string SizeAction = Prefix + "SET_OVERLAY_SIZE";
+    public const string ImportAction = Prefix + "IMPORT_DESKTOP";
     private const string ChannelId = "luma_overlay";
     private const int NotificationId = 10;
 
@@ -30,8 +35,12 @@ public sealed class LyricsOverlayService : Service
     private IWindowManager window = null!;
     private NotificationManager notifications = null!;
     private WindowManagerLayoutParams? layout;
-    private LinearLayout? card;
-    private TextView primary = null!, translation = null!, next = null!;
+    private FrameLayout? card;
+    private AndroidOverlayCard content = null!;
+    private View handle = null!;
+    private readonly CancellationTokenSource lifetime = new();
+    private AndroidSettings? resizeDraft;
+    private bool resizing;
     private bool attached, foreground, dragging;
     private float startX, startY;
     private int originX, originY;
@@ -81,6 +90,25 @@ public sealed class LyricsOverlayService : Service
             case VisibleAction: runtime.UpdateSettings(s => s with { OverlayVisible = !s.OverlayVisible }); break;
             case LockAction: runtime.UpdateSettings(s => s with { OverlayLocked = !s.OverlayLocked }); break;
             case TranslationAction: runtime.UpdateSettings(s => s with { ShowChineseTranslation = !s.ShowChineseTranslation }); break;
+            case CenterAction: runtime.UpdateSettings(s => s with { OverlayCenterMode = !s.OverlayCenterMode }); break;
+            case ThemeAction:
+                var theme = intent.GetStringExtra("theme");
+                if (OverlayThemes.All.Any(item => item.Name == theme))
+                    runtime.UpdateSettings(s => s with { OverlayPreset = theme! });
+                else if (AppThemes.All.Any(item => item.Id == theme))
+                    runtime.UpdateSettings(s => s with { UiTheme = theme! });
+                break;
+            case SizeAction:
+                runtime.UpdateSettings(s => s with
+                {
+                    OverlayWidthPercent = Math.Clamp(intent.GetIntExtra("widthPercent", s.OverlayWidthPercent), 45, 100),
+                    OverlayFontSizeSp = intent.HasExtra("fontSizeSp") ? Math.Clamp(intent.GetIntExtra("fontSizeSp", 20), 12, 36) : s.OverlayFontSizeSp,
+                    OverlayPaddingDp = Math.Clamp(intent.GetIntExtra("paddingDp", s.OverlayPaddingDp), 6, 24)
+                });
+                break;
+            case ImportAction:
+                _ = ImportDesktop(intent.GetStringExtra("path"));
+                break;
             case BatchAction:
                 int maximum = intent.GetIntExtra("max", -1);
                 runtime.Batch.Start(intent.GetStringExtra("source") ?? "history", intent.GetStringExtra("path"),
@@ -89,6 +117,33 @@ public sealed class LyricsOverlayService : Service
         }
         runtime.Notify();
         return StartCommandResult.NotSticky;
+    }
+
+    private async Task ImportDesktop(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            global::Android.Util.Log.Warn("LumaLyrics", "Desktop import requires a path.");
+            return;
+        }
+        try
+        {
+            var result = await runtime.ImportDesktopAsync(path, lifetime.Token);
+            global::Android.Util.Log.Info("LumaLyrics", $"Desktop import complete ({result.SourceKind}): lyrics={result.ImportedLyrics}, skippedLyrics={result.SkippedLyrics}, translations={result.ImportedTranslations}, skippedTranslations={result.SkippedTranslations}");
+        }
+        catch (Exception e)
+        {
+            global::Android.Util.Log.Warn("LumaLyrics", $"Desktop import ended: {e.GetType().Name}");
+        }
+    }
+
+    public override void OnConfigurationChanged(global::Android.Content.Res.Configuration? newConfig)
+    {
+        base.OnConfigurationChanged(newConfig);
+        dragging = resizing = false;
+        resizeDraft = null;
+        applied = null;
+        Refresh();
     }
 
     private Notification BuildNotification()
@@ -154,7 +209,7 @@ public sealed class LyricsOverlayService : Service
 
         var frame = runtime.Frame();
         bool placeholder = frame.StatusText is "正在查找歌词…" or "等待播放进度";
-        bool hasText = frame.PrimaryLine.Length + frame.TranslationLine.Length + frame.NextLine.Length > 0;
+        bool hasText = frame.PrimaryLine.Length + frame.TranslationLine.Length + (settings.OverlayTwoLines ? frame.NextLine.Length : 0) > 0;
         if (!settings.OverlayVisible || frame.Instrumental || frame.CurrentTrack is null || (!hasText && !placeholder))
         {
             Detach();
@@ -164,11 +219,14 @@ public sealed class LyricsOverlayService : Service
         try
         {
             if (card is null) CreateCard();
-            bool changed = applied != settings;
-            if (changed) ApplyAppearance(settings);
-            SetLine(primary, hasText ? frame.PrimaryLine : frame.StatusText);
-            SetLine(translation, frame.TranslationLine);
-            SetLine(next, frame.NextLine);
+            if (settings.OverlayLocked) { dragging = resizing = false; resizeDraft = null; }
+            var appearance = resizeDraft is { } draft ? settings with
+            {
+                OverlayWidthPercent = draft.OverlayWidthPercent, OverlayFontSizeSp = draft.OverlayFontSizeSp
+            } : settings;
+            bool changed = !SameAppearance(applied, appearance);
+            if (changed) ApplyAppearance(appearance);
+            content.ShowLines(hasText ? frame.PrimaryLine : frame.StatusText, frame.TranslationLine, frame.NextLine);
             if (!attached)
             {
                 window.AddView(card!, layout!);
@@ -192,54 +250,70 @@ public sealed class LyricsOverlayService : Service
 
     private void CreateCard()
     {
-        var screen = Resources!.DisplayMetrics!;
-        card = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        card.SetPadding(Dp(14), Dp(10), Dp(14), Dp(10));
-        primary = AddLine(Color.White);
-        translation = AddLine(Color.Rgb(226, 216, 255));
-        next = AddLine(Color.Rgb(187, 185, 204));
-        layout = new WindowManagerLayoutParams(Math.Min(screen.WidthPixels - Dp(24), Dp(480)), -2,
-            WindowManagerTypes.ApplicationOverlay, WindowManagerFlags.NotFocusable, Format.Translucent)
-        {
-            Gravity = GravityFlags.Top | GravityFlags.Left
-        };
+        card = new FrameLayout(this);
+        content = new AndroidOverlayCard(this);
+        card.AddView(content, -1, -2);
+        handle = new View(this) { ContentDescription = "拖动调整悬浮歌词大小" };
+        var gripParams = new FrameLayout.LayoutParams(Dp(18), Dp(18), GravityFlags.Bottom | GravityFlags.Right);
+        gripParams.SetMargins(0, 0, Dp(6), Dp(6));
+        card.AddView(handle, gripParams);
+        layout = new WindowManagerLayoutParams(-2, -2, WindowManagerTypes.ApplicationOverlay,
+            WindowManagerFlags.NotFocusable, Format.Translucent);
         card.Touch += Drag;
-
-        TextView AddLine(Color color)
+        handle.Touch += Resize;
+        card.LayoutChange += (_, args) =>
         {
-            var line = new TextView(this) { Gravity = GravityFlags.Center, ImportantForAccessibility = ImportantForAccessibility.No };
-            line.SetTextColor(color);
-            line.SetShadowLayer(Dp(2), 0, Dp(1), Color.Black);
-            line.SetMaxLines(3);
-            card.AddView(line, -1, -2);
-            return line;
-        }
+            if (!attached || args.Bottom - args.Top == args.OldBottom - args.OldTop) return;
+            int y = layout.Y;
+            ClampPosition();
+            if (y != layout.Y) window.UpdateViewLayout(card, layout);
+        };
     }
+
+    private static bool SameAppearance(AndroidSettings? old, AndroidSettings current) => old is not null &&
+        old.OverlayPreset == current.OverlayPreset && old.OverlayWidthPercent == current.OverlayWidthPercent &&
+        old.OverlayFontSizeSp == current.OverlayFontSizeSp && old.OverlayPaddingDp == current.OverlayPaddingDp &&
+        old.OverlayOpacity == current.OverlayOpacity && old.OverlayTwoLines == current.OverlayTwoLines &&
+        old.OverlayCenterMode == current.OverlayCenterMode && old.OverlayLocked == current.OverlayLocked &&
+        old.OverlayX == current.OverlayX && old.OverlayY == current.OverlayY && old.OverlayYFraction == current.OverlayYFraction;
 
     private void ApplyAppearance(AndroidSettings settings)
     {
         var screen = Resources!.DisplayMetrics!;
-        var positionChanged = applied is null || applied.OverlayX != settings.OverlayX || applied.OverlayY != settings.OverlayY;
+        var positionChanged = applied is null || applied.OverlayCenterMode != settings.OverlayCenterMode ||
+            applied.OverlayX != settings.OverlayX || applied.OverlayY != settings.OverlayY;
         applied = settings;
-        layout!.Flags = WindowManagerFlags.NotFocusable | WindowManagerFlags.LayoutInScreen
+        int max = Math.Max(1, screen.WidthPixels - Dp(12));
+        layout!.Width = Math.Clamp((int)(screen.WidthPixels * Math.Clamp(settings.OverlayWidthPercent, 45, 100) / 100f),
+            Math.Min(Dp(160), max), max);
+        layout.Gravity = GravityFlags.Top | (settings.OverlayCenterMode ? GravityFlags.CenterHorizontal : GravityFlags.Left);
+        layout.Flags = WindowManagerFlags.NotFocusable | WindowManagerFlags.LayoutInScreen
             | (settings.OverlayLocked ? WindowManagerFlags.NotTouchable : 0);
-        // Android 12 filters touches through untrusted overlays above the obscuring-opacity limit.
+        // Android filters touches through untrusted overlays above this opacity.
         layout.Alpha = settings.OverlayLocked && OperatingSystem.IsAndroidVersionAtLeast(31)
             ? (GetSystemService(InputService) as InputManager)?.MaximumObscuringOpacityForTouch ?? .8f : 1f;
         if (positionChanged && !dragging)
         {
-            layout.X = Math.Clamp(settings.OverlayX ?? (screen.WidthPixels - layout.Width) / 2, 0, Math.Max(0, screen.WidthPixels - layout.Width));
-            layout.Y = Math.Clamp(settings.OverlayY ?? (int)(screen.HeightPixels * settings.OverlayYFraction), 0, Math.Max(0, screen.HeightPixels - Dp(80)));
+            layout.X = settings.OverlayX ?? (screen.WidthPixels - layout.Width) / 2;
+            layout.Y = settings.OverlayY ?? (int)(screen.HeightPixels * settings.OverlayYFraction);
         }
-        var background = new GradientDrawable();
-        background.SetCornerRadius(Dp(20));
-        float opacity = Math.Clamp(settings.OverlayOpacity / Math.Max(.01f, layout.Alpha), 0, 1);
-        background.SetColor(Color.Argb((int)(255 * opacity), 24, 21, 34));
-        background.SetStroke(Dp(1), Color.Argb((int)(58 * opacity), 209, 195, 247));
-        card!.Background = background;
-        primary.TextSize = settings.OverlayFontSizeSp;
-        translation.TextSize = Math.Max(12, settings.OverlayFontSizeSp - 3);
-        next.TextSize = Math.Max(11, settings.OverlayFontSizeSp - 5);
+        ClampPosition();
+        content.Apply(settings, layout.Alpha);
+        var appearance = (OverlayThemes.All.FirstOrDefault(theme => theme.Name == settings.OverlayPreset) ?? OverlayThemes.All[0]).Appearance;
+        var accent = Color.ParseColor(appearance.Accent);
+        var grip = new GradientDrawable();
+        grip.SetCornerRadius(Dp(9));
+        grip.SetColor(Color.Argb(180, accent.R, accent.G, accent.B));
+        grip.SetStroke(Dp(1), Color.ParseColor(appearance.Color));
+        handle.Background = grip;
+        handle.Visibility = settings.OverlayLocked ? ViewStates.Gone : ViewStates.Visible;
+    }
+
+    private void ClampPosition()
+    {
+        var screen = Resources!.DisplayMetrics!;
+        layout!.X = runtime.Settings.OverlayCenterMode ? 0 : Math.Clamp(layout.X, 0, Math.Max(0, screen.WidthPixels - layout.Width));
+        layout.Y = Math.Clamp(layout.Y, 0, Math.Max(0, screen.HeightPixels - Math.Max(Dp(28), card!.Height)));
     }
 
     private void Drag(object? sender, View.TouchEventArgs args)
@@ -255,36 +329,72 @@ public sealed class LyricsOverlayService : Service
                 originY = layout.Y;
                 break;
             case MotionEventActions.Move when dragging && touch.PointerCount == 1:
-                var screen = Resources!.DisplayMetrics!;
-                layout.X = Math.Clamp(originX + (int)(touch.RawX - startX), 0, Math.Max(0, screen.WidthPixels - card.Width));
-                layout.Y = Math.Clamp(originY + (int)(touch.RawY - startY), 0, Math.Max(0, screen.HeightPixels - card.Height));
+                layout.X = originX + (int)(touch.RawX - startX);
+                layout.Y = originY + (int)(touch.RawY - startY);
+                ClampPosition();
                 if (attached) window.UpdateViewLayout(card, layout);
                 break;
             case MotionEventActions.Up when dragging:
                 dragging = false;
-                runtime.UpdateSettings(s => s with { OverlayX = layout.X, OverlayY = layout.Y });
+                runtime.UpdateSettings(s => s with { OverlayX = s.OverlayCenterMode ? s.OverlayX : layout.X, OverlayY = layout.Y });
                 card.PerformClick();
                 break;
-            case MotionEventActions.PointerDown or MotionEventActions.Cancel:
+            case MotionEventActions.PointerDown or MotionEventActions.Cancel when dragging:
                 dragging = false;
                 layout.X = originX;
                 layout.Y = originY;
+                ClampPosition();
                 if (attached) window.UpdateViewLayout(card, layout);
                 break;
         }
         args.Handled = true;
     }
 
-    private static void SetLine(TextView view, string text)
+    private void Resize(object? sender, View.TouchEventArgs args)
     {
-        if (view.Text != text) view.Text = text;
-        var visibility = text.Length == 0 ? ViewStates.Gone : ViewStates.Visible;
-        if (view.Visibility != visibility) view.Visibility = visibility;
+        if (args.Event is not { } touch || runtime.Settings.OverlayLocked) return;
+        switch (touch.ActionMasked)
+        {
+            case MotionEventActions.Down:
+                resizing = true;
+                startX = touch.RawX;
+                startY = touch.RawY;
+                resizeDraft = runtime.Settings;
+                break;
+            case MotionEventActions.Move when resizing && touch.PointerCount == 1:
+                var settings = runtime.Settings;
+                var screen = Resources!.DisplayMetrics!;
+                float scale = settings.OverlayCenterMode ? 2 : 1;
+                resizeDraft = settings with
+                {
+                    OverlayWidthPercent = Math.Clamp(settings.OverlayWidthPercent +
+                        (int)Math.Round((touch.RawX - startX) * scale * 100 / screen.WidthPixels), 45, 100),
+                    OverlayFontSizeSp = Math.Clamp(settings.OverlayFontSizeSp +
+                        (int)Math.Round((touch.RawY - startY) / Dp(4)), 12, 36)
+                };
+                handler.RemoveCallbacks(DrawFrame);
+                DrawFrame();
+                break;
+            case MotionEventActions.Up when resizing && resizeDraft is { } draft:
+                resizing = false;
+                resizeDraft = null;
+                runtime.UpdateSettings(s => s with { OverlayWidthPercent = draft.OverlayWidthPercent, OverlayFontSizeSp = draft.OverlayFontSizeSp });
+                handle.PerformClick();
+                break;
+            case MotionEventActions.PointerDown or MotionEventActions.Cancel when resizing:
+                resizing = false;
+                resizeDraft = null;
+                Refresh();
+                break;
+        }
+        args.Handled = true;
     }
 
     private void Detach()
     {
-        dragging = false;
+        dragging = resizing = false;
+        resizeDraft = null;
+        applied = null;
         if (!attached) return;
         attached = false;
         try { window.RemoveViewImmediate(card!); }
@@ -293,6 +403,8 @@ public sealed class LyricsOverlayService : Service
 
     public override void OnDestroy()
     {
+        lifetime.Cancel();
+        lifetime.Dispose();
         runtime.Changed -= Refresh;
         runtime.Batch.Changed -= UpdateNotification;
         handler.RemoveCallbacksAndMessages(null);

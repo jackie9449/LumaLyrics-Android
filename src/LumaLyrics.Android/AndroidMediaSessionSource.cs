@@ -1,4 +1,5 @@
 using Android.Content;
+using Android.Graphics;
 using Android.Media;
 using Android.Media.Session;
 using Android.OS;
@@ -22,6 +23,7 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
 
     public string? PackageName => controller?.PackageName;
     public PlaybackSnapshot? Latest { get; private set; }
+    public Bitmap? CurrentArtwork { get; private set; }
     public event Action<PlaybackSnapshot?>? Changed;
 
     public Task StartAsync(CancellationToken token = default)
@@ -88,6 +90,7 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
         if (controller is null ? selected is null : controller.SessionToken!.Equals(selected?.SessionToken)) return;
         if (controller is not null && callback is not null) controller.UnregisterCallback(callback);
         controller = selected;
+        SetArtwork(null);
         callback = selected is null ? null : new(this);
         generation++;
         nativeTimeline = 0;
@@ -104,6 +107,7 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
         var title = metadata?.GetString(MediaMetadata.MetadataKeyTitle);
         if (string.IsNullOrWhiteSpace(title))
         {
+            SetArtwork(null);
             Publish(null);
             return;
         }
@@ -112,10 +116,25 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
         var track = new Track(title, metadata.GetString(MediaMetadata.MetadataKeyArtist) ?? "",
             metadata.GetString(MediaMetadata.MetadataKeyAlbum) ?? "", duration > 0 ? duration : null);
         if (PackageName == "com.apple.android.music") track = TrackMetadata.FromAppleSession(track);
-        if (Latest?.Track != track || Latest.Generation != generation)
+        bool recordingChanged = Latest?.Track != track || Latest.Generation != generation;
+        if (recordingChanged)
         {
             revision++;
             Trace($"Recording changed: revision={revision}");
+        }
+        bool artworkChanged = false;
+        if (recordingChanged || CurrentArtwork is null)
+        {
+            using var cover = metadata.GetBitmap(MediaMetadata.MetadataKeyAlbumArt) ?? metadata.GetBitmap(MediaMetadata.MetadataKeyArt);
+            Bitmap? artwork = null;
+            if (cover is not null)
+            {
+                float scale = Math.Min(1f, 384f / Math.Max(cover.Width, cover.Height));
+                artwork = scale < 1 ? Bitmap.CreateScaledBitmap(cover, Math.Max(1, (int)(cover.Width * scale)),
+                    Math.Max(1, (int)(cover.Height * scale)), true) : cover.Copy(Bitmap.Config.Argb8888!, false);
+            }
+            artworkChanged = CurrentArtwork is not null || artwork is not null;
+            SetArtwork(artwork);
         }
 
         var state = controller.PlaybackState;
@@ -142,14 +161,21 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
             Supports(PlaybackState.ActionPlay | PlaybackState.ActionPlayPause),
             Supports(PlaybackState.ActionPause | PlaybackState.ActionPlayPause),
             Supports(PlaybackState.ActionSkipToNext), Supports(PlaybackState.ActionSkipToPrevious),
-            Supports(PlaybackState.ActionSeekTo)));
+            Supports(PlaybackState.ActionSeekTo)), artworkChanged);
     }
 
-    private void Publish(PlaybackSnapshot? snapshot)
+    private void SetArtwork(Bitmap? artwork)
+    {
+        var previous = CurrentArtwork;
+        CurrentArtwork = artwork;
+        previous?.Dispose();
+    }
+
+    private void Publish(PlaybackSnapshot? snapshot, bool artworkChanged = false)
     {
         var previous = Latest;
         Latest = snapshot;
-        if (snapshot is null ? previous is null : snapshot.HasSameMediaState(previous)) return;
+        if (!artworkChanged && (snapshot is null ? previous is null : snapshot.HasSameMediaState(previous))) return;
         if (previous is null || snapshot is null || previous.Generation != snapshot.Generation
             || previous.Revision != snapshot.Revision || previous.Status != snapshot.Status
             || previous.Quality != snapshot.Quality)

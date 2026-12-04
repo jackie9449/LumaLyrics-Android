@@ -132,11 +132,25 @@ public sealed class LyricsRepository : ILyricsRepository, IDisposable
             providerJson:selected.RawJson,expectedLibrary:expectedLibrary,preserveReliable:true);
     }
     public LyricsBinding Save(Track track, string raw, string source, bool manual, bool instrumental = false, bool plain = false, string? providerJson = null,LibraryQueueItem? expectedLibrary=null,bool onlyIfMissing=false,bool preserveReliable=false,string? expectedBindingId=null)
+        => SaveCore(track,raw,source,manual,instrumental,plain,providerJson,expectedLibrary,onlyIfMissing,preserveReliable,expectedBindingId,null,out _);
+
+    internal bool MergeDesktop(Track track,string raw,string source,bool manual,bool instrumental,bool plain,string? providerJson,double offset)
     {
+        SaveCore(track,raw,source,manual,instrumental,plain,providerJson,null,false,!manual,null,offset,out bool changed);
+        return changed;
+    }
+
+    private LyricsBinding SaveCore(Track track,string raw,string source,bool manual,bool instrumental,bool plain,string? providerJson,
+        LibraryQueueItem? expectedLibrary,bool onlyIfMissing,bool preserveReliable,string? expectedBindingId,double? importOffset,out bool changed)
+    {
+        changed=false;
         track=TrackMetadata.FromAppleSession(track);
         using var tx = db.BeginTransaction(deferred:false);
         if(expectedLibrary is {} member)RequireCurrentLibraryMember(track,member);
         var current=FindReadOnly(track);
+        if(importOffset is double offset && current is not null && current.Raw==raw && current.Source==source &&
+            current.Manual==manual && current.Instrumental==instrumental && current.Plain==plain && current.OffsetMs==offset)
+        {tx.Commit();return current;}
         if(manual && expectedLibrary is not null && current?.Id!=expectedBindingId)
             throw new InvalidDataException("所选歌曲的原词已变化，请从歌曲列表重新打开手动查词。");
         if(current?.Manual==true && !manual){tx.Commit();return current;}
@@ -148,9 +162,15 @@ public sealed class LyricsRepository : ILyricsRepository, IDisposable
         string trackId = FindTrack(track) ?? Guid.NewGuid().ToString("N");
         UpsertTrack(trackId,track,updateDuration:true);
         var binding=ReplaceBinding(trackId,raw,source,manual,instrumental,plain,providerJson);
+        if(importOffset is double importedOffset && importedOffset!=0)
+        {
+            SetOffset(binding.Id,importedOffset);
+            binding=binding with{OffsetMs=importedOffset};
+        }
         bool automaticReady=LibraryPrefetcher.QualityOf(binding,track);
         Execute("UPDATE LibraryTracks SET State=$state,LyricsKind=$kind,RetryUtc=NULL,Detail=NULL WHERE Fingerprint=$f AND ($d IS NULL OR Duration IS NULL OR ABS(Duration-$d)<=5000)",("$state",manual?"Manual":automaticReady?"Cached":"Incomplete"),("$kind",automaticReady?instrumental?"Instrumental":"Synced":""),("$f",track.Fingerprint),("$d",track.DurationMs));
         tx.Commit(); ClearFailure(track);
+        changed=true;
         return binding;
     }
     public IReadOnlyList<(LibraryQueueItem Member, LyricsBinding Binding)> SaveManualInstrumentalBatch(
