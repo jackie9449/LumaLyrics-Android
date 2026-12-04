@@ -31,6 +31,7 @@ public sealed class LyricsOverlayService : Service
     public const string ImportAction = Prefix + "IMPORT_DESKTOP";
     public const string MenuAction = Prefix + "TOGGLE_MENU";
     public const string AppearanceAction = Prefix + "SET_OVERLAY_APPEARANCE";
+    public const string OffsetAction = Prefix + "ADJUST_OFFSET";
     private const string ChannelId = "luma_overlay";
     private const int NotificationId = 10;
 
@@ -40,6 +41,8 @@ public sealed class LyricsOverlayService : Service
     private LinearLayout? menuView;
     private WindowManagerLayoutParams? menuLayout;
     private Button? menuTranslation, menuCenter, menuPlay;
+    private Button? menuOffsetReset;
+    private Button[]? menuOffsetButtons;
     private OverlayAppearance? menuAppearance;
     private bool moved;
     private int touchSlop;
@@ -125,6 +128,22 @@ public sealed class LyricsOverlayService : Service
                 break;
             case AppearanceAction:
                 SetOverlayAppearance(intent);
+                break;
+            case OffsetAction:
+                string scope = intent.GetStringExtra("scope") ?? "song";
+                bool reset = intent.GetBooleanExtra("reset", false);
+                if (scope == "global")
+                {
+                    if (reset) runtime.SetGlobalOffset(0);
+                    else if (intent.HasExtra("setMs")) runtime.SetGlobalOffset(intent.GetIntExtra("setMs", 0));
+                    else if (intent.HasExtra("deltaMs")) runtime.AdjustGlobalOffset(intent.GetIntExtra("deltaMs", 0));
+                }
+                else
+                {
+                    if (reset) runtime.SetSongOffset(0);
+                    else if (intent.HasExtra("setMs")) runtime.SetSongOffset(intent.GetIntExtra("setMs", 0));
+                    else if (intent.HasExtra("deltaMs")) runtime.AdjustSongOffset(intent.GetIntExtra("deltaMs", 0));
+                }
                 break;
             case ImportAction:
                 _ = ImportDesktop(intent.GetStringExtra("path"));
@@ -405,6 +424,13 @@ public sealed class LyricsOverlayService : Service
         Add(second, "锁定", () => runtime.UpdateSettings(s => s with { OverlayLocked = true }));
         Add(second, "主窗", () => OpenMain(false));
         Add(second, "隐藏", () => runtime.UpdateSettings(s => s with { OverlayVisible = false }));
+        var third = AddRow();
+        menuOffsetButtons = new Button[5];
+        menuOffsetButtons[0] = Add(third, "−0.5s", () => runtime.AdjustSongOffset(-500));
+        menuOffsetButtons[1] = Add(third, "−0.1s", () => runtime.AdjustSongOffset(-100));
+        menuOffsetButtons[2] = menuOffsetReset = Add(third, "+0.0s", () => runtime.SetSongOffset(0));
+        menuOffsetButtons[3] = Add(third, "+0.1s", () => runtime.AdjustSongOffset(100));
+        menuOffsetButtons[4] = Add(third, "+0.5s", () => runtime.AdjustSongOffset(500));
 
         menuView = menu;
         menuLayout = new WindowManagerLayoutParams(-2, -2, WindowManagerTypes.ApplicationOverlay,
@@ -433,7 +459,8 @@ public sealed class LyricsOverlayService : Service
 
         Button Add(LinearLayout row, string text, Action action)
         {
-            var button = new Button(this) { Text = text, TextSize = 13 };
+            var button = new Button(this) { Text = text, TextSize = 12 };
+            button.SetSingleLine(true);
             button.SetAllCaps(false);
             button.SetMinimumWidth(0);
             button.SetMinWidth(0);
@@ -472,6 +499,15 @@ public sealed class LyricsOverlayService : Service
         }
         SetSelection(menuTranslation!, settings.ShowChineseTranslation);
         SetSelection(menuCenter!, settings.OverlayCenterMode);
+        bool canAdjustSongOffset = runtime.CanAdjustSongOffset;
+        string offsetText = AndroidAppRuntime.FormatCompactOffsetSeconds(runtime.SongOffsetMs);
+        if (menuOffsetReset!.Text != offsetText) menuOffsetReset.Text = offsetText;
+        foreach (var button in menuOffsetButtons!)
+        {
+            button.Enabled = canAdjustSongOffset;
+            button.Alpha = canAdjustSongOffset ? 1f : .45f;
+        }
+        SetSelection(menuOffsetReset, canAdjustSongOffset && Math.Abs(runtime.SongOffsetMs) >= 1);
         string playText = state == PlayState.Playing ? "暂停" : "播放";
         if (menuPlay!.Text != playText) menuPlay.Text = playText;
 
@@ -564,6 +600,8 @@ public sealed class LyricsOverlayService : Service
         menuLayout = null;
         menuAppearance = null;
         menuTranslation = menuCenter = menuPlay = null;
+        menuOffsetReset = null;
+        menuOffsetButtons = null;
         try { window.RemoveViewImmediate(menu); }
         catch (Java.Lang.IllegalArgumentException) { }
     }

@@ -51,6 +51,8 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
     public GradientDrawable Card(bool raised = false) => Shape(Tint(raised ? Theme.Raised : Theme.Panel, .12f),
         Corner, Tint(Theme.Border, .18f), Dp(1));
 
+    public GradientDrawable PreviewBackdrop(Color fill) => Shape(fill, Corner, Tint(Theme.Border, .20f), Dp(1));
+
     public GradientDrawable Shape(Color fill, float radius, Color? border = null, int stroke = 0)
     {
         var shape = new GradientDrawable();

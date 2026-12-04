@@ -20,6 +20,8 @@ Android 项目支持 API 29 及以上。使用 `scripts/build-android.ps1 -Rid a
 
 在「设置」中选择 6 套应用主题和 8 套独立悬浮预设。悬浮预览支持调节宽度、字号、内边距、透明度与下一句显示。解锁后可拖动右下角调节宽度和字号。开启水平居中时，拖动悬浮窗只会改变高度位置。
 
+支持在「播放」页与悬浮菜单第三排按 `-0.5s`、`-0.1s`、`+0.1s`、`+0.5s` 或重置调整当前歌曲同步偏移（写入 `SyncOffsets`），在「设置 → 歌词同步」调整全局同步偏移（适用于蓝牙音频延迟）。桌面与抽屉启动图标派生自 `src/LumaLyrics.App/Assets/luma.ico`；每次 Android 更新同步递增 `src/LumaLyrics.Android/LumaLyrics.Android.csproj` 中的 `ApplicationDisplayVersion` 与 `ApplicationVersion`（当前 `1.3.1` / `2`，展示在「设置」页脚）。
+
 ## 下载与安装
 
 支持 **Windows 10 2004 / build 19041 及以上、Windows 11，x64**。请先安装 Apple Music for Windows，并在 Apple Music 中登录和播放音乐。

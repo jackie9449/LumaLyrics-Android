@@ -253,6 +253,15 @@ public sealed class MainActivity : Activity
         Style(() => translation.SetTextColor(theme.Accent));
         var following = Label(stage, "", 15, muted: true);
         foreach (var label in new[] { line, translation, following }) label.Gravity = GravityFlags.Center;
+        var syncInfo = Label(stage, "", 12, muted: true);
+        syncInfo.Gravity = GravityFlags.Center;
+        syncInfo.SetPadding(0, Dp(10), 0, Dp(2));
+        var syncRow = Row(stage);
+        var earlierLarge = OffsetButton(syncRow, "−0.5s", () => runtime.AdjustSongOffset(-500));
+        var earlierSmall = OffsetButton(syncRow, "−0.1s", () => runtime.AdjustSongOffset(-100));
+        var resetSongOffset = OffsetButton(syncRow, "重置", () => runtime.SetSongOffset(0));
+        var laterSmall = OffsetButton(syncRow, "+0.1s", () => runtime.AdjustSongOffset(100));
+        var laterLarge = OffsetButton(syncRow, "+0.5s", () => runtime.AdjustSongOffset(500));
 
         var quick = Card();
         var first = Row(quick);
@@ -276,6 +285,18 @@ public sealed class MainActivity : Activity
             Set(permissions, ready ? "权限已就绪" : "请授予悬浮窗、通知使用权和通知权限");
             Show(authorize, !ready);
             var s = runtime.Settings;
+            bool canAdjustSongOffset = runtime.CanAdjustSongOffset;
+            string globalOffset = Math.Abs(runtime.GlobalOffsetMs) >= 1
+                ? $"全局 {AndroidAppRuntime.FormatOffsetSeconds(runtime.GlobalOffsetMs)}" : "";
+            Set(syncInfo, canAdjustSongOffset
+                ? $"本曲偏移 {AndroidAppRuntime.FormatOffsetSeconds(runtime.SongOffsetMs)}" +
+                    (globalOffset.Length > 0 ? $" · {globalOffset}" : "（负值提前 · 正值延后）")
+                : "当前曲目暂不支持同步调整" + (globalOffset.Length > 0 ? $"（{globalOffset}）" : ""));
+            Enable(earlierLarge, canAdjustSongOffset);
+            Enable(earlierSmall, canAdjustSongOffset);
+            Enable(laterSmall, canAdjustSongOffset);
+            Enable(laterLarge, canAdjustSongOffset);
+            Enable(resetSongOffset, canAdjustSongOffset && Math.Abs(runtime.SongOffsetMs) >= 1);
             var media = runtime.Media.Latest;
             var track = media?.Track;
             Set(title, track?.Title ?? "等待播放");
@@ -429,14 +450,22 @@ public sealed class MainActivity : Activity
         LinearLayout row = null!;
         for (int i = 0; i < AppThemes.All.Count; i++)
         {
-            if (i % 3 == 0) row = Row(appearance);
+            if (i % 3 == 0)
+            {
+                row = Row(appearance);
+                row.BaselineAligned = false;
+            }
             var option = AppThemes.All[i];
             var tile = Column();
             tile.SetGravity(GravityFlags.Center);
             tile.Focusable = true;
             tile.Selected = theme.Theme.Id == option.Id;
-            tile.SetPadding(Dp(3), Dp(9), Dp(3), Dp(9));
-            Weight(row, tile);
+            tile.SetPadding(Dp(5), Dp(9), Dp(5), Dp(9));
+            tile.SetMinimumHeight(Dp(88));
+            row.AddView(tile, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MatchParent, 1)
+            {
+                LeftMargin = Dp(2), RightMargin = Dp(2), TopMargin = Dp(3), BottomMargin = Dp(3)
+            });
             var dots = Row(tile);
             dots.SetGravity(GravityFlags.Center);
             foreach (var hex in new[] { option.WindowEnd, option.Panel, option.Accent })
@@ -450,7 +479,10 @@ public sealed class MainActivity : Activity
             name.Gravity = GravityFlags.Center;
             name.SetTextColor(Color.ParseColor(option.Text));
             var english = Label(tile, option.EnglishName, 10);
-            english.Gravity = GravityFlags.Center;
+            english.SetMinLines(2);
+            english.SetMaxLines(2);
+            english.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
+            english.Gravity = GravityFlags.CenterHorizontal | GravityFlags.Top;
             english.SetTextColor(Color.ParseColor(option.Muted));
             tile.ContentDescription = $"{option.Name} {option.EnglishName}";
             Style(() => tile.Background = new global::Android.Graphics.Drawables.RippleDrawable(
@@ -459,6 +491,15 @@ public sealed class MainActivity : Activity
         }
 
         var refreshOverlay = BuildOverlayEditor();
+
+        var syncCard = Card("歌词同步");
+        var globalSyncLabel = Label(syncCard, "", 13, muted: true);
+        var syncRow = Row(syncCard);
+        OffsetButton(syncRow, "−0.5s", () => runtime.AdjustGlobalOffset(-500));
+        OffsetButton(syncRow, "−0.1s", () => runtime.AdjustGlobalOffset(-100));
+        var resetGlobalOffset = OffsetButton(syncRow, "重置", () => runtime.SetGlobalOffset(0));
+        OffsetButton(syncRow, "+0.1s", () => runtime.AdjustGlobalOffset(100));
+        OffsetButton(syncRow, "+0.5s", () => runtime.AdjustGlobalOffset(500));
 
         var access = Card("权限与播放器偏好");
         var overlayAccess = Button(access, "", RequestOverlay);
@@ -470,12 +511,31 @@ public sealed class MainActivity : Activity
         refresh = () =>
         {
             if (lastSettings != runtime.Settings) refreshOverlay();
+            Set(globalSyncLabel, $"全局歌词偏移 {AndroidAppRuntime.FormatOffsetSeconds(runtime.GlobalOffsetMs)}（正数延后，负数提前；适用于蓝牙延迟）");
+            Enable(resetGlobalOffset, Math.Abs(runtime.GlobalOffsetMs) >= 1);
             var state = Permissions();
             Set(overlayAccess, state.Overlay ? "悬浮窗已授权" : "授予悬浮窗权限");
             Set(listenerAccess, state.Listener ? "通知使用权已授权" : "授予通知使用权");
             Set(notifications, state.Notifications ? "通知已允许" : "允许显示通知");
             Enable(notifications, !state.Notifications);
         };
+
+        string versionText = "Luma Lyrics";
+        try
+        {
+            var info = PackageManager?.GetPackageInfo(PackageName!, 0);
+            if (info is not null)
+            {
+#pragma warning disable CS0618
+                long code = OperatingSystem.IsAndroidVersionAtLeast(28) ? info.LongVersionCode : info.VersionCode;
+#pragma warning restore CS0618
+                versionText = $"Luma Lyrics v{info.VersionName} ({code})";
+            }
+        }
+        catch (PackageManager.NameNotFoundException) { }
+        var versionLabel = Label(body, versionText, 12, muted: true);
+        versionLabel.Gravity = GravityFlags.Center;
+        versionLabel.SetPadding(0, Dp(4), 0, Dp(12));
     }
 
     private Action BuildOverlayEditor()
@@ -486,8 +546,8 @@ public sealed class MainActivity : Activity
         var background = Column();
         var updates = new List<Action>();
         var previewBox = new FrameLayout(this);
-        previewBox.SetPadding(0, Dp(8), 0, Dp(8));
-        overlay.AddView(previewBox, -1, -2);
+        previewBox.SetPadding(Dp(12), Dp(14), Dp(12), Dp(14));
+        overlay.AddView(previewBox, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(6), BottomMargin = Dp(6) });
         var preview = new AndroidOverlayCard(this);
         var layout = new FrameLayout.LayoutParams(-1, -2);
         previewBox.AddView(preview, layout);
@@ -503,7 +563,7 @@ public sealed class MainActivity : Activity
             int index = i;
             Choice(desktopRow, desktopNames[i], () => { previewDesktop = index; Update(); }, () => previewDesktop == index);
         }
-        Style(() => previewBox.Background = theme.Shape(Color.ParseColor(desktops[previewDesktop]), 12));
+        Style(() => previewBox.Background = theme.PreviewBackdrop(Color.ParseColor(desktops[previewDesktop])));
 
         LinearLayout row = null!;
         for (int i = 0; i < OverlayThemes.All.Count; i++)
@@ -572,7 +632,7 @@ public sealed class MainActivity : Activity
         {
             Show(typography, overlayEditorTab == 0);
             Show(background, overlayEditorTab == 1);
-            previewBox.Background = theme.Shape(Color.ParseColor(desktops[previewDesktop]), 12);
+            previewBox.Background = theme.PreviewBackdrop(Color.ParseColor(desktops[previewDesktop]));
             ConfigurePreview();
             foreach (var update in updates) update();
         }
@@ -671,7 +731,8 @@ public sealed class MainActivity : Activity
         void ConfigurePreview()
         {
             var settings = runtime.Settings;
-            int target = previewBox.Width == 0 ? -1 : Math.Max(1, previewBox.Width * Math.Clamp(settings.OverlayWidthPercent, 45, 100) / 100);
+            int available = Math.Max(0, previewBox.Width - previewBox.PaddingLeft - previewBox.PaddingRight);
+            int target = available == 0 ? -1 : Math.Max(1, available * Math.Clamp(settings.OverlayWidthPercent, 45, 100) / 100);
             var gravity = settings.OverlayCenterMode ? GravityFlags.CenterHorizontal : GravityFlags.Left;
             if (layout.Width != target || layout.Gravity != gravity)
             {
@@ -944,6 +1005,16 @@ public sealed class MainActivity : Activity
         button.Click += (_, _) => click();
         if (parent.Orientation == Orientation.Horizontal) Weight(parent, button);
         else parent.AddView(button, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(4) });
+        return button;
+    }
+
+    private Button OffsetButton(LinearLayout row, string text, Action click)
+    {
+        var button = Button(row, text, click);
+        button.TextSize = 11;
+        button.SetSingleLine(true);
+        button.SetMinHeight(Dp(38));
+        button.SetPadding(Dp(2), Dp(3), Dp(2), Dp(3));
         return button;
     }
 

@@ -28,6 +28,7 @@ public sealed record AndroidSettings
     public bool OverlayCenterMode { get; init; } = true;
     public bool ShowChineseTranslation { get; init; }
     public string ChineseScript { get; init; } = "original";
+    public double GlobalOffsetMs { get; init; }
     public float OverlayFontSizeSp { get; init; } = 20;
     public float OverlayOpacity { get; init; } = .78f;
     public float OverlayYFraction { get; init; } = .15f;
@@ -114,6 +115,9 @@ public sealed class AndroidAppRuntime
     public bool OverlayRunning { get; internal set; }
     public string? OverlayIssue { get; internal set; }
     public string? MatchSource => binding?.DisplaySource;
+    public bool CanAdjustSongOffset => binding is { Plain: false, Instrumental: false } && document is { IsSynced: true };
+    public double SongOffsetMs => binding?.OffsetMs ?? 0;
+    public double GlobalOffsetMs => Settings.GlobalOffsetMs;
     public string LastImportStatus { get; private set; } = "尚未导入";
     public bool Importing { get; private set; }
     public bool HasChineseOriginal { get; private set; }
@@ -456,6 +460,38 @@ public sealed class AndroidAppRuntime
         });
     }
 
+    public void SetSongOffset(double ms)
+    {
+        if (!CanAdjustSongOffset || binding is not { } current) return;
+        double next = Math.Clamp(Math.Round(ms), -30000, 30000);
+        try
+        {
+            using var lyrics = new LyricsRepository(databasePath);
+            lyrics.SetOffset(current.Id, next);
+        }
+        catch (Exception e) when (e is IOException or SqliteException)
+        {
+            Log.Warn("AndroidData", "Could not save song offset.", e);
+            return;
+        }
+        binding = current with { OffsetMs = next };
+        Notify();
+    }
+
+    public void AdjustSongOffset(double deltaMs) => SetSongOffset(SongOffsetMs + deltaMs);
+
+    public void SetGlobalOffset(double ms)
+    {
+        double next = Math.Clamp(Math.Round(ms), -30000, 30000);
+        UpdateSettings(s => s with { GlobalOffsetMs = next });
+    }
+
+    public void AdjustGlobalOffset(double deltaMs) => SetGlobalOffset(Settings.GlobalOffsetMs + deltaMs);
+
+    public static string FormatOffsetSeconds(double ms) => $"{ms / 1000.0:+0.0;-0.0;0.0} 秒";
+
+    public static string FormatCompactOffsetSeconds(double ms) => $"{ms / 1000.0:+0.0;-0.0;0.0}s";
+
     public LyricRenderFrame Frame()
     {
         var track = media?.Track;
@@ -470,7 +506,7 @@ public sealed class AndroidAppRuntime
         }
         else if (document is { IsSynced: true } && position is double time)
         {
-            int index = document.FindIndex(time, binding!.OffsetMs);
+            int index = document.FindIndex(time, binding!.OffsetMs, Settings.GlobalOffsetMs);
             if (index >= 0)
             {
                 primary = document.Groups[index].Text;

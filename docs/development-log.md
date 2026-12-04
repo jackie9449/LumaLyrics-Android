@@ -2,6 +2,20 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-04 · Android v1.3.1 (2)：界面修整、应用图标、版本递进与歌词同步偏移
+
+- **设置页两项排版缺陷修复（`MainActivity`、`AndroidThemeRenderer`）**：
+  - 「应用外观主题」2×3 主题卡片行启用 `BaselineAligned = false`，卡片改用 `MatchParent` 行高拉伸与统一 `88dp` 最小高度，并将英文副标题固定为 2 行 (`SetMinLines(2)` / `SetMaxLines(2)`)，消除 `柔塑`、`夜航` 等双行副标题造成的卡片高度错落。
+  - 「悬浮歌词外观与尺寸」嵌入式预览底框增加 `12dp` 横向 / `14dp` 纵向内边距，新增 `AndroidThemeRenderer.PreviewBackdrop` 使预览框圆角随当前应用主题（含「纸间」`0dp` 直角）自适应而非固定 `12dp` 圆角，并按扣除内边距后的可用宽度计算预览卡片宽度，避免 100% 宽度时深色底框圆角从上下探出。
+- **补充应用启动图标（`AndroidManifest.xml`、`Resources/mipmap-*`、`Resources/values/colors.xml`）**：由桌面端 `src/LumaLyrics.App/Assets/luma.ico` 生成 `mdpi`–`xxxhdpi` 的 `ic_launcher.png`、`ic_launcher_round.png`、`ic_launcher_foreground.png` 与 `mipmap-anydpi-v26` 自适应图标 XML（配 `#111622` 背景色），并在 `AndroidManifest.xml` 绑定 `android:icon` 与 `android:roundIcon`。
+- **版本号更新机制（`LumaLyrics.Android.csproj`、`MainActivity`、`README.md`）**：将 `ApplicationDisplayVersion` 递增至 `1.3.1`、`ApplicationVersion` 递增至 `2`，在「设置」底部展示读取自 `PackageManager.GetPackageInfo` 的当前版本号（`Luma Lyrics v1.3.1 (2)`），并在 `README.md` 约定每次 Android 更新同步递增版本号。
+- **歌词同步偏移调节（`AndroidAppRuntime`、`MainActivity`、`LyricsOverlayService`）**：在 `AndroidSettings` 新增 `GlobalOffsetMs`（±30s 限幅），`Frame()` 将单曲 `binding.OffsetMs` 与 `GlobalOffsetMs` 一并传入 `LyricsDocument.FindIndex`；在「播放」页歌词舞台区新增当前歌曲 `-0.5s`/`-0.1s`/`重置`/`+0.1s`/`+0.5s` 调整按钮并经 `LyricsRepository.SetOffset` 持久化到 SQLite `SyncOffsets`；在「设置 → 歌词同步」新增全局偏移调整（适用于蓝牙音频延迟）；在悬浮菜单新增第三排 5 键单曲同步控制，并新增 `ACTION_ADJUST_OFFSET` 服务命令。
+- **验证结果**：
+  - 静态检查与 Windows 全量单元测试（`check-q.py` 与 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`）：Core 493/493、Infrastructure 1,009/1,009，合计 1,502 项全部通过（0 失败、0 跳过）；`packages.lock.json` 无改动。
+  - Android Studio 模拟器 `emulator-5554`（`Moment_API_37`，API 37，`x86_64`）实测：`aapt2 dump badging` 与 `dumpsys package` 确认 `versionCode=2`、`versionName=1.3.1` 与自适应图标声明；截图核验「纸间」主题设置页两处问题修复、全局偏移与页脚版本展示、应用抽屉图标、「播放」页实时偏移提示及 3 排悬浮菜单展示正常；通过 `ACTION_ADJUST_OFFSET` 验证 `GlobalOffsetMs`（`-200` / `0`）与 SQLite WAL `SyncOffsets`（`300.0` / `0.0`）读写与重置持久化。
+  - `scripts/build-android.ps1 -Configuration Debug -Rid android-arm64` 构建 0 警告、0 错误，`aapt2 dump badging` 与压缩包目录校验确认 `com.lumalyrics.android-Signed.apk` 内含 `lib/arm64-v8a/libmonodroid.so`、`lib/arm64-v8a/libe_sqlite3.so`、`res/mipmap-xxxhdpi-v4/ic_launcher.png` 与 `res/mipmap-anydpi-v26/ic_launcher.xml`（副本输出至 `artifacts/LumaLyrics-android-arm64-v1.3.1-Signed.apk`）。
+- **待确认范围**：ARM64 真机安装更新后的实际系统桌面图标裁切效果、蓝牙耳机连播场景下的全局延迟校准体验，以及物理手机锁屏/多品牌后台保活表现尚待真机验证。
+
 ## 2026-12-04 · Android 悬浮歌词外观编辑与轻触菜单
 
 - **桌面级悬浮歌词自定义（`AndroidOverlayFonts`、`AndroidAppRuntime`、`AndroidOverlayCard`、`MainActivity`）**：新增内置字体目录与 `.ttf`/`.otf` 自定义字体导入（魔数与 32 MiB 校验），补齐字重（常规/中等/半粗/粗体）、文字对齐（居左/居中/居右）、比例圆角（`CornerRatio` 0%–100%）、文字/强调/底色色板与 `#RRGGBB` 输入、次行比例与透明度、阴影开关与强度、材质高光强度、两行间距、完全透明开关、精细边框与切句过渡动画；支持 8 套 `OverlayThemes.All` 分主题记忆与「重置当前主题」，并提供「深色/浅色/彩色桌面」预览底色切换与旧配置兼容迁移。悬浮歌词与嵌入式预览保持独立作用域，不随主应用 6 套 `AppTheme` 变化。
