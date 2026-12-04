@@ -5,12 +5,12 @@ public sealed record TranslationLookupResult(Track Track,TranslationLookupState 
 public sealed record TranslationWorkflowResult(TranslationLookupResult Lookup,TranslationJobTicket? Ticket);
 public sealed class TranslationWorkflow(string root,ITranslationProvider provider)
 {
-    public async Task<TranslationWorkflowResult> PrepareAsync(Track track,bool onlineLookup,bool createTaskIfMissing,CancellationToken token,IReadOnlyList<TranslationCandidate>? previousLookup=null,LibraryQueueItem? expectedLibrary=null)
+    public async Task<TranslationWorkflowResult> PrepareAsync(Track track,bool onlineLookup,bool createTaskIfMissing,CancellationToken token,IReadOnlyList<TranslationCandidate>? previousLookup=null,LibraryQueueItem? expectedLibrary=null,bool allowReplaceAutomaticOriginal=false)
     {
-        using var lyrics=new LyricsRepository(Path.Combine(root,"lyrics.db"),true);using var translations=new TranslationRepository(root);
-        return await PrepareAsync(lyrics,translations,track,onlineLookup,createTaskIfMissing,token,previousLookup,expectedLibrary);
+        using var lyrics=new LyricsRepository(Path.Combine(root,"lyrics.db"),readOnly:!allowReplaceAutomaticOriginal);using var translations=new TranslationRepository(root);
+        return await PrepareAsync(lyrics,translations,track,onlineLookup,createTaskIfMissing,token,previousLookup,expectedLibrary,allowReplaceAutomaticOriginal:allowReplaceAutomaticOriginal);
     }
-    public async Task<TranslationWorkflowResult> PrepareAsync(LyricsRepository lyrics,TranslationRepository translations,Track track,bool onlineLookup,bool createTaskIfMissing,CancellationToken token,IReadOnlyList<TranslationCandidate>? previousLookup=null,LibraryQueueItem? expectedLibrary=null,SemaphoreSlim? dbGate=null)
+    public async Task<TranslationWorkflowResult> PrepareAsync(LyricsRepository lyrics,TranslationRepository translations,Track track,bool onlineLookup,bool createTaskIfMissing,CancellationToken token,IReadOnlyList<TranslationCandidate>? previousLookup=null,LibraryQueueItem? expectedLibrary=null,SemaphoreSlim? dbGate=null,bool allowReplaceAutomaticOriginal=false)
     {
         LyricsBinding? binding;
         LyricsDocument doc;
@@ -52,6 +52,41 @@ public sealed class TranslationWorkflow(string root,ITranslationProvider provide
                     }
                     finally{dbGate?.Release();}
                 }
+                if(allowReplaceAutomaticOriginal && CanReplaceOriginal(binding))
+                {
+                    var parser=new LrcParser();
+                    foreach(var candidate in candidates)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        if(string.IsNullOrWhiteSpace(candidate.Translated) ||
+                            !NetEaseTranslationProvider.RecordingMatches(track,candidate) ||
+                            !AutomaticLyricsMatcher.Assess(candidate.OriginalCandidate).Accepted)continue;
+                        var neOriginal=parser.Parse(candidate.Original);
+                        if(TranslationAlignment.IsChinese(string.Join("\n",neOriginal.Groups.Select(g=>g.Text).Where(TranslationAlignment.IsLyricText))))continue;
+                        var selfAligned=TranslationAlignment.Align(neOriginal,neOriginal,parser.Parse(candidate.Translated),
+                            "网易云音乐社区译文 #"+candidate.Id,candidate.SourceUrl);
+                        if(selfAligned is null)continue;
+
+                        if(dbGate is not null)await dbGate.WaitAsync(token);
+                        try
+                        {
+                            token.ThrowIfCancellationRequested();
+                            var fresh=lyrics.FindReadOnly(track);
+                            if(fresh?.Id!=binding.Id || !CanReplaceOriginal(fresh) ||
+                                TranslationAlignment.Hash(fresh.Raw)!=TranslationAlignment.Hash(doc.Raw))break;
+                            if(expectedLibrary is {} member && !lyrics.IsCurrentLibraryMember(member))
+                                throw new InvalidDataException("所选记录已变化。");
+                            if(translations.FindActive(track,doc) is {Record.Manual:true})break;
+                            var saved=lyrics.Save(track,candidate.Original,$"网易云音乐 #{candidate.Id} · 录音与时间轴检查",
+                                manual:false,providerJson:candidate.OriginalCandidate.RawJson,expectedLibrary:expectedLibrary,preserveReliable:false);
+                            if(TranslationAlignment.Hash(saved.Raw)!=selfAligned.SourceHash)
+                                throw new InvalidDataException("原词已变化，请重新准备。");
+                            translations.SaveMissing(track,selfAligned);
+                            return new(new(track,TranslationLookupState.Found,"已同步采用带社区译文的验证原词。"),null);
+                        }
+                        finally{dbGate?.Release();}
+                    }
+                }
             }
             catch(LyricsProviderException){state=TranslationLookupState.TransientError;message="来源暂不可用；可以制作本地任务。";}
         }
@@ -69,4 +104,7 @@ public sealed class TranslationWorkflow(string root,ITranslationProvider provide
         }
         return new(new(track,state,message),ticket);
     }
+
+    static bool CanReplaceOriginal(LyricsBinding binding)=>!binding.Manual && Math.Abs(binding.OffsetMs)<0.001
+        && !binding.Source.StartsWith("Apple Music · 本机 TTML",StringComparison.Ordinal);
 }

@@ -38,6 +38,7 @@ public sealed class AndroidBatchPrefetchController
     public bool IsRunning => run is not null;
     public event Action? Changed;
     public event Action<Track>? Cached;
+    public event Action<Track>? TranslationCached;
 
     internal AndroidBatchPrefetchController(Context context, string database, ILyricsProvider provider,
         PlaybackHistoryStore history, AppLog log, Func<bool> foregroundBusy, TranslationWorkflow workflow,
@@ -388,10 +389,12 @@ public sealed class AndroidBatchPrefetchController
     {
         var unique = snapshot.Tracks.Select(item => item.Track).Distinct();
         var tracks = (maximum is > 0 ? unique.Take(maximum.Value) : unique).ToArray();
-        using var lyrics = new LyricsRepository(database, readOnly: true);
+        using var lyrics = new LyricsRepository(database, readOnly: false);
         using var translations = new TranslationRepository(Path.GetDirectoryName(Path.GetFullPath(database))!);
         log.Info("AndroidBatch", $"Community translation pass started: tracks={tracks.Length}.");
         int translatedCount = 0;
+        var states = Enum.GetValues<TranslationLookupState>()
+            .Where(state => state != TranslationLookupState.Offline).ToDictionary(state => state, _ => 0);
         long lastReport = 0;
         for (int index = 0; index < tracks.Length; index++)
         {
@@ -406,10 +409,17 @@ public sealed class AndroidBatchPrefetchController
             }
             try
             {
-                var result = await workflow.PrepareAsync(lyrics, translations, tracks[index],
-                    onlineLookup: true, createTaskIfMissing: false, token: token);
-                if (result.Lookup.State == TranslationLookupState.Found && result.Lookup.Message.Contains("来源", StringComparison.Ordinal))
+                var track = tracks[index];
+                var result = await workflow.PrepareAsync(lyrics, translations, track,
+                    onlineLookup: true, createTaskIfMissing: false, token: token, allowReplaceAutomaticOriginal: true);
+                states[result.Lookup.State]++;
+                if (result.Lookup.State == TranslationLookupState.Found &&
+                    (result.Lookup.Message.Contains("来源", StringComparison.Ordinal) ||
+                     result.Lookup.Message.Contains("采用", StringComparison.Ordinal)))
+                {
                     translatedCount++;
+                    main.Post(() => TranslationCached?.Invoke(track));
+                }
             }
             catch (Exception e) when (e is IOException or SqliteException or InvalidDataException or HttpRequestException)
             {
@@ -417,7 +427,8 @@ public sealed class AndroidBatchPrefetchController
             }
         }
         checkWifi();
-        log.Info("AndroidBatch", $"Community translation pass finished: added={translatedCount}.");
+        log.Info("AndroidBatch", $"Community translation pass finished: added={translatedCount}; " +
+            string.Join(", ", states.Select(entry => $"{entry.Key}={entry.Value}")) + ".");
         return lyrics.GetLibraryProgress($"{lyricProgress.Message}；新增译文 {translatedCount} 条");
     }
 

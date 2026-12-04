@@ -183,6 +183,8 @@ public sealed class LyricsOverlayService : Service
                 break;
             case BatchAction:
                 runtime.Log.Debug("AndroidOverlay", "Foreground command: run batch.");
+                if (intent.HasExtra("translations"))
+                    runtime.UpdateSettings(s => s with { BatchPrefetchTranslations = intent.GetBooleanExtra("translations", s.BatchPrefetchTranslations) });
                 int maximum = intent.GetIntExtra("max", -1);
                 runtime.Batch.Start(intent.GetStringExtra("source") ?? "history", intent.GetStringExtra("path"),
                     maximum >= 0 ? maximum : null);

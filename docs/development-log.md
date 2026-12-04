@@ -2,6 +2,19 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-04 · Android v1.3.7 (8)：外文歌曲社区中文译文对齐与获取修复
+
+- **对齐与过滤（`TranslationAlignment`）**。扩展 `Credits()`，识别行首带冒号的中英文制作、乐器、词曲和版权署名，包括「附加制作」「和声」「低音吉他」「弦乐编写」及 `Drums & Percussion`、`Published by`、`Vocals by`、`Background Vocals by`、`Additional Vocal by`、`Vocal Engineer`、`Vocals Produced by`、`Recorded at`、`Repertoire Owner`。单测确认普通歌词中的冒号保留。
+  - `IsVocalization()` 允许纯拟声或感叹行（如 `Ooooh`、`Hey, hey, hey`、`Yeah yeah (Yeah)`）缺译，也允许唯一的显式空白 `tlyric` 时间戳。实质歌词仍须至少 3 行有译文且覆盖率至少 85%。过滤落在原词空时间戳、与附近真实歌词时间戳上的译文重复的 `tlyric` 行（如 `KICK BACK` 的排查样本）。
+  - 日／韩原词行含假名或谚文时允许少量短拉丁字母译行，例如 `グッバイ` 对应 `Goodbye`。整首译文仍须至少 3 行含汉字，且含汉字的行占比至少 70%。
+- **自动原词升级与来源容错**。`TranslationWorkflow.PrepareAsync` 新增 `allowReplaceAutomaticOriginal`，默认关闭。启用后，若本地原词与网易云原词因分句或用词差异无法对齐，且已有原词为自动绑定、偏移为零（代码容差小于 0.001 ms）、来源非本机 TTML、没有手动译文，可在确认录音及网易云 `lrc` 与 `tlyric` 严格自对齐后换用验证原词，并按保存后原词的 SHA-256 绑定译文。`NetEaseTranslationProvider.ReadLyricsAsync` 优先查译文时最多检查 5 个候选，依据译文提前结束时必须检测到汉字，中文原词仍可提前结束。`ResilientLyricsProvider` 在读流发生 `IOException` 时继续回退。
+- **Android 前台与批量**。`AndroidAppRuntime` 向网易云 Provider 传入 `AppLog`，记录译文准备状态，复用查原词时返回的 `TranslationCandidates`，并在替换原词后重读当前绑定。已有导入机翻时仍可尝试补齐社区译文。`AndroidBatchPrefetchController.CacheTranslationsAsync` 以可写方式打开 `lyrics.db`，启用自动原词替换并记录各状态计数，通过 `TranslationCached` 刷新当前曲目。`LyricsOverlayService.BatchAction` 支持布尔型 `translations` 参数。项目和 README 版本同步为 `1.3.7` / `8`。
+- **验证结果**
+  - Windows 全量单测（`./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`）通过 Core 528/528、Infrastructure 1,030/1,030，共 1,558 项，0 失败、0 跳过。
+  - 据用户提供的 Android Studio 模拟器实测记录，`emulator-5554`（`Moment_API_37`，API 37）运行 `android-x64` Debug。清空测试数据库后，以 `ACTION_RUN_BATCH`（`source=json`、`max=20`、`translations=true`）处理 20 首使用 Apple Music US 目录元数据的外文歌（英文 13 首、日文 7 首）。原词与社区中文译文 20/20 通过，`Found=20, NotFound=0, Mismatch=0, TransientError=0`。落库记录全部为 `Plain=0, Instrumental=0`，且 `Translations.SourceHash` 与对应 `LyricsDocuments.Raw` 的 SHA-256 一致。未观察到崩溃或 `NetworkOnMainThreadException`。
+  - 前期排查中，`Gurenge (LEO-NiNE)` 的 Apple 目录时长为 237,587 ms，网易云为 236,000 ms，相差 1,587 ms，超过发行目录 `PlausibleDuration` 的 1,000 ms 阈值，按规则拒绝。最终 20 首清单以 `Pretender` 替换该条。另据前台截图，`com.apple.android.music` 播放 `American Idiot` 并开启悬浮窗和中文译文后，主界面与悬浮卡片均显示外文原词、中文译文和下一句预告，未见遮挡或截断。
+- **待确认范围**。ARM64 真机安装、真机 `MediaSession` 切歌后连续拉取多首外文歌译文，以及弱网和 429 限流后的恢复表现。
+
 ## 2026-12-04 · Android v1.3.6 (7)：通知监听未绑定时直接查询媒体会话并修复手动搜词线程异常
 
 - **问题根因（来自真机 `Xiaomi Android 17` 诊断日志）**：

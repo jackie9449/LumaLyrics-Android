@@ -392,14 +392,14 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
     {
         var found=new List<TranslationCandidate>();
         bool hasTimed=false;
-        foreach(var song in RankSongs(track,matches).DistinctBy(song=>song.Candidate.Id).Take(3))
+        foreach(var song in RankSongs(track,matches).DistinctBy(song=>song.Candidate.Id).Take(preferTranslation?5:3))
         {
             if(await FetchLyricsAsync(song,token) is not {} lyrics)continue;
             found.Add(lyrics);
             var originalCandidate=lyrics.CompatibleRecording(track,lyrics.Recording);
             if(AutomaticLyricsMatcher.Select(track,[originalCandidate]) is not {Candidate.Instrumental:false})continue;
             hasTimed=true;
-            if(!preferTranslation || !string.IsNullOrWhiteSpace(lyrics.Translated) || IsChineseOriginal(lyrics.Original))break;
+            if(!preferTranslation || TranslationAlignment.ContainsHan(lyrics.Translated) || IsChineseOriginal(lyrics.Original))break;
         }
         bool incomplete=false;
         if(!hasTimed && found.All(candidate=>!candidate.Instrumental) && matches is [{ReleaseEvidence:{ } reference}])

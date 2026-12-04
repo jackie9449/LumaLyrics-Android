@@ -37,7 +37,7 @@ public sealed class ResilientLyricsProvider:ILyricsProvider,IManualLyricsSearch,
     static async Task<LyricsLookupResult?> Probe(LrclibProvider source,Track track,CancellationToken token)
     {
         try{return await source.LookupExactAsync(track,token);}
-        catch(Exception e) when(e is LyricsProviderException or HttpRequestException){return null;}
+        catch(Exception e) when(e is LyricsProviderException or HttpRequestException or IOException){return null;}
     }
     Task<IReadOnlyList<TranslationCandidate>> ITranslationProvider.LookupAsync(Track track,CancellationToken token)=>secondary.LookupAsync(track,token);
     public Task<IReadOnlyList<LyricsCandidate>> LookupAsync(Track track,CancellationToken token)=>LookupAsync(track,token,preferTranslation:true);
@@ -87,7 +87,7 @@ public sealed class ResilientLyricsProvider:ILyricsProvider,IManualLyricsSearch,
                     return new LyricsLookupResult(found,unavailable);
                 }
             }
-            catch(Exception ex) when(ex is LyricsProviderException or HttpRequestException)
+            catch(Exception ex) when(ex is LyricsProviderException or HttpRequestException or IOException)
             {
                 primaryUnavailable=true;
                 unavailable.Add(Diagnostic("LRCLIB",ex));
@@ -110,7 +110,7 @@ public sealed class ResilientLyricsProvider:ILyricsProvider,IManualLyricsSearch,
                 found.AddRange(translationCandidates.Where(c=>NetEaseTranslationProvider.RecordingMatches(track,c))
                     .Select(c=>c.OriginalCandidateFor(track)));
             }
-            catch(Exception ex) when(ex is LyricsProviderException or HttpRequestException)
+            catch(Exception ex) when(ex is LyricsProviderException or HttpRequestException or IOException)
             {
                 secondaryUnavailable=true;
                 unavailable.Add(Diagnostic("NetEase",ex));

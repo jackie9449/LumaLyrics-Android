@@ -170,7 +170,7 @@ public sealed class AndroidAppRuntime
             });
         }
         history = new(DataRoot, Log);
-        var community = new NetEaseTranslationProvider();
+        var community = new NetEaseTranslationProvider(log: Log);
         provider = new(secondary: community, log: Log);
         workflow = new(DataRoot, community);
         Media = new(context, Log, () => Settings.PreferredPackage);
@@ -179,6 +179,10 @@ public sealed class AndroidAppRuntime
         Batch.Cached += track =>
         {
             if (track == media?.Track && (binding is null || binding.StaticFallback)) BeginLookup();
+        };
+        Batch.TranslationCached += track =>
+        {
+            if (IsCurrentTrack(track) && Settings.ShowChineseTranslation) BeginLookup(keepDisplay: true);
         };
         Media.Changed += OnMediaChanged;
         Media.DiagnosticsChanged += Notify;
@@ -575,6 +579,7 @@ public sealed class AndroidAppRuntime
                 token.ThrowIfCancellationRequested();
                 using var lyrics = new LyricsRepository(databasePath);
                 var current = lyrics.Find(track);
+                IReadOnlyList<TranslationCandidate>? lookupTranslations = null;
                 string cacheState = current is null ? "miss" : current.StaticFallback ? "static fallback" : "hit";
                 Log.Debug("AndroidLyrics", $"Cached binding: {cacheState}.");
                 PublishBinding(current, current is null ? "正在查找歌词…" : "");
@@ -586,6 +591,8 @@ public sealed class AndroidAppRuntime
                     try { candidates = await provider.LookupAsync(track, token); }
                     finally { Interlocked.Decrement(ref foregroundLookup); }
                     token.ThrowIfCancellationRequested();
+                    if (candidates is LyricsLookupResult { TranslationCandidates: { Count: > 0 } translationsFound })
+                        lookupTranslations = translationsFound;
                     var choice = AutomaticLyricsMatcher.Select(track, candidates) ?? ExplicitInstrumentalMetadata.TryConfirm(track, candidates);
                     current = choice is { Candidate: var best }
                         ? lyrics.Save(track, best.Content, best.SourceLabel, false, best.Instrumental,
@@ -606,15 +613,27 @@ public sealed class AndroidAppRuntime
                     if (!original.IsSynced) return;
                     using var translations = new TranslationRepository(DataRoot);
                     var active = translations.FindActive(track, original);
-                    if (active is null)
+                    if (active is null || (!active.Record.Manual && OfflineTranslationWorkflow.IsMachine(active.Record.Translation)))
                     {
-                        await workflow.PrepareAsync(lyrics, translations, track, onlineLookup: true,
-                            createTaskIfMissing: false, token: token);
+                        var result = await workflow.PrepareAsync(lyrics, translations, track, onlineLookup: true,
+                            createTaskIfMissing: false, token: token, previousLookup: lookupTranslations,
+                            allowReplaceAutomaticOriginal: true);
                         token.ThrowIfCancellationRequested();
-                        active = translations.FindActive(track, original);
+                        string message = $"Community translation: {result.Lookup.State}. {result.Lookup.Message}";
+                        if (result.Lookup.State == TranslationLookupState.TransientError) Log.Warn("AndroidLyrics", message);
+                        else Log.Debug("AndroidLyrics", message);
+
+                        var fresh = lyrics.FindReadOnly(track);
+                        if (fresh?.Id != current.Id || fresh.Raw != current.Raw)
+                        {
+                            current = fresh;
+                            PublishBinding(current, "");
+                            if (current is not { Plain: false, Instrumental: false }) return;
+                            original = new LrcParser().Parse(current.Raw);
+                        }
+                        active = original.IsSynced ? translations.FindActive(track, original) : null;
                     }
-                    var result = active?.Record.Translation;
-                    Publish(() => translation = result);
+                    Publish(() => translation = active?.Record.Translation);
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
