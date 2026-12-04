@@ -10,6 +10,14 @@ namespace LumaLyrics.Android;
 
 public sealed record AndroidSettings
 {
+    private OverlayAppearance? appearance;
+    public OverlayAppearance OverlayAppearance
+    {
+        get => appearance ?? OverlayThemes.All[0].Appearance;
+        init => appearance = value;
+    }
+    public Dictionary<string, OverlayAppearance> OverlayThemeProfiles { get; init; } = [];
+    internal bool HasOverlayAppearance => appearance is not null;
     public bool OverlayVisible { get; init; } = true;
     public bool OverlayLocked { get; init; } = true;
     public string UiTheme { get; init; } = AppThemes.Default;
@@ -100,6 +108,7 @@ public sealed class AndroidAppRuntime
     public string DataRoot { get; }
     public AppLog Log { get; }
     public AndroidSettings Settings { get; private set; }
+    public OverlayAppearance EffectiveOverlayAppearance => NormalizeOverlayAppearance(Settings.OverlayAppearance);
     public AndroidMediaSessionSource Media { get; }
     public AndroidBatchPrefetchController Batch { get; }
     public bool OverlayRunning { get; internal set; }
@@ -120,6 +129,18 @@ public sealed class AndroidAppRuntime
         databasePath = Path.Combine(DataRoot, "lyrics.db");
         Log = new(DataRoot);
         Settings = AndroidData.Read(settingsPath, new AndroidSettings(), Log);
+        if (!Settings.HasOverlayAppearance && File.Exists(settingsPath))
+        {
+            var legacy = FindOverlayTheme(Settings.OverlayPreset)?.Appearance ?? OverlayThemes.All[0].Appearance;
+            Settings = WithOverlayAppearance(Settings, legacy with
+            {
+                Font = "",
+                FontSize = Settings.OverlayFontSizeSp,
+                Opacity = Settings.OverlayOpacity,
+                Padding = Settings.OverlayPaddingDp,
+                TwoLines = Settings.OverlayTwoLines
+            });
+        }
         history = new(DataRoot, Log);
         var community = new NetEaseTranslationProvider();
         provider = new(secondary: community, log: Log);
@@ -135,6 +156,80 @@ public sealed class AndroidAppRuntime
     }
 
     internal void Notify() => Changed?.Invoke();
+
+    // Desktop normalization has different size minima and a desktop font fallback.
+    internal static OverlayAppearance NormalizeOverlayAppearance(OverlayAppearance value) => value.Normalize() with
+    {
+        Font = value.Font == "Microsoft YaHei UI" ? "" : value.Font?.Trim() ?? "",
+        FontSize = double.IsFinite(value.FontSize) ? Math.Clamp(value.FontSize, 12, 48) : 20,
+        Padding = double.IsFinite(value.Padding) ? Math.Clamp(value.Padding, 6, 28) : 12,
+        LineGap = double.IsFinite(value.LineGap) ? Math.Clamp(value.LineGap, 0, 24) : 8
+    };
+
+    private static OverlayTheme? FindOverlayTheme(string name) =>
+        OverlayThemes.All.FirstOrDefault(theme => theme.Name == (name == "极简透明" ? "纯净透明" : name));
+
+    private static OverlayAppearance WithTypography(OverlayAppearance defaults, OverlayAppearance current) =>
+        defaults with
+        {
+            Font = current.Font, FontSize = current.FontSize, Weight = current.Weight, Alignment = current.Alignment,
+            TwoLines = current.TwoLines, Animations = current.Animations, TransitionMs = current.TransitionMs
+        };
+
+    public void SelectOverlayPreset(string presetName)
+    {
+        var theme = FindOverlayTheme(presetName);
+        if (theme is null) return;
+        var current = EffectiveOverlayAppearance;
+        var profiles = new Dictionary<string, OverlayAppearance>(Settings.OverlayThemeProfiles ?? [], StringComparer.Ordinal)
+        {
+            [current.Preset] = current
+        };
+        var next = profiles.TryGetValue(theme.Name, out var saved) && saved is not null
+            ? saved with { Preset = theme.Name } : WithTypography(theme.Appearance, current);
+        UpdateSettings(s => WithOverlayAppearance(s with { OverlayThemeProfiles = profiles }, next));
+    }
+
+    public void ResetCurrentOverlayTheme()
+    {
+        var current = EffectiveOverlayAppearance;
+        var theme = FindOverlayTheme(current.Preset) ?? OverlayThemes.All[0];
+        UpdateOverlayAppearance(_ => WithTypography(theme.Appearance, current));
+    }
+
+    public void UpdateOverlayAppearance(Func<OverlayAppearance, OverlayAppearance> update, bool persist = true) =>
+        UpdateSettings(s => WithOverlayAppearance(s, update(EffectiveOverlayAppearance)), persist);
+
+    internal static AndroidSettings WithOverlayAppearance(AndroidSettings settings, OverlayAppearance value)
+    {
+        var next = NormalizeOverlayAppearance(value);
+        var profiles = new Dictionary<string, OverlayAppearance>(settings.OverlayThemeProfiles ?? [], StringComparer.Ordinal)
+        {
+            [next.Preset] = next
+        };
+        return settings with
+        {
+            OverlayAppearance = next, OverlayThemeProfiles = profiles, OverlayPreset = next.Preset,
+            OverlayFontSizeSp = (float)next.FontSize, OverlayOpacity = (float)next.Opacity,
+            OverlayPaddingDp = (int)Math.Round(next.Padding), OverlayTwoLines = next.TwoLines
+        };
+    }
+
+    public async Task ImportFontFileAsync(string pathOrUri)
+    {
+        string font = await Task.Run(() => AndroidOverlayFonts.ImportAsync(context, DataRoot, pathOrUri)).ConfigureAwait(false);
+        var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        main.Post(() =>
+        {
+            try
+            {
+                UpdateOverlayAppearance(a => a with { Font = font });
+                completion.SetResult();
+            }
+            catch (Exception e) { completion.SetException(e); }
+        });
+        await completion.Task.ConfigureAwait(false);
+    }
 
     public void UpdateSettings(Func<AndroidSettings, AndroidSettings> update, bool persist = true)
     {

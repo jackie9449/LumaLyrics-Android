@@ -8,7 +8,9 @@ using Android.OS;
 using Android.Runtime;
 using Android.Views;
 using Android.Widget;
+using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
+using ColorStateList = Android.Content.Res.ColorStateList;
 
 namespace LumaLyrics.Android;
 
@@ -27,10 +29,20 @@ public sealed class LyricsOverlayService : Service
     public const string ThemeAction = Prefix + "SET_THEME";
     public const string SizeAction = Prefix + "SET_OVERLAY_SIZE";
     public const string ImportAction = Prefix + "IMPORT_DESKTOP";
+    public const string MenuAction = Prefix + "TOGGLE_MENU";
+    public const string AppearanceAction = Prefix + "SET_OVERLAY_APPEARANCE";
     private const string ChannelId = "luma_overlay";
     private const int NotificationId = 10;
 
     private readonly Handler handler = new(Looper.MainLooper!);
+    private readonly Handler menuHandler = new(Looper.MainLooper!);
+    private Java.Lang.Runnable? menuTimeout, menuPlacement;
+    private LinearLayout? menuView;
+    private WindowManagerLayoutParams? menuLayout;
+    private Button? menuTranslation, menuCenter, menuPlay;
+    private OverlayAppearance? menuAppearance;
+    private bool moved;
+    private int touchSlop;
     private AndroidAppRuntime runtime = null!;
     private IWindowManager window = null!;
     private NotificationManager notifications = null!;
@@ -53,6 +65,9 @@ public sealed class LyricsOverlayService : Service
     {
         base.OnCreate();
         runtime = AndroidAppRuntime.Get(this);
+        touchSlop = ViewConfiguration.Get(this)!.ScaledTouchSlop;
+        menuTimeout = new Java.Lang.Runnable(CloseMenu);
+        menuPlacement = new Java.Lang.Runnable(PlaceMenu);
         window = GetSystemService(WindowService)!.JavaCast<IWindowManager>();
         notifications = (NotificationManager)GetSystemService(NotificationService)!;
         using var channel = new NotificationChannel(ChannelId, "悬浮歌词", NotificationImportance.Low)
@@ -94,17 +109,22 @@ public sealed class LyricsOverlayService : Service
             case ThemeAction:
                 var theme = intent.GetStringExtra("theme");
                 if (OverlayThemes.All.Any(item => item.Name == theme))
-                    runtime.UpdateSettings(s => s with { OverlayPreset = theme! });
+                    runtime.SelectOverlayPreset(theme!);
                 else if (AppThemes.All.Any(item => item.Id == theme))
                     runtime.UpdateSettings(s => s with { UiTheme = theme! });
                 break;
             case SizeAction:
-                runtime.UpdateSettings(s => s with
+                runtime.UpdateSettings(s => AndroidAppRuntime.WithOverlayAppearance(s with
                 {
-                    OverlayWidthPercent = Math.Clamp(intent.GetIntExtra("widthPercent", s.OverlayWidthPercent), 45, 100),
-                    OverlayFontSizeSp = intent.HasExtra("fontSizeSp") ? Math.Clamp(intent.GetIntExtra("fontSizeSp", 20), 12, 36) : s.OverlayFontSizeSp,
-                    OverlayPaddingDp = Math.Clamp(intent.GetIntExtra("paddingDp", s.OverlayPaddingDp), 6, 24)
-                });
+                    OverlayWidthPercent = Math.Clamp(intent.GetIntExtra("widthPercent", s.OverlayWidthPercent), 45, 100)
+                }, runtime.EffectiveOverlayAppearance with
+                {
+                    FontSize = intent.HasExtra("fontSizeSp") ? intent.GetIntExtra("fontSizeSp", 20) : runtime.EffectiveOverlayAppearance.FontSize,
+                    Padding = intent.HasExtra("paddingDp") ? intent.GetIntExtra("paddingDp", 12) : runtime.EffectiveOverlayAppearance.Padding
+                }));
+                break;
+            case AppearanceAction:
+                SetOverlayAppearance(intent);
                 break;
             case ImportAction:
                 _ = ImportDesktop(intent.GetStringExtra("path"));
@@ -116,7 +136,36 @@ public sealed class LyricsOverlayService : Service
                 break;
         }
         runtime.Notify();
+        if (intent?.Action == MenuAction) ToggleMenu();
         return StartCommandResult.NotSticky;
+    }
+
+    private void SetOverlayAppearance(Intent intent)
+    {
+        if (intent.GetStringExtra("preset") is { } preset) runtime.SelectOverlayPreset(preset);
+        runtime.UpdateOverlayAppearance(a => a with
+        {
+            Font = intent.GetStringExtra("font") ?? a.Font,
+            Weight = intent.GetStringExtra("weight") ?? a.Weight,
+            Alignment = intent.GetStringExtra("alignment") ?? a.Alignment,
+            CornerRatio = Percent("cornerPercent", a.CornerRatio ?? 0),
+            Color = intent.GetStringExtra("textColor") ?? a.Color,
+            Accent = intent.GetStringExtra("accentColor") ?? a.Accent,
+            Background = intent.GetStringExtra("bgColor") ?? a.Background,
+            Transparent = intent.GetBooleanExtra("transparent", a.Transparent),
+            Border = intent.GetBooleanExtra("border", a.Border),
+            Shadow = intent.GetBooleanExtra("shadow", a.Shadow),
+            ShadowStrength = Percent("shadowPercent", a.ShadowStrength),
+            GlassIntensity = Percent("glassPercent", a.GlassIntensity),
+            LineGap = Number("lineGapDp", a.LineGap),
+            NextScale = Percent("nextScalePercent", a.NextScale),
+            NextOpacity = Percent("nextOpacityPercent", a.NextOpacity),
+            Animations = intent.GetBooleanExtra("animations", a.Animations),
+            TransitionMs = Number("transitionMs", a.TransitionMs)
+        });
+
+        double Number(string key, double fallback) => intent.HasExtra(key) ? intent.GetIntExtra(key, (int)fallback) : fallback;
+        double Percent(string key, double fallback) => Number(key, fallback * 100) / 100;
     }
 
     private async Task ImportDesktop(string? path)
@@ -190,6 +239,7 @@ public sealed class LyricsOverlayService : Service
         handler.RemoveCallbacksAndMessages(null);
         var previousIssue = runtime.OverlayIssue;
         DrawFrame();
+        if (menuView is not null) RefreshMenu(runtime.Frame().PlayState);
         UpdateNotification();
         if (previousIssue != runtime.OverlayIssue) handler.Post(runtime.Notify);
     }
@@ -209,7 +259,7 @@ public sealed class LyricsOverlayService : Service
 
         var frame = runtime.Frame();
         bool placeholder = frame.StatusText is "正在查找歌词…" or "等待播放进度";
-        bool hasText = frame.PrimaryLine.Length + frame.TranslationLine.Length + (settings.OverlayTwoLines ? frame.NextLine.Length : 0) > 0;
+        bool hasText = frame.PrimaryLine.Length + frame.TranslationLine.Length + (settings.OverlayAppearance.TwoLines ? frame.NextLine.Length : 0) > 0;
         if (!settings.OverlayVisible || frame.Instrumental || frame.CurrentTrack is null || (!hasText && !placeholder))
         {
             Detach();
@@ -219,10 +269,18 @@ public sealed class LyricsOverlayService : Service
         try
         {
             if (card is null) CreateCard();
-            if (settings.OverlayLocked) { dragging = resizing = false; resizeDraft = null; }
+            if (settings.OverlayLocked)
+            {
+                dragging = resizing = false;
+                resizeDraft = null;
+                CloseMenu();
+            }
             var appearance = resizeDraft is { } draft ? settings with
             {
-                OverlayWidthPercent = draft.OverlayWidthPercent, OverlayFontSizeSp = draft.OverlayFontSizeSp
+                OverlayWidthPercent = draft.OverlayWidthPercent, OverlayAppearance = settings.OverlayAppearance with
+                {
+                    FontSize = draft.OverlayAppearance.FontSize
+                }
             } : settings;
             bool changed = !SameAppearance(applied, appearance);
             if (changed) ApplyAppearance(appearance);
@@ -233,6 +291,7 @@ public sealed class LyricsOverlayService : Service
                 attached = true;
             }
             else if (changed) window.UpdateViewLayout(card!, layout!);
+            if (changed) ScheduleMenuPlacement();
         }
         catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
         {
@@ -260,20 +319,20 @@ public sealed class LyricsOverlayService : Service
         layout = new WindowManagerLayoutParams(-2, -2, WindowManagerTypes.ApplicationOverlay,
             WindowManagerFlags.NotFocusable, Format.Translucent);
         card.Touch += Drag;
+        card.Click += (_, _) => ToggleMenu();
         handle.Touch += Resize;
         card.LayoutChange += (_, args) =>
         {
-            if (!attached || args.Bottom - args.Top == args.OldBottom - args.OldTop) return;
+            if (!attached) return;
             int y = layout.Y;
             ClampPosition();
             if (y != layout.Y) window.UpdateViewLayout(card, layout);
+            ScheduleMenuPlacement();
         };
     }
 
     private static bool SameAppearance(AndroidSettings? old, AndroidSettings current) => old is not null &&
-        old.OverlayPreset == current.OverlayPreset && old.OverlayWidthPercent == current.OverlayWidthPercent &&
-        old.OverlayFontSizeSp == current.OverlayFontSizeSp && old.OverlayPaddingDp == current.OverlayPaddingDp &&
-        old.OverlayOpacity == current.OverlayOpacity && old.OverlayTwoLines == current.OverlayTwoLines &&
+        old.OverlayAppearance == current.OverlayAppearance && old.OverlayWidthPercent == current.OverlayWidthPercent &&
         old.OverlayCenterMode == current.OverlayCenterMode && old.OverlayLocked == current.OverlayLocked &&
         old.OverlayX == current.OverlayX && old.OverlayY == current.OverlayY && old.OverlayYFraction == current.OverlayYFraction;
 
@@ -298,8 +357,8 @@ public sealed class LyricsOverlayService : Service
             layout.Y = settings.OverlayY ?? (int)(screen.HeightPixels * settings.OverlayYFraction);
         }
         ClampPosition();
-        content.Apply(settings, layout.Alpha);
-        var appearance = (OverlayThemes.All.FirstOrDefault(theme => theme.Name == settings.OverlayPreset) ?? OverlayThemes.All[0]).Appearance;
+        var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
+        content.Apply(appearance, runtime.DataRoot, layout.Alpha);
         var accent = Color.ParseColor(appearance.Accent);
         var grip = new GradientDrawable();
         grip.SetCornerRadius(Dp(9));
@@ -316,6 +375,214 @@ public sealed class LyricsOverlayService : Service
         layout.Y = Math.Clamp(layout.Y, 0, Math.Max(0, screen.HeightPixels - Math.Max(Dp(28), card!.Height)));
     }
 
+    private void ToggleMenu()
+    {
+        if (menuView is not null) { CloseMenu(); return; }
+        if (!attached || runtime.Settings.OverlayLocked || !runtime.Settings.OverlayVisible) return;
+
+        var menu = new LinearLayout(this) { Orientation = Orientation.Vertical };
+        menu.SetPadding(Dp(5), Dp(5), Dp(5), Dp(5));
+        menu.Touch += (_, args) =>
+        {
+            if (args.Event is not { ActionMasked: MotionEventActions.Outside } touch || card is null) return;
+            // The card receives the same tap and toggles the menu on release.
+            int[] location = new int[2];
+            card.GetLocationOnScreen(location);
+            if (touch.RawX < location[0] || touch.RawX >= location[0] + card.Width ||
+                touch.RawY < location[1] || touch.RawY >= location[1] + card.Height)
+                CloseMenu();
+            args.Handled = true;
+        };
+
+        var first = AddRow();
+        menuTranslation = Add(first, "译", () => runtime.UpdateSettings(s => s with { ShowChineseTranslation = !s.ShowChineseTranslation }));
+        menuCenter = Add(first, "居中", () => runtime.UpdateSettings(s => s with { OverlayCenterMode = !s.OverlayCenterMode }));
+        Add(first, "上一曲", () => Control("previous"));
+        menuPlay = Add(first, "播放", () => Control(runtime.Media.Latest?.Status == PlayState.Playing ? "pause" : "play"));
+        Add(first, "下一曲", () => Control("next"));
+        var second = AddRow();
+        Add(second, "外观", () => OpenMain(true));
+        Add(second, "锁定", () => runtime.UpdateSettings(s => s with { OverlayLocked = true }));
+        Add(second, "主窗", () => OpenMain(false));
+        Add(second, "隐藏", () => runtime.UpdateSettings(s => s with { OverlayVisible = false }));
+
+        menuView = menu;
+        menuLayout = new WindowManagerLayoutParams(-2, -2, WindowManagerTypes.ApplicationOverlay,
+            WindowManagerFlags.NotFocusable | WindowManagerFlags.WatchOutsideTouch | WindowManagerFlags.LayoutInScreen,
+            Format.Translucent) { Gravity = GravityFlags.Top | GravityFlags.Left };
+        try
+        {
+            RefreshMenu(runtime.Frame().PlayState);
+            LocateMenu();
+            ApplyMenuSurface();
+            window.AddView(menu, menuLayout);
+            RestartMenuTimeout();
+        }
+        catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
+        {
+            runtime.Log.Warn("AndroidOverlay", "Could not display the overlay menu.", e);
+            CloseMenu();
+        }
+
+        LinearLayout AddRow()
+        {
+            var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+            menu.AddView(row, -1, -2);
+            return row;
+        }
+
+        Button Add(LinearLayout row, string text, Action action)
+        {
+            var button = new Button(this) { Text = text, TextSize = 13 };
+            button.SetAllCaps(false);
+            button.SetMinimumWidth(0);
+            button.SetMinWidth(0);
+            button.SetMinHeight(Dp(40));
+            button.SetPadding(Dp(2), Dp(3), Dp(2), Dp(3));
+            row.AddView(button, new LinearLayout.LayoutParams(0, -2, 1)
+            {
+                LeftMargin = Dp(2), RightMargin = Dp(2), TopMargin = Dp(2), BottomMargin = Dp(2)
+            });
+            button.Click += (_, _) =>
+            {
+                RestartMenuTimeout();
+                action();
+            };
+            return button;
+        }
+    }
+
+    private void RefreshMenu(PlayState state)
+    {
+        var settings = runtime.Settings;
+        var appearance = runtime.EffectiveOverlayAppearance;
+        if (menuAppearance != appearance)
+        {
+            menuAppearance = appearance;
+            for (int r = 0; r < menuView!.ChildCount; r++)
+            {
+                var row = (LinearLayout)menuView.GetChildAt(r)!;
+                for (int i = 0; i < row.ChildCount; i++)
+                {
+                    var button = (Button)row.GetChildAt(i)!;
+                    StyleMenuButton(button, button == menuPlay);
+                }
+            }
+            ApplyMenuSurface();
+        }
+        SetSelection(menuTranslation!, settings.ShowChineseTranslation);
+        SetSelection(menuCenter!, settings.OverlayCenterMode);
+        string playText = state == PlayState.Playing ? "暂停" : "播放";
+        if (menuPlay!.Text != playText) menuPlay.Text = playText;
+
+        void SetSelection(Button button, bool selected)
+        {
+            if (button.Selected != selected) StyleMenuButton(button, selected);
+        }
+    }
+
+    private void StyleMenuButton(Button button, bool selected)
+    {
+        var appearance = menuAppearance!;
+        var accent = Color.ParseColor(appearance.Accent);
+        var text = Color.ParseColor(appearance.Color);
+        var shape = new GradientDrawable();
+        button.Selected = selected;
+        shape.SetColor(selected ? accent : AndroidOverlayCard.WithOpacity(text, .08f));
+        float luminance = .299f * accent.R + .587f * accent.G + .114f * accent.B;
+        button.SetTextColor(selected ? (luminance >= 140 ? Color.Black : Color.White) : text);
+        shape.SetCornerRadius(Dp(9));
+        button.BackgroundTintList = null;
+        button.Background = new RippleDrawable(
+            ColorStateList.ValueOf(AndroidOverlayCard.WithOpacity(selected ? Color.Gray : accent, .24f)), shape, null);
+    }
+
+    private void ApplyMenuSurface()
+    {
+        var appearance = menuAppearance! with
+        {
+            Transparent = false,
+            Opacity = Math.Max(.88, .82 + .18 * menuAppearance!.Opacity),
+            CornerRatio = Math.Min(menuAppearance.CornerRatio ?? .4, .26)
+        };
+        menuView!.Background = AndroidOverlayCard.Surface(appearance, menuView.MeasuredWidth, menuView.MeasuredHeight, Dp(1));
+    }
+
+    private void LocateMenu()
+    {
+        var screen = Resources!.DisplayMetrics!;
+        int margin = Dp(8);
+        int safeTop = Dp(52);
+        int width = Math.Max(1, Math.Min(Dp(340), screen.WidthPixels - 2 * margin));
+        menuView!.Measure(View.MeasureSpec.MakeMeasureSpec(width, MeasureSpecMode.Exactly),
+            View.MeasureSpec.MakeMeasureSpec(0, MeasureSpecMode.Unspecified));
+        int height = menuView.MeasuredHeight;
+        int[] position = new int[2];
+        card!.GetLocationOnScreen(position);
+        int x = position[0] + (card.Width - width) / 2;
+        int y = position[1] - height - margin;
+        if (y < safeTop) y = position[1] + card.Height + margin;
+        menuLayout!.Width = width;
+        menuLayout.X = Math.Clamp(x, margin, Math.Max(margin, screen.WidthPixels - margin - width));
+        menuLayout.Y = Math.Clamp(y, safeTop, Math.Max(safeTop, screen.HeightPixels - margin - height));
+    }
+
+    private void ScheduleMenuPlacement()
+    {
+        if (menuView is null) return;
+        menuHandler.RemoveCallbacks(menuPlacement!);
+        menuHandler.Post(menuPlacement!);
+    }
+
+    private void PlaceMenu()
+    {
+        if (menuView is null || menuLayout is null) return;
+        try
+        {
+            LocateMenu();
+            ApplyMenuSurface();
+            window.UpdateViewLayout(menuView, menuLayout);
+        }
+        catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
+        {
+            runtime.Log.Warn("AndroidOverlay", "Could not reposition the overlay menu.", e);
+            CloseMenu();
+        }
+    }
+
+    private void RestartMenuTimeout()
+    {
+        menuHandler.RemoveCallbacks(menuTimeout!);
+        menuHandler.PostDelayed(menuTimeout!, 6000);
+    }
+
+    private void CloseMenu()
+    {
+        if (menuView is not { } menu) return;
+        menuHandler.RemoveCallbacksAndMessages(null);
+        menuView = null;
+        menuLayout = null;
+        menuAppearance = null;
+        menuTranslation = menuCenter = menuPlay = null;
+        try { window.RemoveViewImmediate(menu); }
+        catch (Java.Lang.IllegalArgumentException) { }
+    }
+
+    private void OpenMain(bool focusOverlay)
+    {
+        CloseMenu();
+        using var intent = new Intent(this, typeof(MainActivity));
+        intent.AddFlags(ActivityFlags.NewTask | ActivityFlags.ClearTop | ActivityFlags.SingleTop);
+        if (focusOverlay) intent.PutExtra("tab", 2).PutExtra("focusOverlay", true);
+        StartActivity(intent);
+    }
+
+    private async void Control(string command)
+    {
+        try { await runtime.Media.ControlAsync(command); }
+        catch (Java.Lang.RuntimeException e) { runtime.Log.Warn("AndroidMedia", "Transport control unavailable.", e); }
+    }
+
     private void Drag(object? sender, View.TouchEventArgs args)
     {
         if (args.Event is not { } touch || layout is null || card is null || runtime.Settings.OverlayLocked) return;
@@ -323,21 +590,30 @@ public sealed class LyricsOverlayService : Service
         {
             case MotionEventActions.Down:
                 dragging = true;
+                moved = false;
                 startX = touch.RawX;
                 startY = touch.RawY;
                 originX = layout.X;
                 originY = layout.Y;
                 break;
             case MotionEventActions.Move when dragging && touch.PointerCount == 1:
-                layout.X = originX + (int)(touch.RawX - startX);
-                layout.Y = originY + (int)(touch.RawY - startY);
+                float dx = touch.RawX - startX, dy = touch.RawY - startY;
+                if (!moved)
+                {
+                    moved = dx * dx + dy * dy > touchSlop * touchSlop;
+                    if (!moved) break;
+                    CloseMenu();
+                }
+                layout.X = originX + (int)dx;
+                layout.Y = originY + (int)dy;
                 ClampPosition();
                 if (attached) window.UpdateViewLayout(card, layout);
                 break;
             case MotionEventActions.Up when dragging:
                 dragging = false;
-                runtime.UpdateSettings(s => s with { OverlayX = s.OverlayCenterMode ? s.OverlayX : layout.X, OverlayY = layout.Y });
-                card.PerformClick();
+                if (moved)
+                    runtime.UpdateSettings(s => s with { OverlayX = s.OverlayCenterMode ? s.OverlayX : layout.X, OverlayY = layout.Y });
+                else card.PerformClick();
                 break;
             case MotionEventActions.PointerDown or MotionEventActions.Cancel when dragging:
                 dragging = false;
@@ -356,6 +632,7 @@ public sealed class LyricsOverlayService : Service
         switch (touch.ActionMasked)
         {
             case MotionEventActions.Down:
+                CloseMenu();
                 resizing = true;
                 startX = touch.RawX;
                 startY = touch.RawY;
@@ -369,8 +646,11 @@ public sealed class LyricsOverlayService : Service
                 {
                     OverlayWidthPercent = Math.Clamp(settings.OverlayWidthPercent +
                         (int)Math.Round((touch.RawX - startX) * scale * 100 / screen.WidthPixels), 45, 100),
-                    OverlayFontSizeSp = Math.Clamp(settings.OverlayFontSizeSp +
-                        (int)Math.Round((touch.RawY - startY) / Dp(4)), 12, 36)
+                    OverlayAppearance = settings.OverlayAppearance with
+                    {
+                        FontSize = Math.Clamp(settings.OverlayAppearance.FontSize +
+                            (int)Math.Round((touch.RawY - startY) / Dp(4)), 12, 48)
+                    }
                 };
                 handler.RemoveCallbacks(DrawFrame);
                 DrawFrame();
@@ -378,7 +658,9 @@ public sealed class LyricsOverlayService : Service
             case MotionEventActions.Up when resizing && resizeDraft is { } draft:
                 resizing = false;
                 resizeDraft = null;
-                runtime.UpdateSettings(s => s with { OverlayWidthPercent = draft.OverlayWidthPercent, OverlayFontSizeSp = draft.OverlayFontSizeSp });
+                runtime.UpdateSettings(s => AndroidAppRuntime.WithOverlayAppearance(
+                    s with { OverlayWidthPercent = draft.OverlayWidthPercent },
+                    s.OverlayAppearance with { FontSize = draft.OverlayAppearance.FontSize }));
                 handle.PerformClick();
                 break;
             case MotionEventActions.PointerDown or MotionEventActions.Cancel when resizing:
@@ -392,6 +674,7 @@ public sealed class LyricsOverlayService : Service
 
     private void Detach()
     {
+        CloseMenu();
         dragging = resizing = false;
         resizeDraft = null;
         applied = null;
@@ -409,6 +692,8 @@ public sealed class LyricsOverlayService : Service
         runtime.Batch.Changed -= UpdateNotification;
         handler.RemoveCallbacksAndMessages(null);
         Detach();
+        menuTimeout?.Dispose();
+        menuPlacement?.Dispose();
         runtime.Batch.Pause();
         runtime.OverlayRunning = false;
         runtime.OverlayIssue = null;

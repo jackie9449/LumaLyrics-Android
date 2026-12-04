@@ -2,6 +2,16 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-04 · Android 悬浮歌词外观编辑与轻触菜单
+
+- **桌面级悬浮歌词自定义（`AndroidOverlayFonts`、`AndroidAppRuntime`、`AndroidOverlayCard`、`MainActivity`）**：新增内置字体目录与 `.ttf`/`.otf` 自定义字体导入（魔数与 32 MiB 校验），补齐字重（常规/中等/半粗/粗体）、文字对齐（居左/居中/居右）、比例圆角（`CornerRatio` 0%–100%）、文字/强调/底色色板与 `#RRGGBB` 输入、次行比例与透明度、阴影开关与强度、材质高光强度、两行间距、完全透明开关、精细边框与切句过渡动画；支持 8 套 `OverlayThemes.All` 分主题记忆与「重置当前主题」，并提供「深色/浅色/彩色桌面」预览底色切换与旧配置兼容迁移。悬浮歌词与嵌入式预览保持独立作用域，不随主应用 6 套 `AppTheme` 变化。
+- **不穿透时轻触呼出悬浮菜单（`LyricsOverlayService`）**：基于 `ScaledTouchSlop` 区分点击与拖拽，解锁状态下轻触歌词卡可呼出/收起 9 项桌面同款双排菜单（`译`、`居中`、`上一曲`、`播放/暂停`、`下一曲`、`外观`、`锁定`、`主窗`、`隐藏`），支持点击外部或 6 秒超时收起、点击「外观」直达设置页悬浮外观编辑，并在上方空间不足（含状态栏安全区）时自动翻折到歌词卡下方展开，同时限制菜单圆角上限避免角部按钮溢出。新增 `ACTION_TOGGLE_MENU` 与 `ACTION_SET_OVERLAY_APPEARANCE`。
+- **验证结果**：
+  - Windows 全量单元测试（`./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`）：Core 493/493、Infrastructure 1,009/1,009，合计 1,502 项全部通过（0 失败、0 跳过）；`packages.lock.json` 无改动。
+  - Android Studio 模拟器 `emulator-5554`（`Moment_API_37`，API 37，`x86_64`）实测：截图验证「文字与排版」「背景与布局」设置页渲染正常；通过 `ACTION_SET_OVERLAY_APPEARANCE` 实测 `serif` 粗体、100% 胶囊圆角及自定义配色在 Apple Music 上方即时生效；在解锁态通过 `adb shell input tap` 实操轻触歌词卡成功呼出悬浮菜单，确认菜单自动避让状态栏并干净展开在歌词卡下方、9 项按钮无重叠与裁剪。
+  - `scripts/build-android.ps1 -Configuration Debug -Rid android-arm64` 构建 0 警告、0 错误，核对 `artifacts/LumaLyrics-android-arm64-Signed.apk` 内含 `lib/arm64-v8a/libmonodroid.so` 与 `lib/arm64-v8a/libe_sqlite3.so`。
+- **待确认范围**：物理 ARM64 真机安装运行、真机系统文件选择器导入自定义 `.ttf`/`.otf` 字体文件，以及菜单「外观」「锁定」「主窗」的真机点击跳转尚未在物理手机上操作验证。
+
 ## 2026-12-04 · Android 端多主题美化 UI、桌面端歌词导入、悬浮窗调尺寸与居中模式
 
 - **共享桌面端歌词导入（`DesktopLyricsImport`）**：在 `LumaLyrics.Infrastructure` 新增 `DesktopLyricsImport.Import` 及 `LyricsRepository.MergeDesktop` / `TranslationRepository.MergeDesktop`，支持直接导入桌面端导出的个人资料 ZIP（`.lumalibrary.zip` / `.zip`，含 Zip-Slip 与体积/链接校验）、备份目录或直拷贝的 `lyrics.db` / `translations.db`；合并时自动保留已有手动绑定与高可靠定时歌词并同步写入 `SyncOffsets`。在 `DesktopLyricsImportTests` 新增 3 项单元测试。

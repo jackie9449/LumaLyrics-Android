@@ -16,7 +16,7 @@ namespace LumaLyrics.Android;
 [Activity(Name = "com.lumalyrics.android.MainActivity", Label = "Luma Lyrics", MainLauncher = true, Exported = true)]
 public sealed class MainActivity : Activity
 {
-    private const int AudioRequest = 1, NotificationRequest = 2, BatchDocument = 3, DesktopDocument = 4;
+    private const int AudioRequest = 1, NotificationRequest = 2, BatchDocument = 3, DesktopDocument = 4, FontDocument = 5;
     private static readonly string[] Pages = ["播放", "词库", "设置"];
     private static readonly string[] Sources = ["history", "mediastore", "json", "musicdb"];
     private readonly Handler handler = new(Looper.MainLooper!);
@@ -30,6 +30,8 @@ public sealed class MainActivity : Activity
     private Bitmap? palette;
     private AndroidSettings? lastSettings;
     private int page, source;
+    private int overlayEditorTab, previewDesktop;
+    private View? overlayEditor;
     private bool resumed;
     private string desktopPath = "", batchPath = "";
 
@@ -42,7 +44,48 @@ public sealed class MainActivity : Activity
         source = state?.GetInt("source") ?? 0;
         desktopPath = state?.GetString("desktopPath") ?? "";
         batchPath = state?.GetString("batchPath") ?? "";
+        if (state is null) ApplyPageIntent(Intent);
         Render(false);
+        if (state is null && Intent?.GetBooleanExtra("focusOverlay", false) == true) FocusOverlayEditor();
+    }
+
+    protected override void OnNewIntent(Intent? intent)
+    {
+        base.OnNewIntent(intent);
+        int previous = page;
+        ApplyPageIntent(intent);
+        if (page != previous)
+        {
+            positions[previous] = scroll.ScrollY;
+            Render(false);
+        }
+        if (intent?.GetBooleanExtra("focusOverlay", false) == true) FocusOverlayEditor();
+    }
+
+    private void ApplyPageIntent(Intent? intent)
+    {
+        if (intent?.GetBooleanExtra("focusOverlay", false) == true) page = 2;
+        else if (intent?.GetIntExtra("tab", -1) is >= 0 and < 3 and var tab) page = tab;
+    }
+
+    private void FocusOverlayEditor()
+    {
+        if (overlayEditor is not { } editor) return;
+        var current = scroll;
+        if (editor.IsLaidOut) ScrollToEditor();
+        else editor.LayoutChange += OnLayout;
+
+        void OnLayout(object? sender, View.LayoutChangeEventArgs args)
+        {
+            editor.LayoutChange -= OnLayout;
+            current.Post(ScrollToEditor);
+        }
+
+        void ScrollToEditor()
+        {
+            if (scroll != current || overlayEditor != editor) return;
+            current.ScrollTo(0, editor.Top);
+        }
     }
 
     protected override void OnSaveInstanceState(Bundle state)
@@ -84,6 +127,7 @@ public sealed class MainActivity : Activity
         body?.Animate()?.Cancel();
         styles.Clear();
         refresh = tick = batchRefresh = null;
+        overlayEditor = null;
         lastSettings = null;
         theme = new(this, AppThemes.Find(runtime.Settings.UiTheme));
         palette = runtime.Media.CurrentArtwork;
@@ -414,31 +458,7 @@ public sealed class MainActivity : Activity
             tile.Click += (_, _) => runtime.UpdateSettings(s => s with { UiTheme = option.Id });
         }
 
-        var overlay = Card("悬浮歌词外观与尺寸");
-        var previewBox = new FrameLayout(this);
-        previewBox.SetPadding(0, Dp(5), 0, Dp(5));
-        overlay.AddView(previewBox, -1, -2);
-        var preview = new AndroidOverlayCard(this);
-        var layout = new FrameLayout.LayoutParams(-1, -2);
-        previewBox.AddView(preview, layout);
-        previewBox.LayoutChange += (_, args) =>
-        {
-            if (args.Right - args.Left != args.OldRight - args.OldLeft) ConfigurePreview();
-        };
-        var choices = new List<(string Name, Button Control)>();
-        for (int i = 0; i < OverlayThemes.All.Count; i++)
-        {
-            if (i % 2 == 0) row = Row(overlay);
-            string name = OverlayThemes.All[i].Name;
-            choices.Add((name, Button(row, name, () => runtime.UpdateSettings(s => s with { OverlayPreset = name }),
-                selected: () => ActivePreset() == name)));
-        }
-        var center = Toggle(overlay, "水平居中", s => s.OverlayCenterMode, (s, v) => s with { OverlayCenterMode = v });
-        var lines = Toggle(overlay, "显示下一句", s => s.OverlayTwoLines, (s, v) => s with { OverlayTwoLines = v });
-        var width = Slider(overlay, "宽度比例", "%", 45, 100, s => s.OverlayWidthPercent, (s, v) => s with { OverlayWidthPercent = v });
-        var font = Slider(overlay, "字号", " sp", 12, 36, s => (int)Math.Round(s.OverlayFontSizeSp), (s, v) => s with { OverlayFontSizeSp = v });
-        var padding = Slider(overlay, "内边距", " dp", 6, 24, s => s.OverlayPaddingDp, (s, v) => s with { OverlayPaddingDp = v });
-        var opacity = Slider(overlay, "背景透明度", "%", 0, 100, s => 100 - (int)Math.Round(s.OverlayOpacity * 100), (s, v) => s with { OverlayOpacity = 1 - v / 100f });
+        var refreshOverlay = BuildOverlayEditor();
 
         var access = Card("权限与播放器偏好");
         var overlayAccess = Button(access, "", RequestOverlay);
@@ -449,30 +469,204 @@ public sealed class MainActivity : Activity
 
         refresh = () =>
         {
-            if (lastSettings != runtime.Settings)
-            {
-                ConfigurePreview();
-                foreach (var choice in choices) Select(choice.Control, choice.Name == ActivePreset());
-                center();
-                lines();
-                width();
-                font();
-                padding();
-                opacity();
-            }
+            if (lastSettings != runtime.Settings) refreshOverlay();
             var state = Permissions();
             Set(overlayAccess, state.Overlay ? "悬浮窗已授权" : "授予悬浮窗权限");
             Set(listenerAccess, state.Listener ? "通知使用权已授权" : "授予通知使用权");
             Set(notifications, state.Notifications ? "通知已允许" : "允许显示通知");
             Enable(notifications, !state.Notifications);
         };
+    }
+
+    private Action BuildOverlayEditor()
+    {
+        var overlay = Card("悬浮歌词外观与尺寸");
+        overlayEditor = overlay;
+        var typography = Column();
+        var background = Column();
+        var updates = new List<Action>();
+        var previewBox = new FrameLayout(this);
+        previewBox.SetPadding(0, Dp(8), 0, Dp(8));
+        overlay.AddView(previewBox, -1, -2);
+        var preview = new AndroidOverlayCard(this);
+        var layout = new FrameLayout.LayoutParams(-1, -2);
+        previewBox.AddView(preview, layout);
+        previewBox.LayoutChange += (_, args) =>
+        {
+            if (args.Right - args.Left != args.OldRight - args.OldLeft) ConfigurePreview();
+        };
+        string[] desktops = ["#222631", "#EAEFF3", "#376E83"];
+        var desktopRow = Row(overlay);
+        string[] desktopNames = ["深色桌面", "浅色桌面", "彩色桌面"];
+        for (int i = 0; i < desktopNames.Length; i++)
+        {
+            int index = i;
+            Choice(desktopRow, desktopNames[i], () => { previewDesktop = index; Update(); }, () => previewDesktop == index);
+        }
+        Style(() => previewBox.Background = theme.Shape(Color.ParseColor(desktops[previewDesktop]), 12));
+
+        LinearLayout row = null!;
+        for (int i = 0; i < OverlayThemes.All.Count; i++)
+        {
+            if (i % 2 == 0) row = Row(overlay);
+            string name = OverlayThemes.All[i].Name;
+            Choice(row, name, () => runtime.SelectOverlayPreset(name), () => Current().Preset == name);
+        }
+        Button(overlay, "重置当前主题", runtime.ResetCurrentOverlayTheme);
+
+        var tabs = Row(overlay);
+        Choice(tabs, "文字与排版", () => { overlayEditorTab = 0; Update(); }, () => overlayEditorTab == 0);
+        Choice(tabs, "背景与布局", () => { overlayEditorTab = 1; Update(); }, () => overlayEditorTab == 1);
+        overlay.AddView(typography, -1, -2);
+        overlay.AddView(background, -1, -2);
+
+        var fontRow = Row(typography);
+        var font = Button(fontRow, "", ChooseOverlayFont);
+        Button(fontRow, "导入字体", () => Choose(FontDocument));
+        updates.Add(() =>
+        {
+            string id = Current().Font;
+            string name = AndroidOverlayFonts.BuiltIn.FirstOrDefault(option => option.Id == id)?.Name ?? id;
+            Set(font, $"字体 / {name}");
+        });
+        Segments(typography, "字重", ["常规", "中等", "半粗", "粗体"], ["Normal", "Medium", "SemiBold", "Bold"],
+            a => a.Weight, (a, value) => a with { Weight = value });
+        Segments(typography, "文字对齐", ["居左", "居中", "居右"], ["Left", "Center", "Right"],
+            a => a.Alignment, (a, value) => a with { Alignment = value });
+        Metric(typography, "主歌词字号", " sp", 12, 48, a => a.FontSize, (a, v) => a with { FontSize = v });
+        Metric(typography, "次行字号比例", "%", 45, 100, a => a.NextScale, (a, v) => a with { NextScale = v });
+        Metric(typography, "次行不透明度", "%", 15, 100, a => a.NextOpacity, (a, v) => a with { NextOpacity = v });
+        Metric(typography, "阴影强度", "%", 0, 100, a => a.ShadowStrength, (a, v) => a with { ShadowStrength = v });
+        Metric(typography, "切换时长", " ms", 120, 500, a => a.TransitionMs, (a, v) => a with { TransitionMs = v });
+        ColorPicker(typography, "文字颜色", a => a.Color, (a, value) => a with { Color = value });
+        ColorPicker(typography, "强调/译文颜色", a => a.Accent, (a, value) => a with { Accent = value });
+        AppearanceToggle(typography, "显示下一句歌词", a => a.TwoLines, (a, v) => a with { TwoLines = v });
+        AppearanceToggle(typography, "文字柔和阴影", a => a.Shadow, (a, v) => a with { Shadow = v });
+        AppearanceToggle(typography, "歌词切换动画", a => a.Animations, (a, v) => a with { Animations = v });
+
+        updates.Add(Toggle(background, "水平居中模式", s => s.OverlayCenterMode, (s, v) => s with { OverlayCenterMode = v }));
+        AppearanceToggle(background, "完全透明背景", a => a.Transparent, (a, v) => a with { Transparent = v });
+        AppearanceToggle(background, "精细边框与轮廓", a => a.Border, (a, v) => a with { Border = v });
+        ColorPicker(background, "背景底色", a => a.Background, (a, value) => a with { Background = value });
+        Metric(background, "圆角比例", "%", 0, 100, a => a.CornerRatio ?? 0, (a, v) => a with { CornerRatio = v });
+        Metric(background, "背景不透明度", "%", 0, 100, a => a.Opacity, (a, v) => a with { Opacity = v });
+        Metric(background, "材质高光强度", "%", 0, 100, a => a.GlassIntensity, (a, v) => a with { GlassIntensity = v });
+        updates.Add(Slider(background, "悬浮窗宽度", "%", 45, 100, () => runtime.Settings.OverlayWidthPercent,
+            (v, persist) => runtime.UpdateSettings(s => s with { OverlayWidthPercent = v }, persist)));
+        Metric(background, "卡片留白", " dp", 6, 28, a => a.Padding, (a, v) => a with { Padding = v });
+        Metric(background, "两行间距", " dp", 0, 24, a => a.LineGap, (a, v) => a with { LineGap = v });
+
         tick = () =>
         {
             var frame = runtime.Frame();
             bool sample = frame.Instrumental || string.IsNullOrEmpty(frame.PrimaryLine);
             preview.ShowLines(sample ? "在旋律里慢慢唱" : frame.PrimaryLine,
-                frame.TranslationLine, sample ? "让下一句随风而来" : frame.NextLine);
+                sample && runtime.Settings.ShowChineseTranslation ? "在旋律中轻声歌唱" : frame.TranslationLine,
+                sample ? "让下一句随风而来" : frame.NextLine);
         };
+        return Update;
+
+        OverlayAppearance Current() => runtime.EffectiveOverlayAppearance;
+
+        void Update()
+        {
+            Show(typography, overlayEditorTab == 0);
+            Show(background, overlayEditorTab == 1);
+            previewBox.Background = theme.Shape(Color.ParseColor(desktops[previewDesktop]), 12);
+            ConfigurePreview();
+            foreach (var update in updates) update();
+        }
+
+        void Choice(LinearLayout parent, string title, Action click, Func<bool> selected)
+        {
+            var choice = Button(parent, title, click, selected: selected);
+            updates.Add(() => Select(choice, selected()));
+        }
+
+        void Segments(LinearLayout parent, string title, string[] names, string[] values,
+            Func<OverlayAppearance, string> read, Func<OverlayAppearance, string, OverlayAppearance> write)
+        {
+            Label(parent, title, 14);
+            var segment = Row(parent);
+            for (int i = 0; i < values.Length; i++)
+            {
+                string value = values[i];
+                Choice(segment, names[i], () => runtime.UpdateOverlayAppearance(a => write(a, value)),
+                    () => read(Current()) == value);
+            }
+        }
+
+        void Metric(LinearLayout parent, string title, string unit, int min, int max,
+            Func<OverlayAppearance, double> read, Func<OverlayAppearance, double, OverlayAppearance> write)
+        {
+            double scale = unit == "%" ? 100 : 1;
+            updates.Add(Slider(parent, title, unit, min, max, () => (int)Math.Round(read(Current()) * scale),
+                (v, persist) => runtime.UpdateOverlayAppearance(a => write(a, v / scale), persist)));
+        }
+
+        void AppearanceToggle(LinearLayout parent, string title, Func<OverlayAppearance, bool> read,
+            Func<OverlayAppearance, bool, OverlayAppearance> write) =>
+            updates.Add(Toggle(parent, title, s => read(s.OverlayAppearance),
+                (s, value) => AndroidAppRuntime.WithOverlayAppearance(s, write(Current(), value))));
+
+        void ColorPicker(LinearLayout parent, string title, Func<OverlayAppearance, string> read,
+            Func<OverlayAppearance, string, OverlayAppearance> write)
+        {
+            Label(parent, title, 14);
+            string[] colors = ["#F5F7FA", "#202B40", "#B8DFFF", "#D9B8FA", "#EDF3E9", "#25332C", "#F6EFE2", "#B07957"];
+            var swatches = Row(parent);
+            foreach (string color in colors)
+            {
+                var swatch = new Button(this) { ContentDescription = $"{title} {color}" };
+                swatch.SetMinimumWidth(0);
+                swatch.SetMinWidth(0);
+                swatch.SetMinHeight(Dp(40));
+                swatch.BackgroundTintList = null;
+                Weight(swatches, swatch);
+                void ApplySwatch()
+                {
+                    bool selected = read(Current()) == color;
+                    swatch.Selected = selected;
+                    swatch.Background = new global::Android.Graphics.Drawables.RippleDrawable(
+                        ColorStateList.ValueOf(theme.Accent),
+                        theme.Shape(Color.ParseColor(color), 7, selected ? theme.Accent : theme.Muted, Dp(selected ? 3 : 1)), null);
+                }
+                Style(ApplySwatch);
+                updates.Add(() => { if (swatch.Selected != (read(Current()) == color)) ApplySwatch(); });
+                swatch.Click += (_, _) => runtime.UpdateOverlayAppearance(a => write(a, color));
+            }
+
+            string saved = read(Current());
+            string preset = Current().Preset;
+            var field = Input(parent, $"{title} #RRGGBB", saved);
+            bool syncing = false;
+            field.TextChanged += (_, _) =>
+            {
+                if (syncing) return;
+                string value = field.Text?.Trim() ?? "";
+                bool valid = ValidHex(value);
+                field.Error = !valid && value.Length >= 7 ? "请输入 #RRGGBB 格式的颜色" : null;
+                if (!valid) return;
+                saved = value.ToUpperInvariant();
+                if (read(Current()) != saved) runtime.UpdateOverlayAppearance(a => write(a, saved));
+            };
+            field.FocusChange += (_, args) =>
+            {
+                if (!args.HasFocus && !ValidHex(field.Text?.Trim() ?? "")) field.Error = "请输入 #RRGGBB 格式的颜色";
+            };
+            updates.Add(() =>
+            {
+                string current = read(Current());
+                string currentPreset = Current().Preset;
+                if (saved == current && preset == currentPreset) return;
+                saved = current;
+                preset = currentPreset;
+                syncing = true;
+                field.Text = current;
+                field.Error = null;
+                syncing = false;
+            });
+        }
 
         void ConfigurePreview()
         {
@@ -485,11 +679,39 @@ public sealed class MainActivity : Activity
                 layout.Gravity = gravity;
                 preview.LayoutParameters = layout;
             }
-            preview.Apply(settings);
+            preview.Apply(Current(), runtime.DataRoot);
         }
+    }
 
-        string ActivePreset() => OverlayThemes.All.Any(item => item.Name == runtime.Settings.OverlayPreset)
-            ? runtime.Settings.OverlayPreset : OverlayThemes.All[0].Name;
+    private static bool ValidHex(string value) => value.Length == 7 && value[0] == '#' &&
+        value.Skip(1).All(char.IsAsciiHexDigit);
+
+    private void ChooseOverlayFont()
+    {
+        var list = Column();
+        list.Background = theme.Card(true);
+        list.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+        Label(list, "悬浮歌词字体", 18, title: true);
+        var picker = new ScrollView(this);
+        var options = Column();
+        picker.AddView(options, -1, -2);
+        list.AddView(picker, -1, Math.Min(Dp(360), Resources!.DisplayMetrics!.HeightPixels / 2));
+        using var builder = new AlertDialog.Builder(this);
+        var dialog = builder.SetView(list)!.Create()!;
+        dialog.DismissEvent += (_, _) => dialog.Dispose();
+        foreach (var option in AndroidOverlayFonts.GetAvailableFonts(runtime.DataRoot))
+        {
+            var item = new Button(this) { Text = option.Name };
+            item.SetAllCaps(false);
+            theme.StyleButton(item, selected: runtime.EffectiveOverlayAppearance.Font == option.Id);
+            options.AddView(item, -1, -2);
+            item.Click += (_, _) =>
+            {
+                runtime.UpdateOverlayAppearance(a => a with { Font = option.Id });
+                dialog.Dismiss();
+            };
+        }
+        dialog.Show();
     }
 
     private void RefreshBatch() => batchRefresh?.Invoke();
@@ -557,7 +779,11 @@ public sealed class MainActivity : Activity
     {
         base.OnActivityResult(requestCode, resultCode, data);
         if (resultCode != Result.Ok || data?.Data is not { } uri) return;
-        if (requestCode == DesktopDocument)
+        if (requestCode == FontDocument)
+        {
+            ImportOverlayFont(uri.ToString()!);
+        }
+        else if (requestCode == DesktopDocument)
         {
             desktopPath = uri.ToString()!;
             ImportDesktop(desktopPath);
@@ -569,6 +795,21 @@ public sealed class MainActivity : Activity
             batchPath = uri.ToString()!;
         }
         Refresh();
+    }
+
+    private async void ImportOverlayFont(string path)
+    {
+        try
+        {
+            await runtime.ImportFontFileAsync(path);
+            Toast.MakeText(this, "已导入并选用字体", ToastLength.Short)?.Show();
+        }
+        catch (Exception e)
+        {
+            runtime.Log.Warn("AndroidFonts", "Could not import the font.", e);
+            Toast.MakeText(this, e is InvalidDataException ? e.Message : "字体导入失败，请检查文件与读取权限",
+                ToastLength.Short)?.Show();
+        }
     }
 
     private async void ImportDesktop(string path)
@@ -744,7 +985,7 @@ public sealed class MainActivity : Activity
     }
 
     private Action Slider(LinearLayout parent, string name, string unit, int min, int max,
-        Func<AndroidSettings, int> read, Func<AndroidSettings, int, AndroidSettings> write)
+        Func<int> read, Action<int, bool> write)
     {
         var label = Label(parent, "", 14);
         var slider = new SeekBar(this) { Max = max - min, ContentDescription = name };
@@ -763,11 +1004,11 @@ public sealed class MainActivity : Activity
         };
         slider.ProgressChanged += (_, args) =>
         {
-            if (args.FromUser) runtime.UpdateSettings(s => write(s, args.Progress + min), persist: !tracking);
+            if (args.FromUser) write(args.Progress + min, !tracking);
         };
         return () =>
         {
-            int value = Math.Clamp(read(runtime.Settings), min, max);
+            int value = Math.Clamp(read(), min, max);
             Set(label, $"{name}  {value}{unit}");
             if (slider.Progress != value - min) slider.Progress = value - min;
         };
