@@ -13,7 +13,8 @@ using Settings = Android.Provider.Settings;
 
 namespace LumaLyrics.Android;
 
-[Activity(Name = "com.lumalyrics.android.MainActivity", Label = "Luma Lyrics", MainLauncher = true, Exported = true)]
+[Activity(Name = "com.lumalyrics.android.MainActivity", Label = "Luma Lyrics", MainLauncher = true, Exported = true,
+    ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.SmallestScreenSize | ConfigChanges.ScreenLayout)]
 public sealed class MainActivity : Activity
 {
     private const int AudioRequest = 1, NotificationRequest = 2, BatchDocument = 3, DesktopDocument = 4, FontDocument = 5;
@@ -35,15 +36,27 @@ public sealed class MainActivity : Activity
     private bool resumed;
     private string desktopPath = "", batchPath = "";
 
+    private bool IsLandscape => Resources!.Configuration!.Orientation == global::Android.Content.Res.Orientation.Landscape ||
+        Resources.DisplayMetrics!.WidthPixels > Resources.DisplayMetrics.HeightPixels;
+
     protected override void OnCreate(Bundle? state)
     {
         base.OnCreate(state);
         RequestWindowFeature(WindowFeatures.NoTitle);
+        if (Window?.Attributes is { } attrs)
+        {
+            attrs.LayoutInDisplayCutoutMode = OperatingSystem.IsAndroidVersionAtLeast(30)
+                ? LayoutInDisplayCutoutMode.Always : LayoutInDisplayCutoutMode.ShortEdges;
+            Window.Attributes = attrs;
+        }
         runtime = AndroidAppRuntime.Get(this);
         page = state?.GetInt("page") ?? 0;
         source = state?.GetInt("source") ?? 0;
         desktopPath = state?.GetString("desktopPath") ?? "";
         batchPath = state?.GetString("batchPath") ?? "";
+        overlayEditorTab = state?.GetInt("overlayEditorTab") ?? 0;
+        previewDesktop = state?.GetInt("previewDesktop") ?? 0;
+        if (state?.GetIntArray("positions") is { Length: 3 } savedPos) Array.Copy(savedPos, positions, 3);
         if (state is null) ApplyPageIntent(Intent);
         Render(false);
         if (state is null && Intent?.GetBooleanExtra("focusOverlay", false) == true) FocusOverlayEditor();
@@ -90,11 +103,22 @@ public sealed class MainActivity : Activity
 
     protected override void OnSaveInstanceState(Bundle state)
     {
+        if (scroll is not null) positions[page] = scroll.ScrollY;
         state.PutInt("page", page);
         state.PutInt("source", source);
         state.PutString("desktopPath", desktopPath);
         state.PutString("batchPath", batchPath);
+        state.PutInt("overlayEditorTab", overlayEditorTab);
+        state.PutInt("previewDesktop", previewDesktop);
+        state.PutIntArray("positions", positions);
         base.OnSaveInstanceState(state);
+    }
+
+    public override void OnConfigurationChanged(global::Android.Content.Res.Configuration newConfig)
+    {
+        base.OnConfigurationChanged(newConfig);
+        if (scroll is not null) positions[page] = scroll.ScrollY;
+        Render(false);
     }
 
     protected override void OnResume()
@@ -141,19 +165,33 @@ public sealed class MainActivity : Activity
             root.SetOnApplyWindowInsetsListener(new Insets());
         }
         else root.SetFitsSystemWindows(true);
-        Label(root, "Luma Lyrics", 23, title: true).SetPadding(Dp(18), Dp(10), Dp(18), Dp(8));
+        bool landscape = IsLandscape;
+        if (landscape)
+        {
+            var header = Row(root);
+            header.SetGravity(GravityFlags.CenterVertical);
+            header.SetPadding(Dp(14), Dp(4), Dp(14), Dp(4));
+            Style(() => header.Background = theme.Card(true));
+            var appTitle = new TextView(this) { Text = "Luma Lyrics", TextSize = 18 };
+            appTitle.SetTextColor(theme.Text);
+            theme.StyleTitle(appTitle);
+            appTitle.SetSingleLine(true);
+            header.AddView(appTitle, new LinearLayout.LayoutParams(-2, -2) { RightMargin = Dp(14) });
+            AddTabs(header);
+        }
+        else Label(root, "Luma Lyrics", 23, title: true).SetPadding(Dp(18), Dp(10), Dp(18), Dp(8));
         scroll = new ScrollView(this) { FillViewport = true };
         root.AddView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         body = Column();
-        body.SetPadding(Dp(14), Dp(4), Dp(14), Dp(10));
+        if (landscape) body.SetPadding(Dp(12), Dp(6), Dp(12), Dp(8));
+        else body.SetPadding(Dp(14), Dp(4), Dp(14), Dp(10));
         scroll.AddView(body, -1, -2);
-        var tabs = Row(root);
-        tabs.SetPadding(Dp(10), Dp(3), Dp(10), Dp(5));
-        Style(() => tabs.Background = theme.Card(true));
-        for (int i = 0; i < Pages.Length; i++)
+        if (!landscape)
         {
-            int index = i;
-            Button(tabs, Pages[i], () => SelectPage(index), selected: () => page == index);
+            var tabs = Row(root);
+            tabs.SetPadding(Dp(10), Dp(3), Dp(10), Dp(5));
+            Style(() => tabs.Background = theme.Card(true));
+            AddTabs(tabs);
         }
         switch (page)
         {
@@ -175,6 +213,16 @@ public sealed class MainActivity : Activity
             body.Alpha = .65f;
             body.TranslationY = Dp(6);
             body.Animate()?.Alpha(1)?.TranslationY(0)?.SetDuration(150)?.Start();
+        }
+
+        void AddTabs(LinearLayout bar)
+        {
+            for (int i = 0; i < Pages.Length; i++)
+            {
+                int index = i;
+                var tab = Button(bar, Pages[i], () => SelectPage(index), selected: () => page == index);
+                if (landscape) tab.SetMinHeight(Dp(38));
+            }
         }
     }
 
@@ -215,15 +263,18 @@ public sealed class MainActivity : Activity
 
     private void Playback()
     {
-        var access = Card();
+        bool landscape = IsLandscape;
+        var (left, right) = landscape ? SplitColumns(body, .95f, 1.05f) : (body, body);
+        var access = CardIn(left);
         var permissions = Label(access, "", 13, muted: true);
         var authorize = Button(access, "授予权限", GrantNextPermission, primary: true);
-        var hero = Card(raised: true);
+        var hero = CardIn(left, raised: true);
         var metadata = Row(hero);
         metadata.SetGravity(GravityFlags.CenterVertical);
         var artBox = new FrameLayout(this) { ClipToOutline = true };
         Style(() => artBox.Background = theme.Shape(theme.Accent, 14));
-        metadata.AddView(artBox, Dp(76), Dp(76));
+        int artSize = Dp(landscape ? 62 : 76);
+        metadata.AddView(artBox, artSize, artSize);
         var note = new TextView(this) { Text = "♪", TextSize = 32, Gravity = GravityFlags.Center };
         note.SetTextColor(Color.ParseColor(theme.Theme.AccentText));
         artBox.AddView(note, -1, -1);
@@ -244,7 +295,8 @@ public sealed class MainActivity : Activity
         var play = Button(transport, "播放", () => Control(runtime.Media.Latest?.Status == PlayState.Playing ? "pause" : "play"), primary: true);
         var next = Button(transport, "下一首", () => Control("next"));
 
-        var stage = Card();
+        var stage = CardIn(right);
+        if (landscape) stage.SetMinimumHeight(Dp(210));
         stage.SetMinimumHeight(Dp(145));
         stage.SetGravity(GravityFlags.CenterVertical);
         var line = Label(stage, "", 22);
@@ -263,7 +315,7 @@ public sealed class MainActivity : Activity
         var laterSmall = OffsetButton(syncRow, "+0.1s", () => runtime.AdjustSongOffset(100));
         var laterLarge = OffsetButton(syncRow, "+0.5s", () => runtime.AdjustSongOffset(500));
 
-        var quick = Card();
+        var quick = CardIn(left);
         var first = Row(quick);
         var service = Button(first, "", ToggleService);
         var visible = Button(first, "", () => runtime.UpdateSettings(s => s with { OverlayVisible = !s.OverlayVisible }));
@@ -282,6 +334,7 @@ public sealed class MainActivity : Activity
         {
             var accessState = Permissions();
             bool ready = accessState.Overlay && accessState.Listener && accessState.Notifications;
+            Show(access, !landscape || !ready);
             Set(permissions, ready ? "权限已就绪" : "请授予悬浮窗、通知使用权和通知权限");
             Show(authorize, !ready);
             var s = runtime.Settings;
@@ -338,14 +391,15 @@ public sealed class MainActivity : Activity
 
     private void Library()
     {
-        var importer = Card("从桌面端导入歌词");
+        var (left, right) = IsLandscape ? SplitColumns(body) : (body, body);
+        var importer = CardIn(left, "从桌面端导入歌词");
         Label(importer, "支持个人资料 ZIP、lyrics.db 和 translations.db。", 13, muted: true);
         var choose = Button(importer, "选择桌面端备份或数据库", () => Choose(DesktopDocument), primary: true);
         var input = Input(importer, "备份目录或数据库路径", desktopPath, value => desktopPath = value);
         var import = Button(importer, "按路径导入", () => ImportDesktop(desktopPath));
         var result = Label(importer, "", 13, muted: true);
 
-        var batch = Card("批量获取歌词");
+        var batch = CardIn(right, "批量获取歌词");
         var first = Row(batch);
         var second = Row(batch);
         string[] sourceNames = ["播放历史", "本机音频", "JSON", "Library.musicdb"];
@@ -373,7 +427,7 @@ public sealed class MainActivity : Activity
         var counters = Enumerable.Range(0, 5).Select(_ => Badge(counts)).ToArray();
         var status = Label(batch, "", 13, muted: true);
 
-        var cache = Card("本地缓存与日志");
+        var cache = CardIn(left, "本地缓存与日志");
         var summary = Label(cache, "", 14);
         var logScroll = new ScrollView(this) { NestedScrollingEnabled = true };
         cache.AddView(logScroll, -1, Dp(145));
@@ -446,11 +500,13 @@ public sealed class MainActivity : Activity
 
     private void Preferences()
     {
+        bool landscape = IsLandscape;
+        int cols = landscape ? 6 : 3;
         var appearance = Card("应用外观主题");
         LinearLayout row = null!;
         for (int i = 0; i < AppThemes.All.Count; i++)
         {
-            if (i % 3 == 0)
+            if (i % cols == 0)
             {
                 row = Row(appearance);
                 row.BaselineAligned = false;
@@ -461,7 +517,7 @@ public sealed class MainActivity : Activity
             tile.Focusable = true;
             tile.Selected = theme.Theme.Id == option.Id;
             tile.SetPadding(Dp(5), Dp(9), Dp(5), Dp(9));
-            tile.SetMinimumHeight(Dp(88));
+            tile.SetMinimumHeight(Dp(landscape ? 78 : 88));
             row.AddView(tile, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MatchParent, 1)
             {
                 LeftMargin = Dp(2), RightMargin = Dp(2), TopMargin = Dp(3), BottomMargin = Dp(3)
@@ -478,7 +534,7 @@ public sealed class MainActivity : Activity
             var name = Label(tile, option.Name, 14);
             name.Gravity = GravityFlags.Center;
             name.SetTextColor(Color.ParseColor(option.Text));
-            var english = Label(tile, option.EnglishName, 10);
+            var english = Label(tile, option.EnglishName, landscape ? 9 : 10);
             english.SetMinLines(2);
             english.SetMaxLines(2);
             english.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
@@ -492,7 +548,8 @@ public sealed class MainActivity : Activity
 
         var refreshOverlay = BuildOverlayEditor();
 
-        var syncCard = Card("歌词同步");
+        var (leftBottom, rightBottom) = landscape ? SplitColumns(body) : (body, body);
+        var syncCard = CardIn(leftBottom, "歌词同步");
         var globalSyncLabel = Label(syncCard, "", 13, muted: true);
         var syncRow = Row(syncCard);
         OffsetButton(syncRow, "−0.5s", () => runtime.AdjustGlobalOffset(-500));
@@ -501,7 +558,7 @@ public sealed class MainActivity : Activity
         OffsetButton(syncRow, "+0.1s", () => runtime.AdjustGlobalOffset(100));
         OffsetButton(syncRow, "+0.5s", () => runtime.AdjustGlobalOffset(500));
 
-        var access = Card("权限与播放器偏好");
+        var access = CardIn(rightBottom, "权限与播放器偏好");
         var overlayAccess = Button(access, "", RequestOverlay);
         var listenerAccess = Button(access, "", () => LaunchSettings(Settings.ActionNotificationListenerSettings));
         var notifications = Button(access, "", RequestNotifications);
@@ -542,12 +599,14 @@ public sealed class MainActivity : Activity
     {
         var overlay = Card("悬浮歌词外观与尺寸");
         overlayEditor = overlay;
+        bool landscape = IsLandscape;
+        var (leftPane, rightPane) = landscape ? SplitColumns(overlay, .92f, 1.08f) : (overlay, overlay);
         var typography = Column();
         var background = Column();
         var updates = new List<Action>();
         var previewBox = new FrameLayout(this);
         previewBox.SetPadding(Dp(12), Dp(14), Dp(12), Dp(14));
-        overlay.AddView(previewBox, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(6), BottomMargin = Dp(6) });
+        leftPane.AddView(previewBox, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(6), BottomMargin = Dp(6) });
         var preview = new AndroidOverlayCard(this);
         var layout = new FrameLayout.LayoutParams(-1, -2);
         previewBox.AddView(preview, layout);
@@ -556,7 +615,7 @@ public sealed class MainActivity : Activity
             if (args.Right - args.Left != args.OldRight - args.OldLeft) ConfigurePreview();
         };
         string[] desktops = ["#222631", "#EAEFF3", "#376E83"];
-        var desktopRow = Row(overlay);
+        var desktopRow = Row(leftPane);
         string[] desktopNames = ["深色桌面", "浅色桌面", "彩色桌面"];
         for (int i = 0; i < desktopNames.Length; i++)
         {
@@ -568,17 +627,17 @@ public sealed class MainActivity : Activity
         LinearLayout row = null!;
         for (int i = 0; i < OverlayThemes.All.Count; i++)
         {
-            if (i % 2 == 0) row = Row(overlay);
+            if (i % 2 == 0) row = Row(leftPane);
             string name = OverlayThemes.All[i].Name;
             Choice(row, name, () => runtime.SelectOverlayPreset(name), () => Current().Preset == name);
         }
-        Button(overlay, "重置当前主题", runtime.ResetCurrentOverlayTheme);
+        Button(leftPane, "重置当前主题", runtime.ResetCurrentOverlayTheme);
 
-        var tabs = Row(overlay);
+        var tabs = Row(rightPane);
         Choice(tabs, "文字与排版", () => { overlayEditorTab = 0; Update(); }, () => overlayEditorTab == 0);
         Choice(tabs, "背景与布局", () => { overlayEditorTab = 1; Update(); }, () => overlayEditorTab == 1);
-        overlay.AddView(typography, -1, -2);
-        overlay.AddView(background, -1, -2);
+        rightPane.AddView(typography, -1, -2);
+        rightPane.AddView(background, -1, -2);
 
         var fontRow = Row(typography);
         var font = Button(fontRow, "", ChooseOverlayFont);
@@ -611,8 +670,10 @@ public sealed class MainActivity : Activity
         Metric(background, "圆角比例", "%", 0, 100, a => a.CornerRatio ?? 0, (a, v) => a with { CornerRatio = v });
         Metric(background, "背景不透明度", "%", 0, 100, a => a.Opacity, (a, v) => a with { Opacity = v });
         Metric(background, "材质高光强度", "%", 0, 100, a => a.GlassIntensity, (a, v) => a with { GlassIntensity = v });
-        updates.Add(Slider(background, "悬浮窗宽度", "%", 45, 100, () => runtime.Settings.OverlayWidthPercent,
-            (v, persist) => runtime.UpdateSettings(s => s with { OverlayWidthPercent = v }, persist)));
+        updates.Add(Slider(background, landscape ? "横屏悬浮窗宽度" : "悬浮窗宽度", "%", landscape ? 30 : 45, 100,
+            () => runtime.GetEffectiveOverlayWidthPercent(landscape),
+            (v, persist) => runtime.UpdateSettings(s => landscape
+                ? s with { LandscapeOverlayWidthPercent = v } : s with { OverlayWidthPercent = v }, persist)));
         Metric(background, "卡片留白", " dp", 6, 28, a => a.Padding, (a, v) => a with { Padding = v });
         Metric(background, "两行间距", " dp", 0, 24, a => a.LineGap, (a, v) => a with { LineGap = v });
 
@@ -732,7 +793,7 @@ public sealed class MainActivity : Activity
         {
             var settings = runtime.Settings;
             int available = Math.Max(0, previewBox.Width - previewBox.PaddingLeft - previewBox.PaddingRight);
-            int target = available == 0 ? -1 : Math.Max(1, available * Math.Clamp(settings.OverlayWidthPercent, 45, 100) / 100);
+            int target = available == 0 ? -1 : Math.Max(1, available * runtime.GetEffectiveOverlayWidthPercent(landscape) / 100);
             var gravity = settings.OverlayCenterMode ? GravityFlags.CenterHorizontal : GravityFlags.Left;
             if (layout.Width != target || layout.Gravity != gravity)
             {
@@ -955,12 +1016,25 @@ public sealed class MainActivity : Activity
         apply();
     }
 
-    private LinearLayout Card(string? title = null, bool raised = false)
+    private (LinearLayout Left, LinearLayout Right) SplitColumns(LinearLayout parent, float leftWeight = 1f, float rightWeight = 1f)
+    {
+        var split = Row(parent);
+        split.BaselineAligned = false;
+        var left = Column();
+        var right = Column();
+        split.AddView(left, new LinearLayout.LayoutParams(0, -2, leftWeight) { RightMargin = Dp(4) });
+        split.AddView(right, new LinearLayout.LayoutParams(0, -2, rightWeight) { LeftMargin = Dp(4) });
+        return (left, right);
+    }
+
+    private LinearLayout Card(string? title = null, bool raised = false) => CardIn(body, title, raised);
+
+    private LinearLayout CardIn(LinearLayout parent, string? title = null, bool raised = false)
     {
         var card = Column();
         Style(() => card.Background = theme.Card(raised));
         card.SetPadding(Dp(13), Dp(10), Dp(13), Dp(10));
-        body.AddView(card, new LinearLayout.LayoutParams(-1, -2) { BottomMargin = Dp(9) });
+        parent.AddView(card, new LinearLayout.LayoutParams(-1, -2) { BottomMargin = Dp(9) });
         if (title is not null) Label(card, title, 18, title: true).AccessibilityHeading = true;
         return card;
     }

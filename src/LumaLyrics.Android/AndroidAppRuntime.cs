@@ -32,6 +32,10 @@ public sealed record AndroidSettings
     public float OverlayFontSizeSp { get; init; } = 20;
     public float OverlayOpacity { get; init; } = .78f;
     public float OverlayYFraction { get; init; } = .15f;
+    public int? LandscapeOverlayWidthPercent { get; init; }
+    public int? LandscapeOverlayX { get; init; }
+    public int? LandscapeOverlayY { get; init; }
+    public float? LandscapeOverlayYFraction { get; init; }
     public int? OverlayX { get; init; }
     public int? OverlayY { get; init; }
     public string PreferredPackage { get; init; } = "com.apple.android.music";
@@ -110,6 +114,12 @@ public sealed class AndroidAppRuntime
     public AppLog Log { get; }
     public AndroidSettings Settings { get; private set; }
     public OverlayAppearance EffectiveOverlayAppearance => NormalizeOverlayAppearance(Settings.OverlayAppearance);
+
+    public int GetEffectiveOverlayWidthPercent(bool landscape) => landscape
+        ? (Settings.LandscapeOverlayWidthPercent is int lw
+            ? Math.Clamp(lw, 30, 100)
+            : Math.Clamp((int)Math.Round(Settings.OverlayWidthPercent * 0.62), 35, 72))
+        : Math.Clamp(Settings.OverlayWidthPercent, 45, 100);
     public AndroidMediaSessionSource Media { get; }
     public AndroidBatchPrefetchController Batch { get; }
     public bool OverlayRunning { get; internal set; }

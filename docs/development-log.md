@@ -2,6 +2,21 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-04 · Android v1.3.2 (3)：横屏适配与安全区边界处理
+
+- **主界面横屏布局与旋转状态保持（`MainActivity`）**：
+  - Activity 声明接入 `Orientation | ScreenSize | SmallestScreenSize | ScreenLayout` 配置变更处理，`OnConfigurationChanged` 原地保存滚动位置并重建界面，`OnSaveInstanceState` 同步保留 `overlayEditorTab`、`previewDesktop` 与三页签滚动位置；启用 `LayoutInDisplayCutoutMode`（API 30+ `Always` / API 29 `ShortEdges`）结合 `Insets` 边距，消除横屏刘海两侧黑边遮幅。
+  - 横屏改为顶部单行紧凑导航条（左侧应用标题，右侧「播放 / 词库 / 设置」），释放纵向可视高度；「播放」与「词库」改用双栏排布（已就绪权限提示横屏自动收起，专辑封面缩至 `62dp`，歌词舞台最小高度增至 `210dp`）；「设置」将 6 套应用主题收拢为单行 6 列，将「悬浮歌词外观与尺寸」拆分为左栏预览/预设与右栏参数调节，并将「歌词同步」与「权限与播放器偏好」并排展示。
+- **悬浮窗与悬浮菜单横屏安全区适配（`LyricsOverlayService`、`AndroidAppRuntime`）**：
+  - 在 `AndroidSettings` 新增可空横屏布局字段（`LandscapeOverlayWidthPercent`、`LandscapeOverlayX`、`LandscapeOverlayY`、`LandscapeOverlayYFraction`），未设置时横屏按竖屏宽度的 `62%`（限幅 `35%–72%`）自动折算，横屏与竖屏各自拖拽、调宽互相隔离，互不破坏已保存位置。
+  - 引入 `DisplayViewport`（API 30+ 读取 `WindowMetrics` 与系统栏 + `DisplayCutout` 安全区），统一用显式 `[SafeLeft, SafeRight]` / `[SafeTop, SafeBottom]` 坐标系完成横屏水平居中与拖拽/调尺寸限位；重构 `LocateMenu` 按上方 → 下方 → 横屏左右侧 → 剩余更大空间的优先级避让歌词卡与刘海/系统栏并缩放按钮高度。
+- **版本号更新**：将 `LumaLyrics.Android.csproj` 递进至 `1.3.2`（`versionCode=3`），并同步更新 `README.md`。
+- **验证结果**：
+  - 静态检查与 Windows 全量单元测试（`check-q.py` 与 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`）：Core 493/493、Infrastructure 1,009/1,009，合计 1,502 项通过（0 失败、0 跳过）；`packages.lock.json` 未变动。
+  - Android Studio 模拟器 `emulator-5554`（`Moment_API_37`，API 37）实测：分别截图核验横屏（90° `user_rotation=1` 与 270° `user_rotation=3`）下的「播放」双栏、「词库」双栏、「设置」1×6 主题与分栏编辑器（包括中/底部滚动）、无黑边全屏渲染、解锁态约 57% 宽度刘海安全区居中悬浮窗与 3 排菜单自动下翻定位，以及旋转回竖屏（`user_rotation=0`）后竖屏布局和原有 `OverlayWidthPercent=92` 保持完整。
+  - `scripts/build-android.ps1 -Configuration Debug -Rid android-arm64` 构建 0 警告、0 错误，`aapt2 dump badging` 与压缩包目录核验确认 `versionCode='3'`、`versionName='1.3.2'`、`arm64-v8a`（含 `libmonodroid.so` 与 `libe_sqlite3.so`）及 `ic_launcher.xml` 完整，产出 [LumaLyrics-android-arm64-v1.3.2-Signed.apk](file:///e:/Luma%20Lyrics/artifacts/LumaLyrics-android-arm64-v1.3.2-Signed.apk)。
+- **待确认范围**：不同真机物理屏宽比、异形挖孔与系统分屏/自由窗口模式下的实际横屏显示与单指拖角手感尚待真机验证。
+
 ## 2026-12-04 · Android v1.3.1 (2)：界面修整、应用图标、版本递进与歌词同步偏移
 
 - **设置页两项排版缺陷修复（`MainActivity`、`AndroidThemeRenderer`）**：

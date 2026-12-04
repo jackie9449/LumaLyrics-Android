@@ -35,6 +35,13 @@ public sealed class LyricsOverlayService : Service
     private const string ChannelId = "luma_overlay";
     private const int NotificationId = 10;
 
+    private readonly record struct DisplayViewport(int Width, int Height, int SafeLeft, int SafeTop, int SafeRight, int SafeBottom)
+    {
+        public bool IsLandscape => Width > Height;
+        public int SafeWidth => Math.Max(1, SafeRight - SafeLeft);
+        public int SafeHeight => Math.Max(1, SafeBottom - SafeTop);
+    }
+
     private readonly Handler handler = new(Looper.MainLooper!);
     private readonly Handler menuHandler = new(Looper.MainLooper!);
     private Java.Lang.Runnable? menuTimeout, menuPlacement;
@@ -58,8 +65,11 @@ public sealed class LyricsOverlayService : Service
     private bool resizing;
     private bool attached, foreground, dragging;
     private float startX, startY;
+    private float startFontSize;
+    private int startWidth;
     private int originX, originY;
     private AndroidSettings? applied;
+    private DisplayViewport lastViewport;
 
     internal static Intent Command(Context context, string action) =>
         new Intent(context, typeof(LyricsOverlayService)).SetAction(action)!;
@@ -117,10 +127,11 @@ public sealed class LyricsOverlayService : Service
                     runtime.UpdateSettings(s => s with { UiTheme = theme! });
                 break;
             case SizeAction:
-                runtime.UpdateSettings(s => AndroidAppRuntime.WithOverlayAppearance(s with
-                {
-                    OverlayWidthPercent = Math.Clamp(intent.GetIntExtra("widthPercent", s.OverlayWidthPercent), 45, 100)
-                }, runtime.EffectiveOverlayAppearance with
+                bool landscape = intent.GetBooleanExtra("landscape", GetDisplayViewport().IsLandscape);
+                runtime.UpdateSettings(s => AndroidAppRuntime.WithOverlayAppearance(landscape
+                    ? s with { LandscapeOverlayWidthPercent = Math.Clamp(intent.GetIntExtra("widthPercent", runtime.GetEffectiveOverlayWidthPercent(true)), 30, 100) }
+                    : s with { OverlayWidthPercent = Math.Clamp(intent.GetIntExtra("widthPercent", s.OverlayWidthPercent), 45, 100) },
+                    runtime.EffectiveOverlayAppearance with
                 {
                     FontSize = intent.HasExtra("fontSizeSp") ? intent.GetIntExtra("fontSizeSp", 20) : runtime.EffectiveOverlayAppearance.FontSize,
                     Padding = intent.HasExtra("paddingDp") ? intent.GetIntExtra("paddingDp", 12) : runtime.EffectiveOverlayAppearance.Padding
@@ -208,10 +219,13 @@ public sealed class LyricsOverlayService : Service
     public override void OnConfigurationChanged(global::Android.Content.Res.Configuration? newConfig)
     {
         base.OnConfigurationChanged(newConfig);
+        CloseMenu();
         dragging = resizing = false;
         resizeDraft = null;
         applied = null;
+        lastViewport = default;
         Refresh();
+        handler.PostDelayed(Refresh, 80);
     }
 
     private Notification BuildNotification()
@@ -296,13 +310,16 @@ public sealed class LyricsOverlayService : Service
             }
             var appearance = resizeDraft is { } draft ? settings with
             {
-                OverlayWidthPercent = draft.OverlayWidthPercent, OverlayAppearance = settings.OverlayAppearance with
+                OverlayWidthPercent = draft.OverlayWidthPercent,
+                LandscapeOverlayWidthPercent = draft.LandscapeOverlayWidthPercent,
+                OverlayAppearance = settings.OverlayAppearance with
                 {
                     FontSize = draft.OverlayAppearance.FontSize
                 }
             } : settings;
-            bool changed = !SameAppearance(applied, appearance);
-            if (changed) ApplyAppearance(appearance);
+            var viewport = GetDisplayViewport();
+            bool changed = !SameAppearance(applied, appearance) || viewport != lastViewport;
+            if (changed) ApplyAppearance(appearance, viewport);
             content.ShowLines(hasText ? frame.PrimaryLine : frame.StatusText, frame.TranslationLine, frame.NextLine);
             if (!attached)
             {
@@ -326,6 +343,22 @@ public sealed class LyricsOverlayService : Service
 
     private int Dp(float value) => (int)Math.Round(value * Resources!.DisplayMetrics!.Density);
 
+    private DisplayViewport GetDisplayViewport()
+    {
+        if (OperatingSystem.IsAndroidVersionAtLeast(30))
+        {
+            var metrics = window.CurrentWindowMetrics!;
+            var bounds = metrics.Bounds!;
+            var safe = metrics.WindowInsets!.GetInsets(WindowInsets.Type.SystemBars() | WindowInsets.Type.DisplayCutout());
+            return new DisplayViewport(bounds.Width(), bounds.Height(), safe.Left, safe.Top,
+                bounds.Width() - safe.Right, bounds.Height() - safe.Bottom);
+        }
+
+        var screen = Resources!.DisplayMetrics!;
+        int safeTop = screen.WidthPixels > screen.HeightPixels ? Dp(12) : Dp(32);
+        return new DisplayViewport(screen.WidthPixels, screen.HeightPixels, 0, safeTop, screen.WidthPixels, screen.HeightPixels);
+    }
+
     private void CreateCard()
     {
         card = new FrameLayout(this);
@@ -336,16 +369,21 @@ public sealed class LyricsOverlayService : Service
         gripParams.SetMargins(0, 0, Dp(6), Dp(6));
         card.AddView(handle, gripParams);
         layout = new WindowManagerLayoutParams(-2, -2, WindowManagerTypes.ApplicationOverlay,
-            WindowManagerFlags.NotFocusable, Format.Translucent);
+            WindowManagerFlags.NotFocusable, Format.Translucent)
+        {
+            LayoutInDisplayCutoutMode = OperatingSystem.IsAndroidVersionAtLeast(30)
+                ? LayoutInDisplayCutoutMode.Always : LayoutInDisplayCutoutMode.ShortEdges
+        };
         card.Touch += Drag;
         card.Click += (_, _) => ToggleMenu();
         handle.Touch += Resize;
         card.LayoutChange += (_, args) =>
         {
             if (!attached) return;
-            int y = layout.Y;
-            ClampPosition();
-            if (y != layout.Y) window.UpdateViewLayout(card, layout);
+            var viewport = GetDisplayViewport();
+            int x = layout!.X, y = layout.Y;
+            ClampPosition(viewport);
+            if (x != layout.X || y != layout.Y) window.UpdateViewLayout(card, layout);
             ScheduleMenuPlacement();
         };
     }
@@ -353,18 +391,30 @@ public sealed class LyricsOverlayService : Service
     private static bool SameAppearance(AndroidSettings? old, AndroidSettings current) => old is not null &&
         old.OverlayAppearance == current.OverlayAppearance && old.OverlayWidthPercent == current.OverlayWidthPercent &&
         old.OverlayCenterMode == current.OverlayCenterMode && old.OverlayLocked == current.OverlayLocked &&
-        old.OverlayX == current.OverlayX && old.OverlayY == current.OverlayY && old.OverlayYFraction == current.OverlayYFraction;
+        old.OverlayX == current.OverlayX && old.OverlayY == current.OverlayY && old.OverlayYFraction == current.OverlayYFraction &&
+        old.LandscapeOverlayWidthPercent == current.LandscapeOverlayWidthPercent &&
+        old.LandscapeOverlayX == current.LandscapeOverlayX && old.LandscapeOverlayY == current.LandscapeOverlayY &&
+        old.LandscapeOverlayYFraction == current.LandscapeOverlayYFraction;
 
-    private void ApplyAppearance(AndroidSettings settings)
+    private void ApplyAppearance(AndroidSettings settings, DisplayViewport viewport)
     {
-        var screen = Resources!.DisplayMetrics!;
-        var positionChanged = applied is null || applied.OverlayCenterMode != settings.OverlayCenterMode ||
-            applied.OverlayX != settings.OverlayX || applied.OverlayY != settings.OverlayY;
+        bool viewportChanged = lastViewport.Width != viewport.Width || lastViewport.Height != viewport.Height;
+        bool positionChanged = applied is null || viewportChanged || applied.OverlayCenterMode != settings.OverlayCenterMode ||
+            (viewport.IsLandscape
+                ? applied.LandscapeOverlayX != settings.LandscapeOverlayX || applied.LandscapeOverlayY != settings.LandscapeOverlayY ||
+                    applied.LandscapeOverlayYFraction != settings.LandscapeOverlayYFraction
+                : applied.OverlayX != settings.OverlayX || applied.OverlayY != settings.OverlayY ||
+                    applied.OverlayYFraction != settings.OverlayYFraction);
         applied = settings;
-        int max = Math.Max(1, screen.WidthPixels - Dp(12));
-        layout!.Width = Math.Clamp((int)(screen.WidthPixels * Math.Clamp(settings.OverlayWidthPercent, 45, 100) / 100f),
-            Math.Min(Dp(160), max), max);
-        layout.Gravity = GravityFlags.Top | (settings.OverlayCenterMode ? GravityFlags.CenterHorizontal : GravityFlags.Left);
+        lastViewport = viewport;
+        int max = Math.Max(1, viewport.SafeWidth - Dp(12));
+        int widthPercent = viewport.IsLandscape
+            ? (settings.LandscapeOverlayWidthPercent is int lw
+                ? Math.Clamp(lw, 30, 100)
+                : Math.Clamp((int)Math.Round(settings.OverlayWidthPercent * 0.62), 35, 72))
+            : Math.Clamp(settings.OverlayWidthPercent, 45, 100);
+        layout!.Width = Math.Clamp((int)(viewport.SafeWidth * widthPercent / 100f), Math.Min(Dp(160), max), max);
+        layout.Gravity = GravityFlags.Top | GravityFlags.Left;
         layout.Flags = WindowManagerFlags.NotFocusable | WindowManagerFlags.LayoutInScreen
             | (settings.OverlayLocked ? WindowManagerFlags.NotTouchable : 0);
         // Android filters touches through untrusted overlays above this opacity.
@@ -372,10 +422,16 @@ public sealed class LyricsOverlayService : Service
             ? (GetSystemService(InputService) as InputManager)?.MaximumObscuringOpacityForTouch ?? .8f : 1f;
         if (positionChanged && !dragging)
         {
-            layout.X = settings.OverlayX ?? (screen.WidthPixels - layout.Width) / 2;
-            layout.Y = settings.OverlayY ?? (int)(screen.HeightPixels * settings.OverlayYFraction);
+            int cardH = Math.Max(Dp(56), card?.Height ?? Dp(72));
+            int travelY = Math.Max(0, viewport.SafeHeight - cardH - Dp(8));
+            int centeredX = viewport.SafeLeft + (viewport.SafeWidth - layout.Width) / 2;
+            int? savedX = viewport.IsLandscape ? settings.LandscapeOverlayX : settings.OverlayX;
+            int? savedY = viewport.IsLandscape ? settings.LandscapeOverlayY : settings.OverlayY;
+            float fraction = viewport.IsLandscape ? settings.LandscapeOverlayYFraction ?? settings.OverlayYFraction : settings.OverlayYFraction;
+            layout.X = settings.OverlayCenterMode ? centeredX : savedX ?? centeredX;
+            layout.Y = savedY ?? (viewport.SafeTop + Dp(4) + (int)Math.Round(travelY * Math.Clamp(fraction, 0f, 1f)));
         }
-        ClampPosition();
+        ClampPosition(viewport);
         var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
         content.Apply(appearance, runtime.DataRoot, layout.Alpha);
         var accent = Color.ParseColor(appearance.Accent);
@@ -387,11 +443,17 @@ public sealed class LyricsOverlayService : Service
         handle.Visibility = settings.OverlayLocked ? ViewStates.Gone : ViewStates.Visible;
     }
 
-    private void ClampPosition()
+    private void ClampPosition(DisplayViewport viewport)
     {
-        var screen = Resources!.DisplayMetrics!;
-        layout!.X = runtime.Settings.OverlayCenterMode ? 0 : Math.Clamp(layout.X, 0, Math.Max(0, screen.WidthPixels - layout.Width));
-        layout.Y = Math.Clamp(layout.Y, 0, Math.Max(0, screen.HeightPixels - Math.Max(Dp(28), card!.Height)));
+        int minX = viewport.SafeLeft + Dp(4);
+        int maxX = Math.Max(minX, viewport.SafeRight - Dp(4) - layout!.Width);
+        layout.X = runtime.Settings.OverlayCenterMode
+            ? Math.Clamp(viewport.SafeLeft + (viewport.SafeWidth - layout.Width) / 2, minX, maxX)
+            : Math.Clamp(layout.X, minX, maxX);
+        int cardH = Math.Max(Dp(28), card!.Height);
+        int minY = viewport.SafeTop + Dp(4);
+        int maxY = Math.Max(minY, viewport.SafeBottom - Dp(4) - cardH);
+        layout.Y = Math.Clamp(layout.Y, minY, maxY);
     }
 
     private void ToggleMenu()
@@ -435,7 +497,12 @@ public sealed class LyricsOverlayService : Service
         menuView = menu;
         menuLayout = new WindowManagerLayoutParams(-2, -2, WindowManagerTypes.ApplicationOverlay,
             WindowManagerFlags.NotFocusable | WindowManagerFlags.WatchOutsideTouch | WindowManagerFlags.LayoutInScreen,
-            Format.Translucent) { Gravity = GravityFlags.Top | GravityFlags.Left };
+            Format.Translucent)
+        {
+            Gravity = GravityFlags.Top | GravityFlags.Left,
+            LayoutInDisplayCutoutMode = OperatingSystem.IsAndroidVersionAtLeast(30)
+                ? LayoutInDisplayCutoutMode.Always : LayoutInDisplayCutoutMode.ShortEdges
+        };
         try
         {
             RefreshMenu(runtime.Frame().PlayState);
@@ -464,7 +531,7 @@ public sealed class LyricsOverlayService : Service
             button.SetAllCaps(false);
             button.SetMinimumWidth(0);
             button.SetMinWidth(0);
-            button.SetMinHeight(Dp(40));
+            button.SetMinHeight(GetDisplayViewport().IsLandscape ? Dp(34) : Dp(40));
             button.SetPadding(Dp(2), Dp(3), Dp(2), Dp(3));
             row.AddView(button, new LinearLayout.LayoutParams(0, -2, 1)
             {
@@ -546,21 +613,38 @@ public sealed class LyricsOverlayService : Service
 
     private void LocateMenu()
     {
-        var screen = Resources!.DisplayMetrics!;
+        var viewport = GetDisplayViewport();
         int margin = Dp(8);
-        int safeTop = Dp(52);
-        int width = Math.Max(1, Math.Min(Dp(340), screen.WidthPixels - 2 * margin));
+        int minX = viewport.SafeLeft + margin;
+        int maxRight = viewport.SafeRight - margin;
+        int minY = viewport.SafeTop + margin;
+        int maxBottom = viewport.SafeBottom - margin;
+        int width = Math.Max(1, Math.Min(Dp(340), maxRight - minX));
         menuView!.Measure(View.MeasureSpec.MakeMeasureSpec(width, MeasureSpecMode.Exactly),
             View.MeasureSpec.MakeMeasureSpec(0, MeasureSpecMode.Unspecified));
         int height = menuView.MeasuredHeight;
         int[] position = new int[2];
         card!.GetLocationOnScreen(position);
-        int x = position[0] + (card.Width - width) / 2;
-        int y = position[1] - height - margin;
-        if (y < safeTop) y = position[1] + card.Height + margin;
+        int cardLeft = position[0], cardTop = position[1];
+        int cardRight = cardLeft + card.Width, cardBottom = cardTop + card.Height;
+        int x = cardLeft + (card.Width - width) / 2;
+        int y;
+        if (cardTop - margin - height >= minY) y = cardTop - margin - height;
+        else if (cardBottom + margin + height <= maxBottom) y = cardBottom + margin;
+        else if (viewport.IsLandscape && cardRight + margin + width <= maxRight)
+        {
+            x = cardRight + margin;
+            y = cardTop + (card.Height - height) / 2;
+        }
+        else if (viewport.IsLandscape && cardLeft - margin - width >= minX)
+        {
+            x = cardLeft - margin - width;
+            y = cardTop + (card.Height - height) / 2;
+        }
+        else y = cardTop - minY >= maxBottom - cardBottom ? minY : maxBottom - height;
         menuLayout!.Width = width;
-        menuLayout.X = Math.Clamp(x, margin, Math.Max(margin, screen.WidthPixels - margin - width));
-        menuLayout.Y = Math.Clamp(y, safeTop, Math.Max(safeTop, screen.HeightPixels - margin - height));
+        menuLayout.X = Math.Clamp(x, minX, Math.Max(minX, maxRight - width));
+        menuLayout.Y = Math.Clamp(y, minY, Math.Max(minY, maxBottom - height));
     }
 
     private void ScheduleMenuPlacement()
@@ -644,20 +728,39 @@ public sealed class LyricsOverlayService : Service
                 }
                 layout.X = originX + (int)dx;
                 layout.Y = originY + (int)dy;
-                ClampPosition();
+                ClampPosition(GetDisplayViewport());
                 if (attached) window.UpdateViewLayout(card, layout);
                 break;
             case MotionEventActions.Up when dragging:
                 dragging = false;
                 if (moved)
-                    runtime.UpdateSettings(s => s with { OverlayX = s.OverlayCenterMode ? s.OverlayX : layout.X, OverlayY = layout.Y });
+                {
+                    var viewport = GetDisplayViewport();
+                    ClampPosition(viewport);
+                    int minY = viewport.SafeTop + Dp(4);
+                    int maxY = Math.Max(minY, viewport.SafeBottom - Dp(4) - Math.Max(Dp(28), card.Height));
+                    float fraction = maxY > minY ? Math.Clamp((layout.Y - minY) / (float)(maxY - minY), 0f, 1f) : 0f;
+                    runtime.UpdateSettings(s => viewport.IsLandscape
+                        ? s with
+                        {
+                            LandscapeOverlayX = s.OverlayCenterMode ? s.LandscapeOverlayX : layout.X,
+                            LandscapeOverlayY = layout.Y,
+                            LandscapeOverlayYFraction = fraction
+                        }
+                        : s with
+                        {
+                            OverlayX = s.OverlayCenterMode ? s.OverlayX : layout.X,
+                            OverlayY = layout.Y,
+                            OverlayYFraction = fraction
+                        });
+                }
                 else card.PerformClick();
                 break;
             case MotionEventActions.PointerDown or MotionEventActions.Cancel when dragging:
                 dragging = false;
                 layout.X = originX;
                 layout.Y = originY;
-                ClampPosition();
+                ClampPosition(GetDisplayViewport());
                 if (attached) window.UpdateViewLayout(card, layout);
                 break;
         }
@@ -675,19 +778,22 @@ public sealed class LyricsOverlayService : Service
                 startX = touch.RawX;
                 startY = touch.RawY;
                 resizeDraft = runtime.Settings;
+                startFontSize = (float)runtime.EffectiveOverlayAppearance.FontSize;
+                startWidth = runtime.GetEffectiveOverlayWidthPercent(GetDisplayViewport().IsLandscape);
                 break;
-            case MotionEventActions.Move when resizing && touch.PointerCount == 1:
-                var settings = runtime.Settings;
-                var screen = Resources!.DisplayMetrics!;
-                float scale = settings.OverlayCenterMode ? 2 : 1;
-                resizeDraft = settings with
+            case MotionEventActions.Move when resizing && touch.PointerCount == 1 && resizeDraft is { } currentDraft:
+                var viewport = GetDisplayViewport();
+                float scale = runtime.Settings.OverlayCenterMode ? 2 : 1;
+                int delta = (int)Math.Round((touch.RawX - startX) * scale * 100 / viewport.SafeWidth);
+                int fontDelta = (int)Math.Round((touch.RawY - startY) / Dp(4));
+                var sized = viewport.IsLandscape
+                    ? currentDraft with { LandscapeOverlayWidthPercent = Math.Clamp(startWidth + delta, 30, 100) }
+                    : currentDraft with { OverlayWidthPercent = Math.Clamp(startWidth + delta, 45, 100) };
+                resizeDraft = sized with
                 {
-                    OverlayWidthPercent = Math.Clamp(settings.OverlayWidthPercent +
-                        (int)Math.Round((touch.RawX - startX) * scale * 100 / screen.WidthPixels), 45, 100),
-                    OverlayAppearance = settings.OverlayAppearance with
+                    OverlayAppearance = sized.OverlayAppearance with
                     {
-                        FontSize = Math.Clamp(settings.OverlayAppearance.FontSize +
-                            (int)Math.Round((touch.RawY - startY) / Dp(4)), 12, 48)
+                        FontSize = Math.Clamp(startFontSize + fontDelta, 12, 48)
                     }
                 };
                 handler.RemoveCallbacks(DrawFrame);
@@ -697,7 +803,11 @@ public sealed class LyricsOverlayService : Service
                 resizing = false;
                 resizeDraft = null;
                 runtime.UpdateSettings(s => AndroidAppRuntime.WithOverlayAppearance(
-                    s with { OverlayWidthPercent = draft.OverlayWidthPercent },
+                    s with
+                    {
+                        OverlayWidthPercent = draft.OverlayWidthPercent,
+                        LandscapeOverlayWidthPercent = draft.LandscapeOverlayWidthPercent
+                    },
                     s.OverlayAppearance with { FontSize = draft.OverlayAppearance.FontSize }));
                 handle.PerformClick();
                 break;
