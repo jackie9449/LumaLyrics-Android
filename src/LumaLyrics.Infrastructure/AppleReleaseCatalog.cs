@@ -115,6 +115,38 @@ internal sealed partial class AppleReleaseCatalog : IDisposable
         }
     }
 
+    internal async Task<AppleCatalogAlbum?> FindVerifiedAlbumAsync(Track track, CancellationToken token)
+    {
+        var release = await FindAsync(track, token);
+        if (release is not null)
+        {
+            string[] fields = [track.Title, track.Artist, track.Album];
+            return fields.Any(s => HasHan(s) || HasJapaneseKana(s)) ||
+                CatalogRecordingMatch.SameName(track.Album, release.Localized.Name)
+                ? release.Localized : release.Published;
+        }
+
+        track = TrackMetadata.FromAppleSession(track);
+        if (string.IsNullOrWhiteSpace(track.Title) || string.IsNullOrWhiteSpace(track.Artist) ||
+            string.IsNullOrWhiteSpace(track.Album)) return null;
+
+        var songTerm = Uri.EscapeDataString(track.Title + " " + track.Artist);
+        var usSongs = await SearchSongsAsync(songTerm, Us, token);
+        var singles = usSongs.Where(s => CatalogRecordingMatch.MatchesLocal(track, s.Track, s.Track)).ToArray();
+        if (singles.Length > 1)
+        {
+            var exactAlbum = singles.Where(s => CatalogRecordingMatch.SameName(track.Album, s.Track.Album)).ToArray();
+            if (exactAlbum.Length > 0) singles = exactAlbum;
+        }
+
+        var albumIds = singles.Select(s => s.AlbumId).Distinct().ToArray();
+        if (albumIds.Length != 1) return null;
+
+        var album = await GetAlbumAsync(albumIds[0], Us, token);
+        return album is not null && album.Songs.Count(s => CatalogRecordingMatch.MatchesLocal(track, s.Track, s.Track)) == 1
+            ? album : null;
+    }
+
     async Task<AppleLocalizedRelease?> FindWithinBudgetAsync(Track track,bool chinese,bool featured,CancellationToken token)
     {
         var current=Volatile.Read(ref cache);

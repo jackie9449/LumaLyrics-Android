@@ -8,7 +8,9 @@ using Android.Views;
 using Android.Widget;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
+using Microsoft.Data.Sqlite;
 using ColorStateList = Android.Content.Res.ColorStateList;
+using OperationCanceledException = System.OperationCanceledException;
 using Settings = Android.Provider.Settings;
 
 namespace LumaLyrics.Android;
@@ -19,7 +21,8 @@ public sealed class MainActivity : Activity
 {
     private const int AudioRequest = 1, NotificationRequest = 2, BatchDocument = 3, DesktopDocument = 4, FontDocument = 5;
     private static readonly string[] Pages = ["播放", "词库", "设置"];
-    private static readonly string[] Sources = ["history", "mediastore", "json", "musicdb"];
+    private static readonly string[] Sources = ["history", "album", "mediastore", "json", "musicdb"];
+    private static readonly string[] LibraryFilterKeys = ["unavailable", "error", "synced", "instrumental", "all"];
     private readonly Handler handler = new(Looper.MainLooper!);
     private readonly List<Action> styles = [];
     private readonly int[] positions = new int[3];
@@ -27,15 +30,17 @@ public sealed class MainActivity : Activity
     private AndroidThemeRenderer theme = null!;
     private LinearLayout root = null!, body = null!;
     private ScrollView scroll = null!;
-    private Action? refresh, tick, batchRefresh;
+    private Action? refresh, tick, batchRefresh, reloadTrackList;
     private CancellationTokenSource? previewCts;
+    private CancellationTokenSource? listCts;
+    private AlertDialog? manualLyricsDialog;
     private TextView? cacheLogs;
     private Action? pendingCacheRead;
     private long lastCacheReadTicks;
     private bool cacheReadRunning;
     private Bitmap? palette;
     private AndroidSettings? lastSettings;
-    private int page, source;
+    private int page, source, libraryFilter;
     private int overlayEditorTab, previewDesktop;
     private View? overlayEditor;
     private bool resumed;
@@ -56,7 +61,11 @@ public sealed class MainActivity : Activity
         }
         runtime = AndroidAppRuntime.Get(this);
         page = state?.GetInt("page") ?? 0;
-        source = state?.GetInt("source") ?? 0;
+        int legacySource = state?.GetInt("source") ?? 0;
+        source = state?.GetString("batchSource") is { } sourceKey
+            ? Math.Max(0, Array.IndexOf(Sources, sourceKey))
+            : legacySource is >= 1 and <= 3 ? legacySource + 1 : 0;
+        libraryFilter = Math.Clamp(state?.GetInt("libraryFilter") ?? 0, 0, LibraryFilterKeys.Length - 1);
         desktopPath = state?.GetString("desktopPath") ?? "";
         batchPath = state?.GetString("batchPath") ?? "";
         overlayEditorTab = state?.GetInt("overlayEditorTab") ?? 0;
@@ -110,7 +119,8 @@ public sealed class MainActivity : Activity
     {
         if (scroll is not null) positions[page] = scroll.ScrollY;
         state.PutInt("page", page);
-        state.PutInt("source", source);
+        state.PutString("batchSource", Sources[source]);
+        state.PutInt("libraryFilter", libraryFilter);
         state.PutString("desktopPath", desktopPath);
         state.PutString("batchPath", batchPath);
         state.PutInt("overlayEditorTab", overlayEditorTab);
@@ -122,6 +132,7 @@ public sealed class MainActivity : Activity
     public override void OnConfigurationChanged(global::Android.Content.Res.Configuration newConfig)
     {
         base.OnConfigurationChanged(newConfig);
+        manualLyricsDialog?.Dismiss();
         if (scroll is not null) positions[page] = scroll.ScrollY;
         Render(false);
     }
@@ -135,6 +146,7 @@ public sealed class MainActivity : Activity
         runtime.Media.Refresh();
         Refresh();
         RefreshBatch();
+        if (listCts is null) reloadTrackList?.Invoke();
         Tick();
     }
 
@@ -142,7 +154,7 @@ public sealed class MainActivity : Activity
     {
         resumed = false;
         handler.RemoveCallbacks(Tick);
-        CancelSourcePreview();
+        CancelLibraryReads();
         pendingCacheRead = null;
         body.Animate()?.Cancel();
         body.Alpha = 1;
@@ -153,14 +165,20 @@ public sealed class MainActivity : Activity
         base.OnPause();
     }
 
+    protected override void OnDestroy()
+    {
+        manualLyricsDialog?.Dismiss();
+        base.OnDestroy();
+    }
+
     private void Render(bool animate)
     {
-        CancelSourcePreview();
+        CancelLibraryReads();
         cacheLogs = null;
         pendingCacheRead = null;
         body?.Animate()?.Cancel();
         styles.Clear();
-        refresh = tick = batchRefresh = null;
+        refresh = tick = batchRefresh = reloadTrackList = null;
         overlayEditor = null;
         lastSettings = null;
         theme = new(this, AppThemes.Find(runtime.Settings.UiTheme));
@@ -335,6 +353,12 @@ public sealed class MainActivity : Activity
             selected: () => runtime.Settings.OverlayCenterMode);
         var translated = Button(second, "", () => runtime.UpdateSettings(s => s with { ShowChineseTranslation = !s.ShowChineseTranslation }),
             selected: () => runtime.Settings.ShowChineseTranslation);
+        var manualRow = Row(quick);
+        var manualSearch = Button(manualRow, "手动搜词", () =>
+        {
+            if (runtime.CurrentTrack is { } current) OpenManualLyricsDialog(current);
+        });
+        var prefetchAlbum = Button(manualRow, "预缓存本专辑", StartAlbumPrefetch);
         var scripts = Row(quick);
         string[] ids = ["original", "simplified", "traditional"], names = ["原文", "简体", "繁體"];
         var scriptButtons = ids.Select((id, i) => Button(scripts, names[i], () => runtime.UpdateSettings(s => s with { ChineseScript = id }),
@@ -375,6 +399,8 @@ public sealed class MainActivity : Activity
             Enable(previous, media?.CanPrevious == true);
             Enable(play, media?.Status == PlayState.Playing ? media.CanPause : media?.CanPlay == true);
             Enable(next, media?.CanNext == true);
+            Enable(manualSearch, track is not null);
+            RefreshAlbumButton();
             Set(play, media?.Status == PlayState.Playing ? "暂停" : "播放");
             Set(service, runtime.OverlayRunning ? "停止悬浮" : "启动悬浮");
             Set(visible, s.OverlayVisible ? "隐藏悬浮" : "显示悬浮");
@@ -386,6 +412,11 @@ public sealed class MainActivity : Activity
             Show(scripts, runtime.HasChineseOriginal || s.ShowChineseTranslation);
             for (int i = 0; i < ids.Length; i++) Select(scriptButtons[i], s.ChineseScript == ids[i]);
         };
+        batchRefresh = RefreshAlbumButton;
+
+        void RefreshAlbumButton() => Enable(prefetchAlbum,
+            runtime.Media.Latest?.Track is { Album.Length: > 0 } && !runtime.Batch.IsRunning);
+
         tick = () =>
         {
             var frame = runtime.Frame();
@@ -413,14 +444,15 @@ public sealed class MainActivity : Activity
         var first = Row(batch);
         var second = Row(batch);
         var sourcePreview = Label(batch, "", 12, muted: true);
-        string[] sourceNames = ["播放历史", "本机音频", "JSON", "Library.musicdb"];
+        string[] sourceNames = ["播放历史", "当前专辑", "本机音频", "JSON", "Library.musicdb"];
         var buttons = new Button[Sources.Length];
         var files = Column();
+        Track? previewAlbumTrack = null;
         EditText path = null!;
         for (int i = 0; i < Sources.Length; i++)
         {
             int index = i;
-            buttons[i] = Button(i < 2 ? first : second, sourceNames[i], () =>
+            buttons[i] = Button(i < 3 ? first : second, sourceNames[i], () =>
             {
                 source = index;
                 UpdateSource();
@@ -453,6 +485,40 @@ public sealed class MainActivity : Activity
         var counters = Enumerable.Range(0, 6).Select(i => Badge(i < 3 ? countsTop : countsBottom)).ToArray();
         var status = Label(batch, "", 13, muted: true);
 
+        var detailCard = CardIn(right, "曲目明细与补齐");
+        var filters = Row(detailCard);
+        bool listScrollToTop = false;
+        var listSummary = Label(detailCard, "", 12, muted: true);
+        var listScroll = new DetailScrollView(this);
+        var listBody = Column();
+        detailCard.AddView(listScroll, -1, Dp(260));
+        listScroll.AddView(listBody, -1, -2);
+        var rowStyles = new List<Action>();
+        Style(() => { foreach (var apply in rowStyles) apply(); });
+        var trackListProgress = () =>
+        {
+            var p = runtime.Batch.Progress;
+            return (p.Running, p.Total, p.Synced, p.Instrumental, p.Manual, p.Unavailable, p.Errors, p.Pending,
+                runtime.Batch.LibraryRevision, runtime.LastImportStatus);
+        };
+        var listedProgress = trackListProgress();
+        string[] filterNames = ["待补齐", "重试", "动态", "纯音乐", "全部"];
+        var filterButtons = new Button[filterNames.Length];
+        for (int i = 0; i < filterNames.Length; i++)
+        {
+            int index = i;
+            filterButtons[i] = CompactButton(filters, filterNames[i], () =>
+            {
+                libraryFilter = index;
+                UpdateFilterButtons();
+                listScrollToTop = true;
+                rowStyles.Clear();
+                listBody.RemoveAllViews();
+                RefreshTrackList();
+            }, selected: () => libraryFilter == index);
+        }
+        reloadTrackList = RefreshTrackList;
+
         var cache = CardIn(left, "本地缓存与日志");
         var summary = Label(cache, "", 14);
         var logScroll = new ScrollView(this) { NestedScrollingEnabled = true };
@@ -482,6 +548,8 @@ public sealed class MainActivity : Activity
                 result.Text = runtime.LastImportStatus;
                 ReadCache(true);
             }
+            if (Sources[source] == "album" && previewAlbumTrack != runtime.Media.Latest?.Track) RefreshSourcePreview();
+            if (listedProgress != trackListProgress()) RefreshTrackList();
         };
         batchRefresh = () =>
         {
@@ -498,13 +566,91 @@ public sealed class MainActivity : Activity
             RefreshCaps();
             RefreshSourcePreview();
             ReadCache(force: !running || string.IsNullOrEmpty(summary.Text));
+            if (listedProgress != trackListProgress()) RefreshTrackList();
         };
         batchRefresh();
+        if (listCts is null) RefreshTrackList();
+
+        void UpdateFilterButtons()
+        {
+            for (int i = 0; i < filterButtons.Length; i++) Select(filterButtons[i], i == libraryFilter);
+        }
+
+        async void RefreshTrackList()
+        {
+            if (!resumed) return;
+            listedProgress = trackListProgress();
+            listCts?.Cancel();
+            var request = listCts = new();
+            var token = request.Token;
+            string filter = LibraryFilterKeys[libraryFilter];
+            if (listScrollToTop || string.IsNullOrEmpty(listSummary.Text)) Set(listSummary, "正在读取曲目…");
+            try
+            {
+                await Task.Delay(120, token);
+                var (rows, total) = await runtime.Batch.LoadLibraryTracksAsync(filter, token);
+                if (!resumed || IsDestroyed || listCts != request) return;
+                rowStyles.Clear();
+                listBody.RemoveAllViews();
+                if (rows.Count == 0)
+                {
+                    Set(listSummary, runtime.Batch.Progress.Total == 0 ? "请先运行批量获取" : "当前筛选暂无曲目");
+                }
+                else
+                {
+                    Set(listSummary, total > rows.Count ? $"共 {total} 首，显示前 {rows.Count} 首" : $"共 {total} 首");
+                    foreach (var row in rows) AddTrackRow(row);
+                }
+                if (listScrollToTop) listScroll.ScrollTo(0, 0);
+                listScrollToTop = false;
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            finally
+            {
+                if (listCts == request) listCts = null;
+                request.Dispose();
+            }
+        }
+
+        void AddTrackRow(AndroidLibraryTrackRow row)
+        {
+            var card = DetailFrame(listBody);
+            Label(card, row.Track.Title, 14).SetTypeface(null, TypefaceStyle.Bold);
+            var metadata = new[] { StatusLabel(row), row.Track.Artist, row.Track.Album };
+            Label(card, string.Join(" · ", metadata.Where(s => s.Length > 0)), 12, muted: true);
+            if (!string.IsNullOrWhiteSpace(row.Detail)) Label(card, row.Detail, 11, muted: true);
+            var edit = Row(card);
+            var search = CompactButton(edit, "手动搜词", () => OpenManualLyricsDialog(row.Track, row.Manual), trackTheme: false);
+            Button action = null!;
+            action = CompactButton(edit, row.Manual ? "恢复自动" : "标记纯音乐", async () =>
+            {
+                Enable(action, false);
+                Enable(search, false);
+                try
+                {
+                    if (row.Manual) await runtime.RestoreAutomaticLyricsAsync(row.Track);
+                    else await runtime.MarkManualInstrumentalAsync(row.Track);
+                    if (!IsDestroyed) ToastText(row.Manual ? "已恢复自动匹配" : "已标记为纯音乐");
+                }
+                catch (Exception e) when (IsManualWriteFailure(e))
+                {
+                    ReportManualWriteFailure(e);
+                    Enable(action, true);
+                    Enable(search, true);
+                }
+            }, trackTheme: false);
+            rowStyles.Add(() =>
+            {
+                card.Background = theme.Card(false);
+                theme.StyleButton(search);
+                theme.StyleButton(action);
+            });
+        }
 
         void UpdateSource()
         {
-            Show(files, source >= 2);
-            path.Hint = source == 3 ? "Library.musicdb 路径" : "JSON 清单路径";
+            Show(files, source >= 3);
+            path.Hint = source == 4 ? "Library.musicdb 路径" : "JSON 清单路径";
             for (int i = 0; i < buttons.Length; i++) Select(buttons[i], i == source);
             Set(sourcePreview, "");
             RefreshSourcePreview();
@@ -518,6 +664,7 @@ public sealed class MainActivity : Activity
         async void RefreshSourcePreview()
         {
             if (!resumed) return;
+            if (Sources[source] == "album") previewAlbumTrack = runtime.Media.Latest?.Track;
             CancelSourcePreview();
             var preview = previewCts = new();
             try
@@ -603,6 +750,181 @@ public sealed class MainActivity : Activity
         previewCts = null;
         preview?.Cancel();
     }
+
+    private void CancelLibraryReads()
+    {
+        CancelSourcePreview();
+        var list = listCts;
+        listCts = null;
+        list?.Cancel();
+    }
+
+    private static string StatusLabel(AndroidLibraryTrackRow row) => row switch
+    {
+        { Manual: true, Instrumental: true } => "手动纯音乐",
+        { Manual: true, Plain: true } => "手动静态歌词",
+        { Manual: true } => "手动同步歌词",
+        { LyricsKind: "Instrumental" } => "纯音乐",
+        { State: "Cached" } => "已缓存动态歌词",
+        { State: "Error" } => "获取失败",
+        { State: "Missing" } => "未找到歌词",
+        { State: "Incomplete", Plain: true } => "仅静态歌词",
+        { State: "Incomplete" } => "待补齐",
+        { State: "Manual" } => "手动保留",
+        _ => "待处理"
+    };
+
+    private void OpenManualLyricsDialog(Track target, bool? isManual = null)
+    {
+        manualLyricsDialog?.Dismiss();
+        var content = Column();
+        content.Background = theme.Card(true);
+        content.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+        content.FocusableInTouchMode = true;
+        Label(content, "手动搜词", 18, title: true).AccessibilityHeading = true;
+        Label(content, $"{target.Title} · {target.Artist}", 12, muted: true);
+        var titleInput = Input(content, "歌名", target.Title, trackTheme: false);
+        var artistInput = Input(content, "歌手 / 关键词", target.Artist, trackTheme: false);
+        var actions = Row(content);
+        var search = Button(actions, "搜索", null, primary: true, trackTheme: false);
+        var instrumental = Button(actions, "标记纯音乐", null, trackTheme: false);
+        var restore = (isManual ?? IsCurrentTrackManualMatch(target))
+            ? Button(actions, "恢复自动", null, trackTheme: false) : null;
+        var searchStatus = Label(content, "", 12, muted: true);
+        var candidates = Column();
+        var candidateScroll = new DetailScrollView(this);
+        content.AddView(candidateScroll, -1, Math.Min(Dp(300), Resources!.DisplayMetrics!.HeightPixels / 2));
+        candidateScroll.AddView(candidates, -1, -2);
+        var dialogScroll = new ScrollView(this) { FillViewport = true };
+        dialogScroll.AddView(content, -1, -2);
+        using var builder = new AlertDialog.Builder(this);
+        var dialog = manualLyricsDialog = builder.SetView(dialogScroll)!.Create()!;
+        CancellationTokenSource? searchCts = null;
+        bool dismissed = false, saving = false;
+        search.Click += (_, _) => _ = RunSearch(titleInput.Text, artistInput.Text);
+        instrumental.Click += (_, _) => _ = Save(() => runtime.MarkManualInstrumentalAsync(target), "已标记为纯音乐");
+        if (restore is not null)
+            restore.Click += (_, _) => _ = Save(() => runtime.RestoreAutomaticLyricsAsync(target), "已恢复自动匹配");
+        dialog.DismissEvent += (_, _) =>
+        {
+            dismissed = true;
+            CancelSearch();
+            if (manualLyricsDialog == dialog) manualLyricsDialog = null;
+            dialog.Dispose();
+        };
+        dialog.Window?.SetSoftInputMode(SoftInput.StateAlwaysHidden | SoftInput.AdjustResize);
+        dialog.Show();
+        content.RequestFocus();
+        _ = RunSearch(titleInput.Text, artistInput.Text);
+
+        async Task RunSearch(string? title, string? artist)
+        {
+            if (saving || dismissed) return;
+            CancelSearch();
+            candidates.RemoveAllViews();
+            if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(artist))
+            {
+                Set(searchStatus, "请输入歌名或关键词");
+                return;
+            }
+
+            var request = searchCts = new();
+            var token = request.Token;
+            Set(searchStatus, "正在搜索 LRCLIB 与网易云…");
+            try
+            {
+                var query = target with { Title = title?.Trim() ?? "", Artist = artist?.Trim() ?? "" };
+                var result = await runtime.SearchManualLyricsAsync(query, token);
+                if (dismissed || IsDestroyed || searchCts != request) return;
+                string count = result.Count == 0 ? "未找到候选歌词" : $"找到 {result.Count} 项 · 点击候选可锁定歌词";
+                string unavailable = string.Join(" · ", result.UnavailableSources);
+                Set(searchStatus, unavailable.Length == 0 ? count : $"{count}\n{unavailable}");
+                foreach (var candidate in result) AddCandidate(candidate);
+                candidateScroll.ScrollTo(0, 0);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception e)
+            {
+                runtime.Log.Warn("AndroidLyrics", "Manual lyric search failed.", e);
+                if (!dismissed && !IsDestroyed && searchCts == request) Set(searchStatus, "暂时无法搜索歌词，请重试");
+            }
+            finally
+            {
+                if (searchCts == request)
+                {
+                    searchCts = null;
+                    request.Dispose();
+                }
+            }
+        }
+
+        void AddCandidate(LyricsCandidate candidate)
+        {
+            var card = DetailFrame(candidates);
+            string heading = $"{candidate.Track.Title} · {candidate.Track.Artist}";
+            string kind = candidate.Instrumental ? "纯音乐" : string.IsNullOrWhiteSpace(candidate.SyncedLyrics) ? "静态歌词" : "同步歌词";
+            string badge = $"{kind} · {Time(candidate.Track.DurationMs)} · {candidate.SourceLabel}";
+            Label(card, heading, 14).SetTypeface(null, TypefaceStyle.Bold);
+            Label(card, badge, 12, muted: true);
+            string preview = string.Join("\n", candidate.Content.Split('\n')
+                .Select(line => System.Text.RegularExpressions.Regex.Replace(line, @"^\s*(?:\[\d+:\d{2}(?:[.:]\d+)?\]\s*)+", "").Trim())
+                .Where(line => line.Length > 0).Take(2));
+            if (preview.Length > 0) Label(card, preview, 12, muted: true);
+            using var attributes = ObtainStyledAttributes([global::Android.Resource.Attribute.SelectableItemBackground]);
+            card.Foreground = attributes.GetDrawable(0);
+            card.Focusable = true;
+            card.ContentDescription = $"锁定歌词 · {heading} · {badge}\n{preview}";
+            card.Click += (_, _) => _ = Save(() => runtime.ApplyManualCandidateAsync(target, candidate), "已手动锁定歌词");
+        }
+
+        async Task Save(Func<Task> update, string success)
+        {
+            if (saving || dismissed) return;
+            saving = true;
+            CancelSearch();
+            Enable(search, false);
+            Enable(instrumental, false);
+            if (restore is not null) Enable(restore, false);
+            Set(searchStatus, "正在保存…");
+            try
+            {
+                await update();
+                if (!IsDestroyed) ToastText(success);
+                if (!dismissed) dialog.Dismiss();
+            }
+            catch (Exception e) when (IsManualWriteFailure(e))
+            {
+                ReportManualWriteFailure(e);
+                if (dismissed || IsDestroyed) return;
+                Set(searchStatus, "无法保存歌词设置，请重试");
+                Enable(search, true);
+                Enable(instrumental, true);
+                if (restore is not null) Enable(restore, true);
+                saving = false;
+            }
+        }
+
+        void CancelSearch()
+        {
+            var request = searchCts;
+            searchCts = null;
+            request?.Cancel();
+            request?.Dispose();
+        }
+    }
+
+    private bool IsCurrentTrackManualMatch(Track target) => runtime.CurrentTrackIsManual && runtime.CurrentTrack is { } current &&
+        TrackMetadata.FromAppleSession(current).Fingerprint == TrackMetadata.FromAppleSession(target).Fingerprint;
+
+    private static bool IsManualWriteFailure(Exception e) => e is IOException or UnauthorizedAccessException or SqliteException or InvalidDataException;
+
+    private void ReportManualWriteFailure(Exception e)
+    {
+        runtime.Log.Warn("AndroidLyrics", "Could not save manual lyric settings.", e);
+        if (!IsDestroyed) ToastText("无法保存歌词设置，请重试");
+    }
+
+    private void ToastText(string message) => Toast.MakeText(this, message, ToastLength.Short)?.Show();
 
     private void Preferences()
     {
@@ -995,6 +1317,12 @@ public sealed class MainActivity : Activity
         StartCommand(intent);
     }
 
+    private void StartAlbumPrefetch()
+    {
+        using var intent = LyricsOverlayService.Command(this, LyricsOverlayService.PrefetchAlbumAction);
+        if (StartCommand(intent)) ToastText("已开始预缓存当前专辑");
+    }
+
     private void Choose(int request)
     {
         using var intent = new Intent(Intent.ActionOpenDocument);
@@ -1078,13 +1406,18 @@ public sealed class MainActivity : Activity
         else StartCommand(intent);
     }
 
-    private void StartCommand(Intent intent)
+    private bool StartCommand(Intent intent)
     {
-        try { StartForegroundService(intent); }
+        try
+        {
+            StartForegroundService(intent);
+            return true;
+        }
         catch (Java.Lang.RuntimeException e)
         {
             runtime.Log.Warn("AndroidOverlay", "Could not start foreground service.", e);
-            Toast.MakeText(this, "无法启动悬浮服务", ToastLength.Short)?.Show();
+            ToastText("无法启动悬浮服务");
+            return false;
         }
     }
 
@@ -1146,6 +1479,30 @@ public sealed class MainActivity : Activity
         return card;
     }
 
+    private LinearLayout DetailFrame(LinearLayout parent)
+    {
+        var card = Column();
+        card.Background = theme.Card(false);
+        card.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
+        parent.AddView(card, new LinearLayout.LayoutParams(-1, -2) { BottomMargin = Dp(6) });
+        return card;
+    }
+
+    private sealed class DetailScrollView : ScrollView
+    {
+        public DetailScrollView(Context context) : base(context) => NestedScrollingEnabled = true;
+
+        public override bool DispatchTouchEvent(MotionEvent? e)
+        {
+            if (e?.ActionMasked == MotionEventActions.Down && (CanScrollVertically(1) || CanScrollVertically(-1)))
+                Parent?.RequestDisallowInterceptTouchEvent(true);
+            bool handled = base.DispatchTouchEvent(e);
+            if (!handled || e?.ActionMasked is MotionEventActions.Up or MotionEventActions.Cancel)
+                Parent?.RequestDisallowInterceptTouchEvent(false);
+            return handled;
+        }
+    }
+
     private TextView Label(LinearLayout parent, string text, int size, bool muted = false, bool title = false)
     {
         var label = new TextView(this) { Text = text, TextSize = size };
@@ -1175,15 +1532,17 @@ public sealed class MainActivity : Activity
         });
     }
 
-    private Button Button(LinearLayout parent, string text, Action click, bool primary = false, Func<bool>? selected = null)
+    private Button Button(LinearLayout parent, string text, Action? click, bool primary = false, Func<bool>? selected = null,
+        bool trackTheme = true)
     {
         var button = new Button(this) { Text = text, TextSize = 13 };
         button.SetMinHeight(Dp(44));
         button.SetAllCaps(false);
         button.SetMinimumWidth(0);
-        Style(() => theme.StyleButton(button, primary, selected?.Invoke()));
+        if (trackTheme) Style(() => theme.StyleButton(button, primary, selected?.Invoke()));
+        else theme.StyleButton(button, primary, selected?.Invoke());
         button.SetPadding(Dp(5), Dp(4), Dp(5), Dp(4));
-        button.Click += (_, _) => click();
+        if (click is not null) button.Click += (_, _) => click();
         if (parent.Orientation == Orientation.Horizontal) Weight(parent, button);
         else parent.AddView(button, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(4) });
         return button;
@@ -1191,21 +1550,30 @@ public sealed class MainActivity : Activity
 
     private Button OffsetButton(LinearLayout row, string text, Action click)
     {
-        var button = Button(row, text, click);
+        var button = CompactButton(row, text, click);
+        button.SetMinHeight(Dp(38));
+        return button;
+    }
+
+    private Button CompactButton(LinearLayout row, string text, Action click, Func<bool>? selected = null,
+        bool trackTheme = true)
+    {
+        var button = Button(row, text, click, selected: selected, trackTheme: trackTheme);
         button.TextSize = 11;
         button.SetSingleLine(true);
-        button.SetMinHeight(Dp(38));
+        button.SetMinHeight(Dp(36));
         button.SetPadding(Dp(2), Dp(3), Dp(2), Dp(3));
         return button;
     }
 
-    private EditText Input(LinearLayout parent, string hint, string initial, Action<string>? update = null)
+    private EditText Input(LinearLayout parent, string hint, string initial, Action<string>? update = null, bool trackTheme = true)
     {
         var field = new EditText(this) { Text = initial, Hint = hint, TextSize = 14 };
         field.SetSingleLine(true);
         field.SetTextColor(theme.Text);
         field.SetHintTextColor(theme.Muted);
-        Style(() => field.BackgroundTintList = ColorStateList.ValueOf(theme.Accent));
+        if (trackTheme) Style(() => field.BackgroundTintList = ColorStateList.ValueOf(theme.Accent));
+        else field.BackgroundTintList = ColorStateList.ValueOf(theme.Accent);
         if (update is not null) field.TextChanged += (_, _) => update(field.Text ?? "");
         parent.AddView(field, -1, -2);
         return field;

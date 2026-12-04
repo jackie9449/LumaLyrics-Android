@@ -128,6 +128,8 @@ public sealed class AndroidAppRuntime
     public bool OverlayRunning { get; internal set; }
     public string? OverlayIssue { get; internal set; }
     public string? MatchSource => binding?.DisplaySource;
+    public bool CurrentTrackIsManual => binding?.Manual == true;
+    public Track? CurrentTrack => media?.Track;
     public bool CanAdjustSongOffset => binding is { Plain: false, Instrumental: false } && document is { IsSynced: true };
     public double SongOffsetMs => binding?.OffsetMs ?? 0;
     public double GlobalOffsetMs => Settings.GlobalOffsetMs;
@@ -164,7 +166,7 @@ public sealed class AndroidAppRuntime
         workflow = new(DataRoot, community);
         Media = new(context, Log, () => Settings.PreferredPackage);
         Batch = new(context, databasePath, provider, history, Log, () => Volatile.Read(ref foregroundLookup) != 0,
-            workflow, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations);
+            workflow, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations, () => Media.Latest?.Track);
         Batch.Cached += track =>
         {
             if (track == media?.Track && (binding is null || binding.StaticFallback)) BeginLookup();
@@ -358,6 +360,55 @@ public sealed class AndroidAppRuntime
         }
     }
 
+    public async Task<LyricsLookupResult> SearchManualLyricsAsync(Track query, CancellationToken token)
+    {
+        var result = await provider.SearchManualAsync(query, token).ConfigureAwait(false);
+        return result as LyricsLookupResult ?? new LyricsLookupResult(result);
+    }
+
+    public async Task<LyricsBinding> ApplyManualCandidateAsync(Track target, LyricsCandidate candidate)
+    {
+        var saved = await Task.Run(() =>
+        {
+            using var repo = new LyricsRepository(databasePath);
+            bool plain = !candidate.Instrumental && string.IsNullOrWhiteSpace(candidate.SyncedLyrics);
+            return repo.Save(target, candidate.Content, candidate.SourceLabel + " · 手动选用", manual: true,
+                instrumental: candidate.Instrumental, plain: plain, providerJson: candidate.RawJson);
+        }).ConfigureAwait(false);
+        RefreshAfterManualChange(target);
+        return saved;
+    }
+
+    public async Task MarkManualInstrumentalAsync(Track target)
+    {
+        await Task.Run(() =>
+        {
+            using var repo = new LyricsRepository(databasePath);
+            repo.Save(target, "", "手动标记纯音乐", manual: true, instrumental: true, plain: false);
+        }).ConfigureAwait(false);
+        RefreshAfterManualChange(target);
+    }
+
+    public async Task RestoreAutomaticLyricsAsync(Track target)
+    {
+        await Task.Run(() =>
+        {
+            using var repo = new LyricsRepository(databasePath);
+            repo.RestoreAutomatic(target);
+        }).ConfigureAwait(false);
+        RefreshAfterManualChange(target);
+    }
+
+    private void RefreshAfterManualChange(Track target) => main.Post(() =>
+    {
+        Batch.ReloadSavedProgress();
+        if (IsCurrentTrack(target)) BeginLookup(keepDisplay: false);
+        else Notify();
+    });
+
+    private bool IsCurrentTrack(Track target) => media?.Track is { } current &&
+        TrackMetadata.FromAppleSession(current).Fingerprint == TrackMetadata.FromAppleSession(target).Fingerprint;
+
     private void OnMediaChanged(PlaybackSnapshot? snapshot)
     {
         bool newRecording = (media?.Generation, media?.Revision) != (snapshot?.Generation, snapshot?.Revision);
@@ -404,6 +455,7 @@ public sealed class AndroidAppRuntime
                 PublishBinding(current, current is null ? "正在查找歌词…" : "");
                 if (current is null || current.StaticFallback)
                 {
+                    var previous = current;
                     IReadOnlyList<LyricsCandidate> candidates;
                     Interlocked.Increment(ref foregroundLookup);
                     try { candidates = await provider.LookupAsync(track, token); }
@@ -415,6 +467,10 @@ public sealed class AndroidAppRuntime
                             providerJson: best.RawJson, preserveReliable: true)
                         : lyrics.SaveStaticFallback(track, candidates) ?? lyrics.FindReadOnly(track);
                     PublishBinding(current, current is null ? "暂无可用歌词" : "");
+                    if (current is not null && current != previous) Publish(() =>
+                    {
+                        if (Batch.Progress.Total > 0 || Batch.IsRunning) Batch.ReloadSavedProgress();
+                    });
                 }
 
                 if (showTranslation && current is { Plain: false, Instrumental: false })

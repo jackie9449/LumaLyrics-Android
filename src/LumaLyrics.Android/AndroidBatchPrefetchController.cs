@@ -11,6 +11,9 @@ using OperationCanceledException = System.OperationCanceledException;
 
 namespace LumaLyrics.Android;
 
+public sealed record AndroidLibraryTrackRow(string Source, string PersistentId, Track Track, string State,
+    string LyricsKind, string Detail, bool Manual, bool Instrumental, bool Plain);
+
 public sealed class AndroidBatchPrefetchController
 {
     private const int MaxMusicDbBytes = 256 * 1024 * 1024;
@@ -18,6 +21,8 @@ public sealed class AndroidBatchPrefetchController
     private readonly string database;
     private readonly PlaybackHistoryStore history;
     private readonly AppLog log;
+    private readonly Func<Track?> currentTrack;
+    private readonly AppleAlbumCatalog albumCatalog;
     private readonly LibraryPrefetcher prefetcher;
     private readonly TranslationWorkflow workflow;
     private readonly Func<bool> foregroundBusy;
@@ -26,44 +31,126 @@ public sealed class AndroidBatchPrefetchController
     private readonly Handler main = new(Looper.MainLooper!);
     private CancellationTokenSource? run;
     private Task retryReset = Task.CompletedTask;
+    private bool reloadAfterRun;
 
     public LibraryProgress Progress { get; private set; } = new(0, 0, 0, 0, false, "未开始");
+    internal int LibraryRevision { get; private set; }
     public bool IsRunning => run is not null;
     public event Action? Changed;
     public event Action<Track>? Cached;
 
     internal AndroidBatchPrefetchController(Context context, string database, ILyricsProvider provider,
         PlaybackHistoryStore history, AppLog log, Func<bool> foregroundBusy, TranslationWorkflow workflow,
-        Func<bool> wifiOnly, Func<bool> prefetchTranslations)
+        Func<bool> wifiOnly, Func<bool> prefetchTranslations, Func<Track?> currentTrack)
     {
         this.context = context;
         this.database = database;
         this.history = history;
         this.log = log;
+        this.currentTrack = currentTrack;
+        albumCatalog = new(log: log);
         this.workflow = workflow;
         this.foregroundBusy = foregroundBusy;
         this.wifiOnly = wifiOnly;
         this.prefetchTranslations = prefetchTranslations;
         prefetcher = new(database, provider, foregroundBusy, log: log);
         prefetcher.Cached += track => main.Post(() => Cached?.Invoke(track));
+        ReloadSavedProgress();
+    }
+
+    public void ReloadSavedProgress()
+    {
+        int revision = ++LibraryRevision;
+        if (run is not null)
+        {
+            reloadAfterRun = true;
+            Changed?.Invoke();
+            return;
+        }
+        if (!File.Exists(database)) return;
+
+        string message = Progress.Total == 0 ? "已加载本地记录" : Progress.Message;
         _ = Task.Run(() =>
         {
             try
             {
-                if (!File.Exists(database)) return;
                 using var repo = new LyricsRepository(database, readOnly: true);
-                var saved = repo.GetLibraryProgress("已加载本地记录");
+                var saved = repo.GetLibraryProgress(message);
                 main.Post(() =>
                 {
-                    if (run is null && Progress.Total == 0 && saved.Total > 0) Report(saved);
+                    if (run is null && LibraryRevision == revision) Report(saved);
                 });
             }
             catch (Exception e) when (e is IOException or SqliteException or InvalidDataException)
             {
                 log.Warn("AndroidBatch", "Could not restore batch progress.", e);
+                main.Post(() =>
+                {
+                    if (run is null && LibraryRevision == revision) Changed?.Invoke();
+                });
             }
         });
     }
+
+    public Task<(IReadOnlyList<AndroidLibraryTrackRow> Rows, int TotalMatches)> LoadLibraryTracksAsync(
+        string filter, CancellationToken token) => Task.Run<(IReadOnlyList<AndroidLibraryTrackRow>, int)>(() =>
+    {
+        if (!File.Exists(database)) return ([], 0);
+        try
+        {
+            using var db = new SqliteConnection(new SqliteConnectionStringBuilder
+            {
+                DataSource = database, Mode = SqliteOpenMode.ReadOnly, Pooling = false, DefaultTimeout = 1
+            }.ToString());
+            db.Open();
+            using var repo = new LyricsRepository(database, readOnly: true);
+            using var query = db.CreateCommand();
+            query.CommandText = """
+                SELECT l.Source,l.PersistentId,l.Title,l.Artist,l.Album,l.Duration,l.State,l.LyricsKind,COALESCE(l.Detail,'')
+                FROM LibraryTracks l
+                WHERE l.Active=1 AND EXISTS(SELECT 1 FROM LibraryMembership m WHERE m.Source=l.Source AND m.PersistentId=l.PersistentId)
+                """;
+            using var reader = query.ExecuteReader();
+            var bindings = new Dictionary<Track, LyricsBinding?>();
+            var matches = new List<AndroidLibraryTrackRow>();
+            while (reader.Read())
+            {
+                token.ThrowIfCancellationRequested();
+                var track = new Track(reader.GetString(2), reader.GetString(3), reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetDouble(5));
+                if (!bindings.TryGetValue(track, out var binding)) bindings[track] = binding = repo.FindReadOnly(track);
+                var row = new AndroidLibraryTrackRow(reader.GetString(0), reader.GetString(1), track,
+                    reader.GetString(6), reader.GetString(7), reader.GetString(8), binding?.Manual == true,
+                    binding?.Instrumental == true, binding?.Plain == true);
+                if (filter switch
+                {
+                    "unavailable" => row.State is "Missing" or "Incomplete",
+                    "error" => row.State == "Error",
+                    "synced" => row.State == "Cached" && row.LyricsKind == "Synced" || row.Manual && !row.Instrumental && !row.Plain,
+                    "instrumental" => row.LyricsKind == "Instrumental" || row.Instrumental,
+                    "all" => true,
+                    _ => false
+                }) matches.Add(row);
+            }
+            token.ThrowIfCancellationRequested();
+            var ordered = matches.OrderBy(row => row.State switch
+            {
+                "Error" => 0,
+                "Missing" or "Incomplete" => 1,
+                "Pending" => 2,
+                _ => 3
+            }).ThenBy(row => row.Track.Artist).ThenBy(row => row.Track.Album).ThenBy(row => row.Track.Title)
+                .Take(120).ToArray();
+            token.ThrowIfCancellationRequested();
+            return (ordered, matches.Count);
+        }
+        catch (Exception e) when (e is IOException or SqliteException or InvalidDataException)
+        {
+            token.ThrowIfCancellationRequested();
+            log.Warn("AndroidBatch", "Could not read batch track details.", e);
+            return ([], 0);
+        }
+    }, token);
 
     public bool IsOnWifi()
     {
@@ -89,6 +176,11 @@ public sealed class AndroidBatchPrefetchController
             case "history":
                 var tracks = history.Snapshot();
                 return Task.Run(() => PreviewHistory(tracks, token), token);
+            case "album":
+                var track = currentTrack();
+                return Task.FromResult(track is null || string.IsNullOrWhiteSpace(track.Album) || string.IsNullOrWhiteSpace(track.Title)
+                    ? "当前专辑：等待播放带专辑信息的曲目"
+                    : $"当前专辑：{track.Album} · {track.Artist}（开始后将从公开目录查询曲目）");
             case "mediastore":
                 return Task.Run(() => PreviewMediaStore(token), token);
             case "json":
@@ -158,7 +250,11 @@ public sealed class AndroidBatchPrefetchController
                 var updated = repo.GetLibraryProgress("已清除失败冷却，可重新开始获取");
                 main.Post(() =>
                 {
-                    if (run is null) Report(updated);
+                    if (run is null)
+                    {
+                        ++LibraryRevision;
+                        Report(updated);
+                    }
                 });
             }
             catch (Exception e) when (e is IOException or SqliteException or InvalidDataException)
@@ -171,12 +267,15 @@ public sealed class AndroidBatchPrefetchController
     public void Start(string source, string? path, int? maximum)
     {
         if (run is not null) return;
+        var track = source == "album" ? currentTrack() : null;
+        ++LibraryRevision;
         if (wifiOnly() && !IsOnWifi())
         {
             Report(Progress with { Running = false, Message = "已开启仅 Wi-Fi 获取，当前未连接 Wi-Fi" });
             return;
         }
         var cancellation = run = new();
+        var previousProgress = Progress;
         var pendingReset = retryReset;
         var historyTracks = source == "history" ? history.Snapshot() : [];
         Report(new(0, 0, 0, 0, true, "正在读取批量来源…"));
@@ -195,6 +294,7 @@ public sealed class AndroidBatchPrefetchController
                 var snapshot = source switch
                 {
                     "history" => BuildSnapshot("android:history", historyTracks),
+                    "album" => await ReadAlbumAsync(track, runToken),
                     "mediastore" => ReadMediaStore(runToken),
                     "json" => BuildSnapshot("android:json:" + path, await ReadJsonAsync(path, runToken)),
                     "musicdb" => await ReadMusicDbAsync(path, runToken),
@@ -227,8 +327,13 @@ public sealed class AndroidBatchPrefetchController
                 {
                     run = null;
                     cancellation.Dispose();
-                    var final = latest ?? Progress;
+                    var final = latest ?? previousProgress;
                     Report(final with { Running = false, Message = terminalMessage ?? final.Message });
+                    if (reloadAfterRun)
+                    {
+                        reloadAfterRun = false;
+                        ReloadSavedProgress();
+                    }
                 });
             }
 
@@ -263,6 +368,20 @@ public sealed class AndroidBatchPrefetchController
     }
 
     public void Pause() => run?.Cancel();
+
+    private async Task<LibrarySnapshot> ReadAlbumAsync(Track? track, CancellationToken token)
+    {
+        if (track is null || string.IsNullOrWhiteSpace(track.Title) || string.IsNullOrWhiteSpace(track.Album))
+            throw new InvalidDataException("当前没有可查询专辑目录的播放曲目。");
+
+        main.Post(() => Report(new(0, 0, 0, 0, true, $"正在查询《{track.Album}》专辑曲目…")));
+        var album = await albumCatalog.FindAlbumAsync(track, token);
+        if (album is null || album.Tracks.Count == 0)
+            throw new InvalidDataException("未在公开目录确认当前专辑曲目，可先通过播放历史或手动搜词获取。");
+
+        return new LibrarySnapshot($"android:album:{album.AlbumId}", album.Tracks.Count,
+            album.Tracks.Select((t, i) => new LibraryTrack($"{album.AlbumId}:{i + 1}", t)).ToArray(), "");
+    }
 
     private async Task<LibraryProgress> CacheTranslationsAsync(LibrarySnapshot snapshot, int? maximum,
         LibraryProgress lyricProgress, Action checkWifi, CancellationToken token)

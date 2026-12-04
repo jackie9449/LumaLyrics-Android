@@ -2,6 +2,24 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-04 · Android v1.3.4 (5)：批量获取第二批改进（专辑目录预缓存、曲目明细与移动端手动搜词）
+
+- **当前播放专辑一键预缓存（`AppleAlbumCatalog`、`AppleReleaseCatalog`、`AndroidBatchPrefetchController`、`LyricsOverlayService`）**：
+  - 在 `LumaLyrics.Infrastructure` 新增 `AppleAlbumCatalog` 与 `AppleReleaseCatalog.FindVerifiedAlbumAsync`，复用地区发行核对逻辑，并对仅在美国目录上架的录音执行单专辑、唯一录音匹配兜底；新增 `AppleAlbumCatalogTests`（2 项确定性 mock HTTP 单测）。
+  - 在 Android 端新增 `album`（当前专辑）批量来源及 `ACTION_PREFETCH_ALBUM` 动作，「播放」页支持「预缓存本专辑」，直接从 Apple 公开目录拉取当前播放专辑全曲目清单并沿用 Wi-Fi、单次上限与社区译文设置执行批量缓存。
+- **曲目明细与失败原因筛选（`AndroidBatchPrefetchController`、`MainActivity`）**：
+  - 在「词库」新增「曲目明细与补齐」卡片，支持 `待补齐`、`重试`、`动态`、`纯音乐`、`全部` 五类筛选、旋转不丢筛选状态、按未解决项优先排序（上限展示 120 条并显示总计）及展示每首歌的具体 `Detail` 原因。
+- **移动端手动搜词、标记纯音乐与恢复自动（`AndroidAppRuntime`、`MainActivity`）**：
+  - 「播放」页与「词库」每条曲目均支持弹出主题化 `手动搜词` 弹窗，预填歌名/歌手查询 LRCLIB 与网易云候选（展示时长、来源、同步/静态类型与前两行预览并支持点击锁定），同时支持 `标记纯音乐` 与 `恢复自动`（均自动重查当前曲目并联动刷新列表与统计）。
+- **版本号更新**：将 `LumaLyrics.Android.csproj` 递进至 `1.3.4`（`versionCode=5`），并同步更新 `README.md`。
+- **验证结果**：
+  - 静态检查与 Windows 全量单元测试（`check-q.py` 与 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`）：Core 493/493、Infrastructure 1,011/1,011（含新增 `AppleAlbumCatalogTests` 2/2），合计 1,504 项全部通过（0 失败、0 跳过）；`packages.lock.json` 未变动。
+  - Android Studio 模拟器 `emulator-5554`（`Moment_API_37`，API 37）实测：
+    - `com.lumalyrics.android` 实测：`ACTION_PREFETCH_ALBUM` 对在线登录态 Apple Music 当前单曲（DOES《A Cloudy Sky - Single》）从公开目录确认 2 首曲目并完成动态缓存（`total=2 synced=2 pending=0`）；截图核验「播放」页横竖屏新增「手动搜词 / 预缓存本专辑」按钮、「手动搜词」弹窗预填与输入、「词库」页「当前专辑」来源及「曲目明细与补齐」五类筛选与 `全部` 曲目行动按钮渲染正常。
+    - 另经独立测试包实测验证 10 曲目专辑目录获取与 `单次上限=1` 剩 9 首待处理、五类筛选、`标记纯音乐 / 恢复自动` 及在线手动候选预览与带来源锁定落库。
+  - `scripts/build-android.ps1 -Configuration Debug -Rid android-arm64` 构建 0 警告、0 错误，`aapt2 dump badging` 与压缩包目录核验确认 `versionCode='5'`、`versionName='1.3.4'`、`arm64-v8a`（含 `libmonodroid.so` 与 `libe_sqlite3.so`）、`ic_stat_luma.xml` 与 `notification_overlay_expanded.xml` 完整，产出 [LumaLyrics-android-arm64-v1.3.4-Signed.apk](file:///e:/Luma%20Lyrics/artifacts/LumaLyrics-android-arm64-v1.3.4-Signed.apk)。
+- **待确认范围**：ARM64 真机安装后的实际专辑目录与手动搜词弱网交互响应时间尚待真机验证。
+
 ## 2026-12-04 · Android v1.3.3 (4)：高清图标、常驻通知栏扩展与批量获取第一批改进
 
 - **高清启动图标与专用状态栏图标（`Resources/drawable/*`、`Resources/mipmap-*`）**：

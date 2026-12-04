@@ -25,6 +25,7 @@ public sealed class LyricsOverlayService : Service
     public const string LockAction = Prefix + "TOGGLE_LOCK";
     public const string TranslationAction = Prefix + "TOGGLE_TRANSLATION";
     public const string BatchAction = Prefix + "RUN_BATCH";
+    public const string PrefetchAlbumAction = Prefix + "PREFETCH_ALBUM";
     public const string PauseBatchAction = Prefix + "PAUSE_BATCH";
     public const string MediaPrevAction = Prefix + "MEDIA_PREV";
     public const string MediaPlayPauseAction = Prefix + "MEDIA_PLAY_PAUSE";
@@ -182,6 +183,10 @@ public sealed class LyricsOverlayService : Service
                 int maximum = intent.GetIntExtra("max", -1);
                 runtime.Batch.Start(intent.GetStringExtra("source") ?? "history", intent.GetStringExtra("path"),
                     maximum >= 0 ? maximum : null);
+                break;
+            case PrefetchAlbumAction:
+                int cap = runtime.Settings.BatchMaxPerRun;
+                runtime.Batch.Start("album", null, cap > 0 ? cap : null);
                 break;
             case PauseBatchAction: runtime.Batch.Pause(); break;
             case MediaPrevAction: Control("previous"); break;
