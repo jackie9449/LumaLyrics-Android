@@ -39,6 +39,9 @@ public sealed record AndroidSettings
     public int? OverlayX { get; init; }
     public int? OverlayY { get; init; }
     public string PreferredPackage { get; init; } = "com.apple.android.music";
+    public bool BatchWifiOnly { get; init; }
+    public bool BatchPrefetchTranslations { get; init; }
+    public int BatchMaxPerRun { get; init; }
 }
 
 public sealed record LyricRenderFrame(string PrimaryLine, string TranslationLine, string NextLine,
@@ -160,7 +163,8 @@ public sealed class AndroidAppRuntime
         provider = new(secondary: community, log: Log);
         workflow = new(DataRoot, community);
         Media = new(context, Log, () => Settings.PreferredPackage);
-        Batch = new(context, databasePath, provider, history, Log, () => Volatile.Read(ref foregroundLookup) != 0);
+        Batch = new(context, databasePath, provider, history, Log, () => Volatile.Read(ref foregroundLookup) != 0,
+            workflow, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations);
         Batch.Cached += track =>
         {
             if (track == media?.Track && (binding is null || binding.StaticFallback)) BeginLookup();

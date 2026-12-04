@@ -25,6 +25,10 @@ public sealed class LyricsOverlayService : Service
     public const string LockAction = Prefix + "TOGGLE_LOCK";
     public const string TranslationAction = Prefix + "TOGGLE_TRANSLATION";
     public const string BatchAction = Prefix + "RUN_BATCH";
+    public const string PauseBatchAction = Prefix + "PAUSE_BATCH";
+    public const string MediaPrevAction = Prefix + "MEDIA_PREV";
+    public const string MediaPlayPauseAction = Prefix + "MEDIA_PLAY_PAUSE";
+    public const string MediaNextAction = Prefix + "MEDIA_NEXT";
     public const string CenterAction = Prefix + "TOGGLE_CENTER";
     public const string ThemeAction = Prefix + "SET_THEME";
     public const string SizeAction = Prefix + "SET_OVERLAY_SIZE";
@@ -56,6 +60,7 @@ public sealed class LyricsOverlayService : Service
     private AndroidAppRuntime runtime = null!;
     private IWindowManager window = null!;
     private NotificationManager notifications = null!;
+    private Bitmap? notificationLargeIcon;
     private WindowManagerLayoutParams? layout;
     private FrameLayout? card;
     private AndroidOverlayCard content = null!;
@@ -83,6 +88,20 @@ public sealed class LyricsOverlayService : Service
         menuPlacement = new Java.Lang.Runnable(PlaceMenu);
         window = GetSystemService(WindowService)!.JavaCast<IWindowManager>();
         notifications = (NotificationManager)GetSystemService(NotificationService)!;
+        notificationLargeIcon = BitmapFactory.DecodeResource(Resources, Resource.Mipmap.ic_launcher);
+        if (notificationLargeIcon is null)
+        {
+            // API 26+ can resolve the launcher icon to an adaptive drawable instead of a bitmap.
+            using var icon = GetDrawable(Resource.Mipmap.ic_launcher);
+            if (icon is not null)
+            {
+                int size = Math.Max(1, Math.Max(icon.IntrinsicWidth, icon.IntrinsicHeight));
+                notificationLargeIcon = Bitmap.CreateBitmap(size, size, Bitmap.Config.Argb8888!);
+                using var canvas = new Canvas(notificationLargeIcon);
+                icon.SetBounds(0, 0, size, size);
+                icon.Draw(canvas);
+            }
+        }
         using var channel = new NotificationChannel(ChannelId, "悬浮歌词", NotificationImportance.Low)
         {
             Description = "悬浮歌词与批量获取进度"
@@ -164,6 +183,10 @@ public sealed class LyricsOverlayService : Service
                 runtime.Batch.Start(intent.GetStringExtra("source") ?? "history", intent.GetStringExtra("path"),
                     maximum >= 0 ? maximum : null);
                 break;
+            case PauseBatchAction: runtime.Batch.Pause(); break;
+            case MediaPrevAction: Control("previous"); break;
+            case MediaPlayPauseAction: Control(runtime.Media.Latest?.Status == PlayState.Playing ? "pause" : "play"); break;
+            case MediaNextAction: Control("next"); break;
         }
         runtime.Notify();
         if (intent?.Action == MenuAction) ToggleMenu();
@@ -232,30 +255,51 @@ public sealed class LyricsOverlayService : Service
     {
         var settings = runtime.Settings;
         var progress = runtime.Batch.Progress;
+        bool batchRunning = runtime.Batch.IsRunning;
+        var media = runtime.Media.Latest;
+        var track = media?.Track;
+        var title = track is null ? "Luma Lyrics"
+            : string.IsNullOrEmpty(track.Artist) ? track.Title : $"{track.Title} · {track.Artist}";
+        var status = batchRunning ? $"批量获取中 · 动态 {progress.Synced}/{progress.Total} · 待处理 {progress.Pending}"
+            : runtime.OverlayIssue ?? (!settings.OverlayVisible ? "悬浮歌词已隐藏"
+                : settings.OverlayLocked ? "悬浮歌词已启用 · 锁定穿透" : "悬浮歌词已启用 · 可拖动");
         using var open = new Intent(this, typeof(MainActivity));
         using var content = PendingIntent.GetActivity(this, 0, open, PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
+        using var style = new Notification.DecoratedCustomViewStyle();
         using var builder = new Notification.Builder(this, ChannelId)
-            .SetSmallIcon(global::Android.Resource.Drawable.IcMediaPlay)!
-            .SetContentTitle("Luma Lyrics")!
-            .SetContentText(runtime.Batch.IsRunning || progress.Total > 0
-                ? $"动态 {progress.Synced}/{progress.Total} · 待处理 {progress.Pending} · 重试 {progress.Errors}"
-                : runtime.OverlayIssue ?? (settings.OverlayVisible ? "悬浮歌词已启用" : "悬浮歌词已隐藏"))!
+            .SetSmallIcon(Resource.Drawable.ic_stat_luma)!
+            .SetColor(Color.ParseColor("#111622").ToArgb())!
+            .SetStyle(style)!
+            .SetContentTitle(title)!
+            .SetContentText(status)!
             .SetContentIntent(content)!
             .SetOngoing(true)!
             .SetOnlyAlertOnce(true)!;
-        if (runtime.Batch.IsRunning) builder.SetProgress(progress.Total, progress.Total - progress.Pending, progress.Total == 0);
-        Add(1, VisibleAction, settings.OverlayVisible ? "隐藏" : "显示");
-        Add(2, LockAction, settings.OverlayLocked ? "解锁" : "锁定");
-        Add(3, TranslationAction, settings.ShowChineseTranslation ? "关闭译文" : "开启译文");
-        Add(4, StopAction, "停止");
+        if (notificationLargeIcon is not null) builder.SetLargeIcon(notificationLargeIcon);
+        if (batchRunning) builder.SetProgress(progress.Total, Math.Max(0, progress.Total - progress.Pending), progress.Total == 0);
+
+        using var expanded = new RemoteViews(PackageName, Resource.Layout.notification_overlay_expanded);
+        var line = batchRunning ? "" : runtime.Frame().PrimaryLine;
+        var subtitle = batchRunning ? progress.Message : !string.IsNullOrWhiteSpace(line) ? line
+            : $"偏移 {AndroidAppRuntime.FormatCompactOffsetSeconds(runtime.SongOffsetMs)} · {(settings.ShowChineseTranslation ? "译文开" : "译文关")}";
+        expanded.SetTextViewText(Resource.Id.notif_subtitle, subtitle);
+        Bind(Resource.Id.btn_notif_visible, 1, VisibleAction, settings.OverlayVisible ? "隐藏" : "显示");
+        Bind(Resource.Id.btn_notif_lock, 2, LockAction, settings.OverlayLocked ? "解锁" : "锁定");
+        Bind(Resource.Id.btn_notif_center, 3, CenterAction, settings.OverlayCenterMode ? "取消居中" : "居中");
+        Bind(Resource.Id.btn_notif_translation, 4, TranslationAction, settings.ShowChineseTranslation ? "关译文" : "开译文");
+        Bind(Resource.Id.btn_notif_prev, 5, MediaPrevAction, "上一曲");
+        Bind(Resource.Id.btn_notif_play, 6, MediaPlayPauseAction, media?.Status == PlayState.Playing ? "暂停" : "播放");
+        Bind(Resource.Id.btn_notif_next, 7, MediaNextAction, "下一曲");
+        Bind(Resource.Id.btn_notif_stop_or_pause_batch, 8, batchRunning ? PauseBatchAction : StopAction, batchRunning ? "暂停批量" : "停止");
+        builder.SetCustomBigContentView(expanded);
         return builder.Build();
 
-        void Add(int id, string command, string title)
+        void Bind(int id, int requestCode, string command, string label)
         {
             using var intent = Command(this, command);
-            using var action = PendingIntent.GetService(this, id, intent, PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
-            using var item = new Notification.Action.Builder(null, title, action).Build();
-            builder.AddAction(item);
+            using var action = PendingIntent.GetService(this, requestCode, intent, PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
+            expanded.SetTextViewText(id, label);
+            expanded.SetOnClickPendingIntent(id, action);
         }
     }
 
@@ -847,6 +891,8 @@ public sealed class LyricsOverlayService : Service
         runtime.OverlayIssue = null;
         runtime.Notify();
         if (foreground) StopForeground(StopForegroundFlags.Remove);
+        notificationLargeIcon?.Dispose();
+        notificationLargeIcon = null;
         base.OnDestroy();
     }
 }

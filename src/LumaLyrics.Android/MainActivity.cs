@@ -28,6 +28,11 @@ public sealed class MainActivity : Activity
     private LinearLayout root = null!, body = null!;
     private ScrollView scroll = null!;
     private Action? refresh, tick, batchRefresh;
+    private CancellationTokenSource? previewCts;
+    private TextView? cacheLogs;
+    private Action? pendingCacheRead;
+    private long lastCacheReadTicks;
+    private bool cacheReadRunning;
     private Bitmap? palette;
     private AndroidSettings? lastSettings;
     private int page, source;
@@ -136,7 +141,9 @@ public sealed class MainActivity : Activity
     protected override void OnPause()
     {
         resumed = false;
-        handler.RemoveCallbacksAndMessages(null);
+        handler.RemoveCallbacks(Tick);
+        CancelSourcePreview();
+        pendingCacheRead = null;
         body.Animate()?.Cancel();
         body.Alpha = 1;
         body.TranslationY = 0;
@@ -148,6 +155,9 @@ public sealed class MainActivity : Activity
 
     private void Render(bool animate)
     {
+        CancelSourcePreview();
+        cacheLogs = null;
+        pendingCacheRead = null;
         body?.Animate()?.Cancel();
         styles.Clear();
         refresh = tick = batchRefresh = null;
@@ -402,6 +412,7 @@ public sealed class MainActivity : Activity
         var batch = CardIn(right, "批量获取歌词");
         var first = Row(batch);
         var second = Row(batch);
+        var sourcePreview = Label(batch, "", 12, muted: true);
         string[] sourceNames = ["播放历史", "本机音频", "JSON", "Library.musicdb"];
         var buttons = new Button[Sources.Length];
         var files = Column();
@@ -416,15 +427,30 @@ public sealed class MainActivity : Activity
             }, selected: () => source == index);
         }
         batch.AddView(files, -1, -2);
-        path = Input(files, "", batchPath, value => batchPath = value);
+        path = Input(files, "", batchPath, value =>
+        {
+            batchPath = value;
+            RefreshSourcePreview();
+        });
         Button(files, "选择清单文件", () => Choose(BatchDocument));
         UpdateSource();
+        var wifiToggle = Toggle(batch, "仅 Wi-Fi 下获取", s => s.BatchWifiOnly, (s, v) => s with { BatchWifiOnly = v });
+        var translationToggle = Toggle(batch, "同时缓存社区中文译文", s => s.BatchPrefetchTranslations,
+            (s, v) => s with { BatchPrefetchTranslations = v });
+        Label(batch, "单次获取上限", 13, muted: true);
+        var limits = Row(batch);
+        int[] caps = [0, 50, 150];
+        var capButtons = caps.Select(cap => Button(limits, cap == 0 ? "不限" : $"{cap} 首",
+            () => runtime.UpdateSettings(s => s with { BatchMaxPerRun = cap }),
+            selected: () => runtime.Settings.BatchMaxPerRun == cap)).ToArray();
         var actions = Row(batch);
         var start = Button(actions, "开始获取", StartBatch, primary: true);
         var pause = Button(actions, "暂停", runtime.Batch.Pause);
+        var resetRetries = Button(batch, "清除失败冷却", () => _ = runtime.Batch.ResetRetriesAsync());
         var progress = Progress(batch);
-        var counts = Row(batch);
-        var counters = Enumerable.Range(0, 5).Select(_ => Badge(counts)).ToArray();
+        var countsTop = Row(batch);
+        var countsBottom = Row(batch);
+        var counters = Enumerable.Range(0, 6).Select(i => Badge(i < 3 ? countsTop : countsBottom)).ToArray();
         var status = Label(batch, "", 13, muted: true);
 
         var cache = CardIn(left, "本地缓存与日志");
@@ -433,7 +459,7 @@ public sealed class MainActivity : Activity
         cache.AddView(logScroll, -1, Dp(145));
         var logBody = Column();
         logScroll.AddView(logBody, -1, -2);
-        var logs = Label(logBody, "", 12, muted: true);
+        var logs = cacheLogs = Label(logBody, "", 12, muted: true);
         logs.SetTypeface(Typeface.Monospace, TypefaceStyle.Normal);
         logScroll.Touch += (_, args) =>
         {
@@ -444,6 +470,9 @@ public sealed class MainActivity : Activity
 
         refresh = () =>
         {
+            wifiToggle();
+            translationToggle();
+            RefreshCaps();
             Enable(choose, !runtime.Importing);
             Enable(import, !runtime.Importing);
             if (input.Text != desktopPath) input.Text = desktopPath;
@@ -451,19 +480,24 @@ public sealed class MainActivity : Activity
             if (result.Text != runtime.LastImportStatus)
             {
                 result.Text = runtime.LastImportStatus;
-                ReadCache();
+                ReadCache(true);
             }
         };
         batchRefresh = () =>
         {
             var p = runtime.Batch.Progress;
-            Enable(start, !runtime.Batch.IsRunning);
-            Enable(pause, runtime.Batch.IsRunning);
+            bool running = runtime.Batch.IsRunning;
+            Enable(start, !running);
+            Enable(pause, running);
+            Enable(resetRetries, !running && (p.Unavailable > 0 || p.Errors > 0));
             progress.Progress = p.Total == 0 ? 0 : (int)(1000L * (p.Total - p.Pending) / p.Total);
-            string[] values = [$"总计 {p.Total}", $"动态 {p.Synced}", $"纯音乐 {p.Instrumental}", $"待处理 {p.Pending}", $"重试 {p.Errors}"];
+            string[] values = [$"总计 {p.Total}", $"动态 {p.Synced}", $"纯音乐 {p.Instrumental}",
+                $"待处理 {p.Pending}", $"待补齐 {p.Unavailable}", $"重试 {p.Errors}"];
             for (int i = 0; i < values.Length; i++) Set(counters[i], values[i]);
-            Set(status, p.Message);
-            ReadCache();
+            Set(status, p.Manual > 0 ? $"{p.Message}（含手动保留 {p.Manual} 首）" : p.Message);
+            RefreshCaps();
+            RefreshSourcePreview();
+            ReadCache(force: !running || string.IsNullOrEmpty(summary.Text));
         };
         batchRefresh();
 
@@ -472,30 +506,102 @@ public sealed class MainActivity : Activity
             Show(files, source >= 2);
             path.Hint = source == 3 ? "Library.musicdb 路径" : "JSON 清单路径";
             for (int i = 0; i < buttons.Length; i++) Select(buttons[i], i == source);
+            Set(sourcePreview, "");
+            RefreshSourcePreview();
         }
 
-        void ReadCache()
+        void RefreshCaps()
         {
-            try
-            {
-                var (tracks, docs, translations) = runtime.GetCacheSummary();
-                Set(summary, $"曲目 {tracks} · 歌词文档 {docs} · 中文译文 {translations}");
-            }
-            catch (Exception e) when (e is IOException or Microsoft.Data.Sqlite.SqliteException)
-            {
-                if (string.IsNullOrEmpty(summary.Text)) Set(summary, "暂时无法读取缓存统计");
-            }
-            try
-            {
-                using var file = new FileStream(runtime.Log.CurrentLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-                long offset = Math.Max(0, file.Length - 8192);
-                file.Seek(offset, SeekOrigin.Begin);
-                using var reader = new StreamReader(file);
-                if (offset > 0) reader.ReadLine();
-                Set(logs, string.Join("\n", reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries).TakeLast(12)));
-            }
-            catch (IOException) { if (string.IsNullOrEmpty(logs.Text)) Set(logs, "暂无日志"); }
+            for (int i = 0; i < caps.Length; i++) Select(capButtons[i], runtime.Settings.BatchMaxPerRun == caps[i]);
         }
+
+        async void RefreshSourcePreview()
+        {
+            if (!resumed) return;
+            CancelSourcePreview();
+            var preview = previewCts = new();
+            try
+            {
+                await Task.Delay(180, preview.Token);
+                var text = await runtime.Batch.PreviewSourceAsync(Sources[source], batchPath.Trim(), preview.Token);
+                if (resumed && !IsDestroyed && previewCts == preview) Set(sourcePreview, text);
+            }
+            catch (System.OperationCanceledException) when (preview.IsCancellationRequested) { }
+            catch (Exception e) when (e is IOException or Java.Lang.RuntimeException)
+            {
+                if (resumed && !IsDestroyed && previewCts == preview) Set(sourcePreview, "暂时无法读取来源");
+                runtime.Log.Warn("AndroidBatch", "Could not preview the batch source.", e);
+            }
+            finally
+            {
+                if (previewCts == preview) previewCts = null;
+                preview.Dispose();
+            }
+        }
+
+        void ReadCache(bool force = false)
+        {
+            if (cacheReadRunning)
+            {
+                if (force) pendingCacheRead = () => ReadCache(true);
+                return;
+            }
+            long now = System.Environment.TickCount64;
+            if (!force && now - lastCacheReadTicks < 2000) return;
+            cacheReadRunning = true;
+            lastCacheReadTicks = now;
+            var expectedLog = logs;
+            _ = Task.Run(() =>
+            {
+                string? countsText = null, logText = null;
+                try
+                {
+                    var (tracks, docs, translations) = runtime.GetCacheSummary();
+                    countsText = $"曲目 {tracks} · 歌词文档 {docs} · 中文译文 {translations}";
+                }
+                catch (Exception e) when (e is IOException or Microsoft.Data.Sqlite.SqliteException) { }
+                try
+                {
+                    using var file = new FileStream(runtime.Log.CurrentLogPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+                    long offset = Math.Max(0, file.Length - 8192);
+                    file.Seek(offset, SeekOrigin.Begin);
+                    using var reader = new StreamReader(file);
+                    if (offset > 0) reader.ReadLine();
+                    logText = string.Join("\n", reader.ReadToEnd().Split('\n', StringSplitOptions.RemoveEmptyEntries).TakeLast(12));
+                }
+                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { }
+                finally
+                {
+                    handler.Post(() =>
+                    {
+                        try
+                        {
+                            if (resumed && !IsDestroyed && cacheLogs == expectedLog)
+                            {
+                                if (countsText is not null || string.IsNullOrEmpty(summary.Text))
+                                    Set(summary, countsText ?? "暂时无法读取缓存统计");
+                                if (logText is not null || string.IsNullOrEmpty(logs.Text))
+                                    Set(logs, logText ?? "暂无日志");
+                            }
+                        }
+                        finally
+                        {
+                            cacheReadRunning = false;
+                            var nextRead = pendingCacheRead;
+                            pendingCacheRead = null;
+                            if (resumed && !IsDestroyed) nextRead?.Invoke();
+                        }
+                    });
+                }
+            });
+        }
+    }
+
+    private void CancelSourcePreview()
+    {
+        var preview = previewCts;
+        previewCts = null;
+        preview?.Cancel();
     }
 
     private void Preferences()
@@ -885,6 +991,7 @@ public sealed class MainActivity : Activity
         using var intent = LyricsOverlayService.Command(this, LyricsOverlayService.BatchAction);
         intent.PutExtra("source", selected);
         if (selected is "json" or "musicdb") intent.PutExtra("path", batchPath.Trim());
+        if (runtime.Settings.BatchMaxPerRun > 0) intent.PutExtra("max", runtime.Settings.BatchMaxPerRun);
         StartCommand(intent);
     }
 

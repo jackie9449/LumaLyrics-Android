@@ -2,6 +2,22 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-04 · Android v1.3.3 (4)：高清图标、常驻通知栏扩展与批量获取第一批改进
+
+- **高清启动图标与专用状态栏图标（`Resources/drawable/*`、`Resources/mipmap-*`）**：
+  - 移除由 64×64 ICO 直接放大的低清 `ic_launcher_foreground.png`，改为 `VectorDrawable` 矢量前景 `ic_launcher_foreground.xml` 配合 `<monochrome>` 单色图层 `ic_stat_luma.xml`，并以 1024×1024 超采样几何抗锯齿重新导出 `mdpi`–`xxxhdpi` 的圆角/圆形 `ic_launcher.png` 与 `ic_launcher_round.png`。
+- **常驻通知栏图标与两排功能扩展（`LyricsOverlayService`、`notification_overlay_expanded.xml`）**：
+  - 改用专用 `ic_stat_luma` 状态栏小图标与缓存的 `ic_launcher` 大图标（配 `#111622` 强调色），使用 `DecoratedCustomViewStyle` 挂载两排 8 键自定义展开面板：上排控制悬浮显隐、锁定、居中（`取消居中` 通过 `textScaleX` 适配不截断）与译文开关；下排支持上一曲、播放/暂停、下一曲及服务停止（批量获取运行中自动切换为`暂停批量`并保留悬浮服务）。
+- **批量获取第一批改进（`AndroidBatchPrefetchController`、`AndroidAppRuntime`、`MainActivity`，不含文本/M3U 清单）**：
+  - **状态闭环与性能**：补全 `待补齐` 与 `手动保留` 统计（2×3 共 6 项计数器 + 状态附注），应用冷启动异步回读 `LyricsRepository` 上次批量计数，并将 `ReadCache()` 迁至后台线程加 2 秒限频；「词库」支持按来源（播放历史/本机音频/文件清单）异步预估总数与待获取数。
+  - **移动端运行约束**：在 `AndroidSettings` 新增 `BatchWifiOnly`（启动前校验及运行期断网自动暂停）、`BatchPrefetchTranslations`（原词批次完成后经 `TranslationWorkflow` 顺带缓存社区中文译文）与 `BatchMaxPerRun`（`不限 / 50 首 / 150 首` 单次上限），并新增「清除失败冷却」（`ResetLibraryRetries()`）按钮。
+- **版本号更新**：将 `LumaLyrics.Android.csproj` 递进至 `1.3.3`（`versionCode=4`），并同步更新 `README.md`。
+- **验证结果**：
+  - 静态检查与 Windows 全量单元测试（`check-q.py` 与 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`）：Core 493/493、Infrastructure 1,009/1,009，合计 1,502 项通过（0 失败、0 跳过）；`packages.lock.json` 未变动。
+  - Android Studio 模拟器 `emulator-5554`（`Moment_API_37`，API 37）实测：安装 `com.lumalyrics.android` 验证应用抽屉高清圆形自适应图标、展开通知栏的 `ic_stat_luma` 小图标 / `ic_launcher` 大图标及两排 8 个按钮清晰显示且无截断、「词库」页横竖屏 6 项计数 / 来源预估 / Wi-Fi 开关 / 译文开关 / 单次上限 / 冷却重置展示，并实测 `ACTION_TOGGLE_VISIBLE`、`ACTION_MEDIA_PLAY_PAUSE`、`ACTION_PAUSE_BATCH` 无异常崩溃；另经独立测试包实测验证合成曲目冷启动恢复、50 首上限与 `Sync`/`Retry` 冷却清除及运行中「暂停批量」切换回「停止」。
+  - `scripts/build-android.ps1 -Configuration Debug -Rid android-arm64` 构建 0 警告、0 错误，`aapt2 dump badging` 与压缩包目录核验确认 `versionCode='4'`、`versionName='1.3.3'`、`arm64-v8a`（含 `libmonodroid.so` 与 `libe_sqlite3.so`）、`ic_stat_luma.xml` 与 `notification_overlay_expanded.xml` 完整，产出 [LumaLyrics-android-arm64-v1.3.3-Signed.apk](file:///e:/Luma%20Lyrics/artifacts/LumaLyrics-android-arm64-v1.3.3-Signed.apk)。
+- **待确认与下一步**：真机上 Wi-Fi 断线切换暂停、在线批量缓存社区中文译文与状态栏「上一曲 / 播放 / 下一曲」实际联动尚待真机验证；批量获取第二批改进（基于 `AppleReleaseCatalog` 的当前专辑预缓存、待补齐明细筛选与单曲手动搜词闭环）留待下一批次实现。
+
 ## 2026-12-04 · Android v1.3.2 (3)：横屏适配与安全区边界处理
 
 - **主界面横屏布局与旋转状态保持（`MainActivity`）**：
