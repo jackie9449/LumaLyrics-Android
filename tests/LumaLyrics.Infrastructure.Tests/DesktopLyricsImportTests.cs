@@ -43,6 +43,83 @@ public sealed class DesktopLyricsImportTests : IDisposable
     }
 
     [Fact]
+    public void ExportedZipAndDirectoryImportActiveLanguageFonts()
+    {
+        string source = Create("source");
+        using (var lyrics = new LyricsRepository(Path.Combine(source, "lyrics.db")))
+            lyrics.Save(Song, Timed, "Fixture", manual: true);
+        File.WriteAllText(Path.Combine(source, "settings.json"), """
+            {
+              "OverlayFont": " Arial ",
+              "OverlayFontLanguage": "en-US",
+              "OverlayLanguageFonts": {
+                "Fonts": {
+                  "zh-CN": "Noto Sans CJK SC",
+                  "zh-TW": "Noto Serif CJK TC",
+                  "ja-JP": "Noto Sans CJK JP",
+                  "en": "Georgia",
+                  "ko": "bad/family"
+                },
+                "Order": ["zh-CN", "zh-TW", "ja-JP", "en", "ko"]
+              }
+            }
+            """);
+        string exported = Path.Combine(root, "exported");
+        PersonalLibraryArchive.Export(source, exported);
+        string zip = Path.Combine(root, "personal.lumalibrary.zip");
+        ZipFile.CreateFromDirectory(exported, zip);
+
+        foreach (string input in new[] { source, exported, zip })
+        {
+            string target = Path.Combine(root, Guid.NewGuid().ToString("N"));
+            var result = DesktopLyricsImport.Import(input, target);
+            Assert.Equal(1, result.ImportedLyrics);
+            var fonts = Assert.IsType<DesktopFontPreferences>(result.ImportedFontPreferences);
+            Assert.Equal(("Arial", "en"), (fonts.Font, fonts.FontLanguage));
+            Assert.Equal(["zh-Hans", "zh-Hant", "ja"], fonts.LanguageFonts.Languages);
+            Assert.Equal("Noto Sans CJK SC", fonts.LanguageFonts.Fonts["zh-Hans"]);
+            Assert.Equal("Noto Serif CJK TC", fonts.LanguageFonts.Fonts["zh-Hant"]);
+            Assert.Equal("Noto Sans CJK JP", fonts.LanguageFonts.Fonts["ja"]);
+        }
+    }
+
+    [Theory]
+    [InlineData("{invalid")]
+    [InlineData("{\"OverlayFont\":\"bad/family\"}")]
+    [InlineData(null)]
+    public void InvalidOptionalSettingsDoNotInterruptZipImport(string? settings)
+    {
+        string source = Create("source");
+        using (var lyrics = new LyricsRepository(Path.Combine(source, "lyrics.db")))
+            lyrics.Save(Song, Timed, "Fixture", manual: true);
+        string exported = Path.Combine(root, "exported");
+        PersonalLibraryArchive.Export(source, exported);
+        File.WriteAllText(Path.Combine(exported, "settings.json"),
+            settings ?? new string(' ', 1024 * 1024) + "{\"OverlayFont\":\"Arial\"}");
+        string zip = Path.Combine(root, "backup.zip");
+        ZipFile.CreateFromDirectory(exported, zip, CompressionLevel.Fastest, includeBaseDirectory: true);
+
+        var result = DesktopLyricsImport.Import(zip, Path.Combine(root, "target"));
+        Assert.Equal(1, result.ImportedLyrics);
+        Assert.Null(result.ImportedFontPreferences);
+    }
+
+    [Fact]
+    public void LegacyDesktopDefaultFontUsesSystemDefaultAndNormalizesChinese()
+    {
+        string source = Create("source");
+        using (var lyrics = new LyricsRepository(Path.Combine(source, "lyrics.db")))
+            lyrics.Save(Song, Timed, "Fixture", manual: true);
+        File.WriteAllText(Path.Combine(source, "settings.json"),
+            """{"OverlayFont":"Microsoft YaHei UI","OverlayFontLanguage":"zh"}""");
+
+        var result = DesktopLyricsImport.Import(source, Path.Combine(root, "target"));
+        var fonts = Assert.IsType<DesktopFontPreferences>(result.ImportedFontPreferences);
+        Assert.Equal(("", "zh-Hans"), (fonts.Font, fonts.FontLanguage));
+        Assert.Empty(fonts.LanguageFonts.Fonts);
+    }
+
+    [Fact]
     public void LooseDatabasesKeepManualRecordsAndImportMissingRecordings()
     {
         string source = Create("source");

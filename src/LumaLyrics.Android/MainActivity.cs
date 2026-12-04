@@ -49,6 +49,7 @@ public sealed class MainActivity : Activity
     private View? overlayEditor;
     private bool resumed;
     private string desktopPath = "", batchPath = "";
+    private string? pendingFontLanguage;
 
     private bool IsLandscape => Resources!.Configuration!.Orientation == global::Android.Content.Res.Orientation.Landscape ||
         Resources.DisplayMetrics!.WidthPixels > Resources.DisplayMetrics.HeightPixels;
@@ -72,6 +73,7 @@ public sealed class MainActivity : Activity
         libraryFilter = Math.Clamp(state?.GetInt("libraryFilter") ?? 0, 0, LibraryFilterKeys.Length - 1);
         desktopPath = state?.GetString("desktopPath") ?? "";
         batchPath = state?.GetString("batchPath") ?? "";
+        pendingFontLanguage = state?.GetString("pendingFontLanguage");
         overlayEditorTab = state?.GetInt("overlayEditorTab") ?? 0;
         previewDesktop = state?.GetInt("previewDesktop") ?? 0;
         if (state?.GetIntArray("positions") is { Length: 3 } savedPos) Array.Copy(savedPos, positions, 3);
@@ -130,6 +132,7 @@ public sealed class MainActivity : Activity
         state.PutInt("libraryFilter", libraryFilter);
         state.PutString("desktopPath", desktopPath);
         state.PutString("batchPath", batchPath);
+        state.PutString("pendingFontLanguage", pendingFontLanguage);
         state.PutInt("overlayEditorTab", overlayEditorTab);
         state.PutInt("previewDesktop", previewDesktop);
         state.PutIntArray("positions", positions);
@@ -1359,14 +1362,63 @@ public sealed class MainActivity : Activity
         rightPane.AddView(typography, -1, -2);
         rightPane.AddView(background, -1, -2);
 
+        var defaultLanguage = Button(typography, "", () => ChooseFontLanguage(
+            "默认歌词语言", LyricFontLanguages.All, Current().FontLanguage, runtime.SetDefaultFontLanguage));
         var fontRow = Row(typography);
-        var font = Button(fontRow, "", ChooseOverlayFont);
-        Button(fontRow, "导入字体", () => Choose(FontDocument));
+        var font = Button(fontRow, "", () => ChooseOverlayFont(Current().FontLanguage));
+        Button(fontRow, "导入字体", () => ChooseFontFile(Current().FontLanguage));
+
+        const string translationLanguage = "zh-Hans";
+        Label(typography, "中文译文字体（简体中文）", 15, title: true);
+        var translationFont = Button(typography, "", () => ChooseOverlayFont(translationLanguage));
+        var translationActions = Row(typography);
+        Button(translationActions, "为译文导入字体", () => ChooseFontFile(translationLanguage));
+        var resetTranslation = Button(translationActions, "恢复默认", () => runtime.RemoveLanguageFont(translationLanguage));
+
+        Label(typography, "多语言字体配置", 15, title: true);
+        var languageRows = Column();
+        typography.AddView(languageRows, -1, -2);
+        var languageButtons = new Dictionary<string, (Button Font, Button Remove)>();
+        Style(() =>
+        {
+            foreach (var (choose, remove) in languageButtons.Values)
+            {
+                theme.StyleButton(choose);
+                theme.StyleButton(remove);
+            }
+        });
+        var addLanguage = Button(typography, "添加语言字体", () =>
+        {
+            var current = Current();
+            ChooseFontLanguage("添加语言字体", LyricFontLanguages.All.Where(language =>
+                language.Tag != current.FontLanguage && !current.LanguageFonts.Fonts.ContainsKey(language.Tag)),
+                null, tag => ChooseOverlayFont(tag, adding: true));
+        });
         updates.Add(() =>
         {
-            string id = Current().Font;
-            string name = AndroidOverlayFonts.BuiltIn.FirstOrDefault(option => option.Id == id)?.Name ?? id;
-            Set(font, $"字体 / {name}");
+            var current = Current();
+            Set(defaultLanguage, $"默认歌词语言 · {LyricFontLanguages.Get(current.FontLanguage).Name}");
+            Set(font, $"默认字体 · {FontName(current.Font)}");
+            Set(translationFont, FontName(AndroidOverlayFonts.EffectiveFontId(current, translationLanguage)));
+            Enable(resetTranslation, current.FontLanguage == translationLanguage
+                ? current.Font.Length > 0 : current.LanguageFonts.Fonts.ContainsKey(translationLanguage));
+
+            string[] tags = current.LanguageFonts.Languages.ToArray();
+            if (!languageButtons.Keys.SequenceEqual(tags))
+            {
+                languageRows.RemoveAllViews();
+                languageButtons.Clear();
+                foreach (string tag in tags)
+                {
+                    var row = Row(languageRows);
+                    var choose = Button(row, "", () => ChooseOverlayFont(tag), trackTheme: false);
+                    var remove = Button(row, "移除", () => runtime.RemoveLanguageFont(tag), trackTheme: false);
+                    languageButtons.Add(tag, (choose, remove));
+                }
+            }
+            foreach (var (tag, buttons) in languageButtons)
+                Set(buttons.Font, $"{LyricFontLanguages.Get(tag).Name} · {FontName(current.LanguageFonts.Fonts[tag])}");
+            Enable(addLanguage, tags.Length + 1 < LyricFontLanguages.All.Count);
         });
         Segments(typography, "字重", ["常规", "中等", "半粗", "粗体"], ["Normal", "Medium", "SemiBold", "Bold"],
             a => a.Weight, (a, value) => a with { Weight = value });
@@ -1396,16 +1448,21 @@ public sealed class MainActivity : Activity
                 ? s with { LandscapeOverlayWidthPercent = v } : s with { OverlayWidthPercent = v }, persist)));
         Metric(background, "卡片留白", " dp", 6, 28, a => a.Padding, (a, v) => a with { Padding = v });
         Metric(background, "两行间距", " dp", 0, 24, a => a.LineGap, (a, v) => a with { LineGap = v });
-
-        tick = () =>
+        var blankLabel = Label(background, "", 15, title: true);
+        updates.Add(() => Set(blankLabel, $"短暂器乐段隐藏阈值 · {BlankHideLabel(runtime.Settings.OverlayBlankHideSeconds)}"));
+        int[] thresholds = [5, 8, 10, 15, 30, 0];
+        LinearLayout thresholdRow = null!;
+        for (int i = 0; i < thresholds.Length; i++)
         {
-            var frame = runtime.Frame();
-            bool sample = frame.Instrumental || string.IsNullOrEmpty(frame.PrimaryLine);
-            preview.ShowLines(sample ? "在旋律里慢慢唱" : frame.PrimaryLine,
-                sample && runtime.Settings.ShowChineseTranslation ? "在旋律中轻声歌唱" : frame.TranslationLine,
-                sample ? "让下一句随风而来" : frame.NextLine);
-        };
+            if (i % 3 == 0) thresholdRow = Row(background);
+            int seconds = thresholds[i];
+            Choice(thresholdRow, BlankHideLabel(seconds),
+                () => runtime.UpdateSettings(s => s with { OverlayBlankHideSeconds = seconds }),
+                () => runtime.Settings.OverlayBlankHideSeconds == seconds);
+        }
         return Update;
+
+        static string BlankHideLabel(int seconds) => seconds == 0 ? "不隐藏" : $"{seconds} 秒";
 
         OverlayAppearance Current() => runtime.EffectiveOverlayAppearance;
 
@@ -1521,19 +1578,55 @@ public sealed class MainActivity : Activity
                 layout.Gravity = gravity;
                 preview.LayoutParameters = layout;
             }
-            preview.Apply(Current(), runtime.DataRoot);
+            var appearance = Current();
+            preview.Apply(appearance, runtime.DataRoot, chineseScript: settings.ChineseScript);
+            string sample = LyricFontLanguages.Get(appearance.FontLanguage).Sample;
+            string translated = "浮光歌词 · 中文译文字体预览";
+            string next = "下一句歌词预览 · Next line";
+            if (settings.ChineseScript != "original")
+            {
+                try
+                {
+                    if (appearance.FontLanguage is "zh-Hans" or "zh-Hant") sample = ChineseScript.Convert(sample, settings.ChineseScript);
+                    translated = ChineseScript.Convert(translated, settings.ChineseScript);
+                    next = ChineseScript.Convert(next, settings.ChineseScript);
+                }
+                catch (InvalidOperationException) { }
+            }
+            preview.ShowLines(sample, translated, next);
         }
     }
 
     private static bool ValidHex(string value) => value.Length == 7 && value[0] == '#' &&
         value.Skip(1).All(char.IsAsciiHexDigit);
 
-    private void ChooseOverlayFont()
+    private static string FontName(string id) => AndroidOverlayFonts.BuiltIn.FirstOrDefault(option => option.Id == id)?.Name ?? id;
+
+    private void ChooseOverlayFont(string language, bool adding = false)
+    {
+        var appearance = runtime.EffectiveOverlayAppearance;
+        bool isDefault = appearance.FontLanguage == language;
+        string? selected = adding ? null : AndroidOverlayFonts.EffectiveFontId(appearance, language);
+        var options = AndroidOverlayFonts.GetAvailableFontsForLanguage(runtime.DataRoot, language);
+        if (!isDefault)
+            options = adding ? options.Where(option => option.Id.Length > 0).ToArray() :
+                options.Select(option => option.Id.Length == 0 ? option with { Name = "恢复语言默认字体" } : option).ToArray();
+        ChooseOverlayOption($"选择{LyricFontLanguages.Get(language).Name}字体", options, selected,
+            id => runtime.SetFontForLanguage(language, id));
+    }
+
+    private void ChooseFontLanguage(string title, IEnumerable<LyricFontLanguage> languages, string? selected, Action<string> onSelected) =>
+        ChooseOverlayOption(title, languages.Select(language => new AndroidOverlayFonts.Option(language.Tag, $"{language.Name} · {language.Tag}")),
+            selected, onSelected);
+
+    private void ChooseOverlayOption(string title, IEnumerable<AndroidOverlayFonts.Option> choices, string? selected, Action<string> onSelected)
     {
         var list = Column();
         list.Background = theme.Card(true);
         list.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
-        Label(list, "悬浮歌词字体", 18, title: true);
+        var heading = new TextView(this) { Text = title, TextSize = 18 };
+        heading.SetTextColor(theme.Text);
+        list.AddView(heading, -1, -2);
         var picker = new ScrollView(this);
         var options = Column();
         picker.AddView(options, -1, -2);
@@ -1541,19 +1634,25 @@ public sealed class MainActivity : Activity
         using var builder = new AlertDialog.Builder(this);
         var dialog = builder.SetView(list)!.Create()!;
         dialog.DismissEvent += (_, _) => dialog.Dispose();
-        foreach (var option in AndroidOverlayFonts.GetAvailableFonts(runtime.DataRoot))
+        foreach (var option in choices)
         {
             var item = new Button(this) { Text = option.Name };
             item.SetAllCaps(false);
-            theme.StyleButton(item, selected: runtime.EffectiveOverlayAppearance.Font == option.Id);
+            theme.StyleButton(item, selected: selected == option.Id);
             options.AddView(item, -1, -2);
             item.Click += (_, _) =>
             {
-                runtime.UpdateOverlayAppearance(a => a with { Font = option.Id });
                 dialog.Dismiss();
+                onSelected(option.Id);
             };
         }
         dialog.Show();
+    }
+
+    private void ChooseFontFile(string language)
+    {
+        pendingFontLanguage = language;
+        Choose(FontDocument);
     }
 
     private void RefreshBatch() => batchRefresh?.Invoke();
@@ -1627,14 +1726,18 @@ public sealed class MainActivity : Activity
     protected override void OnActivityResult(int requestCode, Result resultCode, Intent? data)
     {
         base.OnActivityResult(requestCode, resultCode, data);
+        if (requestCode == FontDocument)
+        {
+            string? language = pendingFontLanguage;
+            pendingFontLanguage = null;
+            if (resultCode == Result.Ok && data?.Data is { } fontUri)
+                ImportOverlayFont(fontUri.ToString()!, language);
+            return;
+        }
         if (resultCode != Result.Ok || data?.Data is not { } uri) return;
         if (requestCode == LogExportDocument)
         {
             ExportDiagnostics(uri);
-        }
-        else if (requestCode == FontDocument)
-        {
-            ImportOverlayFont(uri.ToString()!);
         }
         else if (requestCode == DesktopDocument)
         {
@@ -1650,11 +1753,11 @@ public sealed class MainActivity : Activity
         Refresh();
     }
 
-    private async void ImportOverlayFont(string path)
+    private async void ImportOverlayFont(string path, string? language)
     {
         try
         {
-            await runtime.ImportFontFileAsync(path);
+            await runtime.ImportFontFileAsync(path, language);
             Toast.MakeText(this, "已导入并选用字体", ToastLength.Short)?.Show();
         }
         catch (Exception e)

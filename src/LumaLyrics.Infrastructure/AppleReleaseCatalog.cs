@@ -117,16 +117,33 @@ internal sealed partial class AppleReleaseCatalog : IDisposable
 
     internal async Task<AppleCatalogAlbum?> FindVerifiedAlbumAsync(Track track, CancellationToken token)
     {
+        track = TrackMetadata.FromAppleSession(track);
         var release = await FindAsync(track, token);
         if (release is not null)
         {
-            string[] fields = [track.Title, track.Artist, track.Album];
-            return fields.Any(s => HasHan(s) || HasJapaneseKana(s)) ||
-                CatalogRecordingMatch.SameName(track.Album, release.Localized.Name)
-                ? release.Localized : release.Published;
+            var (published, localized) = (release.Published, release.Localized);
+            bool localizedAlbumMatches = CatalogRecordingMatch.SameName(track.Album, localized.Name);
+            bool publishedAlbumMatches = CatalogRecordingMatch.SameName(track.Album, published.Name);
+            if (HasNativeText(track.Title) || HasNativeText(track.Artist) || HasNativeText(track.Album))
+            {
+                var recording = published.Songs.Zip(localized.Songs)
+                    .First(pair => CatalogRecordingMatch.MatchesLocal(track, pair.First.Track, pair.Second.Track));
+                bool chooseLocalized = HasNativeText(localized.Name) || HasNativeText(localized.Artist) ||
+                    HasNativeText(recording.Second.Track.Title) || HasNativeText(recording.Second.Track.Artist) ||
+                    MetadataMatches(localizedAlbumMatches, localized.Artist, recording.Second.Track.Title) >
+                    MetadataMatches(publishedAlbumMatches, published.Artist, recording.First.Track.Title);
+                return chooseLocalized ? localized : published;
+            }
+
+            return localizedAlbumMatches && !publishedAlbumMatches &&
+                (!HasNativeText(localized.Artist) || MatchRules.ArtistCreditsCover(localized.Artist, track.Artist, 0))
+                ? localized : published;
+
+            int MetadataMatches(bool albumMatches, string artist, string title) =>
+                (albumMatches ? 1 : 0) + (MatchRules.ArtistCreditsCover(artist, track.Artist, 0) ? 1 : 0) +
+                (CatalogRecordingMatch.SameName(track.Title, title) ? 1 : 0);
         }
 
-        track = TrackMetadata.FromAppleSession(track);
         if (string.IsNullOrWhiteSpace(track.Title) || string.IsNullOrWhiteSpace(track.Artist) ||
             string.IsNullOrWhiteSpace(track.Album)) return null;
 
@@ -431,6 +448,7 @@ internal sealed partial class AppleReleaseCatalog : IDisposable
     internal static bool HasHan(string text)
         =>text.Any(c=>c is >= '\u3400' and <= '\u9fff' or >= '\uf900' and <= '\ufaff');
     internal static bool HasJapaneseKana(string text)=>JapaneseKana.HasKana(text);
+    private static bool HasNativeText(string text) => HasHan(text) || HasJapaneseKana(text);
     internal static bool IsLatinArtist(string artist)
         =>artist.Any(MatchRules.IsLatinLetter) && !HasHan(artist) && !HasJapaneseKana(artist);
 

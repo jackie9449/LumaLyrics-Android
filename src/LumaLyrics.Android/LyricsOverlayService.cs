@@ -65,14 +65,12 @@ public sealed class LyricsOverlayService : Service
     private WindowManagerLayoutParams? layout;
     private FrameLayout? card;
     private AndroidOverlayCard content = null!;
-    private View handle = null!;
     private readonly CancellationTokenSource lifetime = new();
-    private AndroidSettings? resizeDraft;
-    private bool resizing;
     private bool attached, foreground, dragging;
     private float startX, startY;
-    private float startFontSize;
-    private int startWidth;
+    private long? blankSinceTick;
+    private Track? lastTrack;
+    private string lastPrimary = "", lastTranslation = "", lastNext = "";
     private int originX, originY;
     private AndroidSettings? applied;
     private DisplayViewport lastViewport;
@@ -254,8 +252,7 @@ public sealed class LyricsOverlayService : Service
     {
         base.OnConfigurationChanged(newConfig);
         CloseMenu();
-        dragging = resizing = false;
-        resizeDraft = null;
+        dragging = false;
         applied = null;
         lastViewport = default;
         Refresh();
@@ -346,12 +343,47 @@ public sealed class LyricsOverlayService : Service
         runtime.OverlayIssue = null;
 
         var frame = runtime.Frame();
-        bool placeholder = frame.StatusText is "正在查找歌词…" or "等待播放进度";
-        bool hasText = frame.PrimaryLine.Length + frame.TranslationLine.Length + (settings.OverlayAppearance.TwoLines ? frame.NextLine.Length : 0) > 0;
-        if (!settings.OverlayVisible || frame.Instrumental || frame.CurrentTrack is null || (!hasText && !placeholder))
+        if (lastTrack != frame.CurrentTrack || frame.Instrumental)
+        {
+            lastTrack = frame.CurrentTrack;
+            blankSinceTick = null;
+            lastPrimary = lastTranslation = lastNext = "";
+        }
+        if (!settings.OverlayVisible || frame.Instrumental || frame.CurrentTrack is null)
         {
             Detach();
             return;
+        }
+
+        string primary = frame.PrimaryLine, translation = frame.TranslationLine, next = frame.NextLine;
+        // The next-line preview does not end a blank interval on the current timeline.
+        bool hasText = !string.IsNullOrWhiteSpace(primary) || !string.IsNullOrWhiteSpace(translation);
+        bool placeholder = frame.StatusText is "正在查找歌词…" or "等待播放进度";
+        if (hasText)
+        {
+            blankSinceTick = null;
+            (lastPrimary, lastTranslation, lastNext) = (primary, translation, next);
+        }
+        else if (placeholder)
+        {
+            blankSinceTick = null;
+            primary = frame.StatusText;
+        }
+        else
+        {
+            long now = System.Environment.TickCount64;
+            blankSinceTick ??= now;
+            if (settings.OverlayBlankHideSeconds > 0 && now - blankSinceTick.Value >= settings.OverlayBlankHideSeconds * 1000L)
+            {
+                Detach();
+                if (frame.PlayState == PlayState.Playing) handler.PostDelayed(DrawFrame, 250);
+                return;
+            }
+
+            bool hasPrevious = lastPrimary.Length > 0;
+            primary = hasPrevious ? lastPrimary : "♪";
+            translation = hasPrevious && settings.ShowChineseTranslation ? lastTranslation : "";
+            next = hasPrevious ? lastNext : "";
         }
 
         try
@@ -359,23 +391,13 @@ public sealed class LyricsOverlayService : Service
             if (card is null) CreateCard();
             if (settings.OverlayLocked)
             {
-                dragging = resizing = false;
-                resizeDraft = null;
+                dragging = false;
                 CloseMenu();
             }
-            var appearance = resizeDraft is { } draft ? settings with
-            {
-                OverlayWidthPercent = draft.OverlayWidthPercent,
-                LandscapeOverlayWidthPercent = draft.LandscapeOverlayWidthPercent,
-                OverlayAppearance = settings.OverlayAppearance with
-                {
-                    FontSize = draft.OverlayAppearance.FontSize
-                }
-            } : settings;
             var viewport = GetDisplayViewport();
-            bool changed = !SameAppearance(applied, appearance) || viewport != lastViewport;
-            if (changed) ApplyAppearance(appearance, viewport);
-            content.ShowLines(hasText ? frame.PrimaryLine : frame.StatusText, frame.TranslationLine, frame.NextLine);
+            bool changed = !SameAppearance(applied, settings) || viewport != lastViewport;
+            if (changed) ApplyAppearance(settings, viewport);
+            content.ShowLines(primary, translation, next);
             if (!attached)
             {
                 window.AddView(card!, layout!);
@@ -420,10 +442,6 @@ public sealed class LyricsOverlayService : Service
         card = new FrameLayout(this);
         content = new AndroidOverlayCard(this);
         card.AddView(content, -1, -2);
-        handle = new View(this) { ContentDescription = "拖动调整悬浮歌词大小" };
-        var gripParams = new FrameLayout.LayoutParams(Dp(18), Dp(18), GravityFlags.Bottom | GravityFlags.Right);
-        gripParams.SetMargins(0, 0, Dp(6), Dp(6));
-        card.AddView(handle, gripParams);
         layout = new WindowManagerLayoutParams(-2, -2, WindowManagerTypes.ApplicationOverlay,
             WindowManagerFlags.NotFocusable, Format.Translucent)
         {
@@ -432,7 +450,6 @@ public sealed class LyricsOverlayService : Service
         };
         card.Touch += Drag;
         card.Click += (_, _) => ToggleMenu();
-        handle.Touch += Resize;
         card.LayoutChange += (_, args) =>
         {
             if (!attached) return;
@@ -446,6 +463,7 @@ public sealed class LyricsOverlayService : Service
 
     private static bool SameAppearance(AndroidSettings? old, AndroidSettings current) => old is not null &&
         old.OverlayAppearance == current.OverlayAppearance && old.OverlayWidthPercent == current.OverlayWidthPercent &&
+        old.ChineseScript == current.ChineseScript &&
         old.OverlayCenterMode == current.OverlayCenterMode && old.OverlayLocked == current.OverlayLocked &&
         old.OverlayX == current.OverlayX && old.OverlayY == current.OverlayY && old.OverlayYFraction == current.OverlayYFraction &&
         old.LandscapeOverlayWidthPercent == current.LandscapeOverlayWidthPercent &&
@@ -491,14 +509,7 @@ public sealed class LyricsOverlayService : Service
         }
         ClampPosition(viewport);
         var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
-        content.Apply(appearance, runtime.DataRoot, layout.Alpha);
-        var accent = Color.ParseColor(appearance.Accent);
-        var grip = new GradientDrawable();
-        grip.SetCornerRadius(Dp(9));
-        grip.SetColor(Color.Argb(180, accent.R, accent.G, accent.B));
-        grip.SetStroke(Dp(1), Color.ParseColor(appearance.Color));
-        handle.Background = grip;
-        handle.Visibility = settings.OverlayLocked ? ViewStates.Gone : ViewStates.Visible;
+        content.Apply(appearance, runtime.DataRoot, layout.Alpha, settings.ChineseScript);
     }
 
     private void ClampPosition(DisplayViewport viewport)
@@ -825,64 +836,10 @@ public sealed class LyricsOverlayService : Service
         args.Handled = true;
     }
 
-    private void Resize(object? sender, View.TouchEventArgs args)
-    {
-        if (args.Event is not { } touch || runtime.Settings.OverlayLocked) return;
-        switch (touch.ActionMasked)
-        {
-            case MotionEventActions.Down:
-                CloseMenu();
-                resizing = true;
-                startX = touch.RawX;
-                startY = touch.RawY;
-                resizeDraft = runtime.Settings;
-                startFontSize = (float)runtime.EffectiveOverlayAppearance.FontSize;
-                startWidth = runtime.GetEffectiveOverlayWidthPercent(GetDisplayViewport().IsLandscape);
-                break;
-            case MotionEventActions.Move when resizing && touch.PointerCount == 1 && resizeDraft is { } currentDraft:
-                var viewport = GetDisplayViewport();
-                float scale = runtime.Settings.OverlayCenterMode ? 2 : 1;
-                int delta = (int)Math.Round((touch.RawX - startX) * scale * 100 / viewport.SafeWidth);
-                int fontDelta = (int)Math.Round((touch.RawY - startY) / Dp(4));
-                var sized = viewport.IsLandscape
-                    ? currentDraft with { LandscapeOverlayWidthPercent = Math.Clamp(startWidth + delta, 30, 100) }
-                    : currentDraft with { OverlayWidthPercent = Math.Clamp(startWidth + delta, 45, 100) };
-                resizeDraft = sized with
-                {
-                    OverlayAppearance = sized.OverlayAppearance with
-                    {
-                        FontSize = Math.Clamp(startFontSize + fontDelta, 12, 48)
-                    }
-                };
-                handler.RemoveCallbacks(DrawFrame);
-                DrawFrame();
-                break;
-            case MotionEventActions.Up when resizing && resizeDraft is { } draft:
-                resizing = false;
-                resizeDraft = null;
-                runtime.UpdateSettings(s => AndroidAppRuntime.WithOverlayAppearance(
-                    s with
-                    {
-                        OverlayWidthPercent = draft.OverlayWidthPercent,
-                        LandscapeOverlayWidthPercent = draft.LandscapeOverlayWidthPercent
-                    },
-                    s.OverlayAppearance with { FontSize = draft.OverlayAppearance.FontSize }));
-                handle.PerformClick();
-                break;
-            case MotionEventActions.PointerDown or MotionEventActions.Cancel when resizing:
-                resizing = false;
-                resizeDraft = null;
-                Refresh();
-                break;
-        }
-        args.Handled = true;
-    }
-
     private void Detach()
     {
         CloseMenu();
-        dragging = resizing = false;
-        resizeDraft = null;
+        dragging = false;
         applied = null;
         if (!attached) return;
         attached = false;

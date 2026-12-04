@@ -13,8 +13,10 @@ internal sealed class AndroidOverlayCard : LinearLayout
     private readonly TextView primary, translation, next;
     private OverlayAppearance appearance = OverlayThemes.All[0].Appearance;
     private float windowAlpha = 1;
-    private (string Font, string Weight, string Root)? fontKey;
-    private Typeface? typeface;
+    private const int TypefaceCacheLimit = 32;
+    private readonly Dictionary<(string FontId, string Weight, string Root, string LanguageTag), Typeface> typefaces = new();
+    private readonly Dictionary<TextView, string> renderedLines = new();
+    private string dataRoot = "", chineseScript = "original";
 
     public AndroidOverlayCard(Context context) : base(context)
     {
@@ -34,18 +36,19 @@ internal sealed class AndroidOverlayCard : LinearLayout
         return line;
     }
 
-    public void Apply(OverlayAppearance appearance, string dataRoot, float windowAlpha = 1)
+    public void Apply(OverlayAppearance appearance, string dataRoot, float windowAlpha = 1, string chineseScript = "original")
     {
+        if (this.appearance == appearance && this.dataRoot == dataRoot &&
+            this.windowAlpha == windowAlpha && this.chineseScript == chineseScript) return;
+        if (this.appearance.Font != appearance.Font || this.appearance.Weight != appearance.Weight ||
+            this.appearance.FontLanguage != appearance.FontLanguage || this.appearance.LanguageFonts != appearance.LanguageFonts ||
+            this.dataRoot != dataRoot || this.chineseScript != chineseScript) renderedLines.Clear();
         this.appearance = appearance;
+        this.dataRoot = dataRoot;
+        this.chineseScript = chineseScript;
         this.windowAlpha = windowAlpha;
         int padding = Dp((float)appearance.Padding);
         SetPadding(padding, padding, padding, padding);
-        var key = (appearance.Font, appearance.Weight, dataRoot);
-        if (fontKey != key)
-        {
-            typeface = AndroidOverlayFonts.ResolveTypeface(appearance.Font, appearance.Weight, dataRoot);
-            fontKey = key;
-        }
         float size = Math.Clamp((float)appearance.FontSize, 12, 48);
         Style(primary, size, appearance.Color, 1f);
         float nextScale = (float)appearance.NextScale;
@@ -57,7 +60,6 @@ internal sealed class AndroidOverlayCard : LinearLayout
         void Style(TextView view, float font, string color, float alpha)
         {
             view.TextSize = font;
-            view.Typeface = typeface;
             view.Gravity = appearance.Alignment switch
             {
                 "Left" => GravityFlags.Start, "Right" => GravityFlags.End, _ => GravityFlags.CenterHorizontal
@@ -88,8 +90,32 @@ internal sealed class AndroidOverlayCard : LinearLayout
         primary.Animate()?.Alpha(1)?.SetDuration((long)appearance.TransitionMs)?.Start();
     }
 
-    private static void SetLine(TextView view, string text)
+    private void SetLine(TextView view, string text)
     {
+        if (renderedLines.TryGetValue(view, out var previous) && previous == text) return;
+        renderedLines[view] = text;
+        if (text.Length > 0)
+        {
+            string language = view == translation
+                ? AndroidOverlayFonts.DetectChineseLanguage(text, appearance.FontLanguage, chineseScript)
+                : AndroidOverlayFonts.DetectLanguage(text, appearance.FontLanguage);
+            if (view != translation && language is ("zh-Hans" or "zh-Hant") && chineseScript != "original")
+                language = AndroidOverlayFonts.DetectChineseLanguage(text, appearance.FontLanguage, chineseScript);
+
+            string font = AndroidOverlayFonts.EffectiveFontId(appearance, language);
+            var key = (font, appearance.Weight, dataRoot, language);
+            if (!typefaces.TryGetValue(key, out var typeface))
+            {
+                typeface = AndroidOverlayFonts.ResolveTypeface(font, appearance.Weight, dataRoot);
+                if (typefaces.Count >= TypefaceCacheLimit) typefaces.Clear();
+                typefaces.Add(key, typeface);
+            }
+            view.Typeface = typeface;
+            using var locale = global::Java.Util.Locale.ForLanguageTag(language);
+            view.TextLocale = locale!;
+            view.TextDirection = LyricFontLanguages.Get(language).Script is "Arab" or "Hebr"
+                ? TextDirection.Rtl : TextDirection.FirstStrongLtr;
+        }
         if (view.Text != text) view.Text = text;
         var visibility = text.Length == 0 ? ViewStates.Gone : ViewStates.Visible;
         if (view.Visibility != visibility) view.Visibility = visibility;

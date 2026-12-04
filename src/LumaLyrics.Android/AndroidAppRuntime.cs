@@ -26,6 +26,7 @@ public sealed record AndroidSettings
     public string OverlayPreset { get; init; } = "液态玻璃";
     public int OverlayWidthPercent { get; init; } = 92;
     public int OverlayPaddingDp { get; init; } = 12;
+    public int OverlayBlankHideSeconds { get; init; } = 10;
     public bool OverlayTwoLines { get; init; } = true;
     public bool OverlayCenterMode { get; init; } = true;
     public bool ShowChineseTranslation { get; init; }
@@ -153,7 +154,8 @@ public sealed class AndroidAppRuntime
         databasePath = Path.Combine(DataRoot, "lyrics.db");
         AppVersionLabel = GetAppVersionLabel(context);
         Log = new(DataRoot);
-        Settings = AndroidData.Read(settingsPath, new AndroidSettings(), Log);
+        var savedSettings = AndroidData.Read(settingsPath, new AndroidSettings(), Log);
+        Settings = savedSettings with { OverlayBlankHideSeconds = NormalizeBlankHideSeconds(savedSettings.OverlayBlankHideSeconds) };
         Log.VerboseEnabled = Settings.VerboseDiagnostics;
         Log.LogStartup($"Android {AppVersionLabel}", AutomaticLyricsMatcher.PolicyVersion, Settings.VerboseDiagnostics);
         InstallCrashHooks();
@@ -234,7 +236,8 @@ public sealed class AndroidAppRuntime
     private static OverlayAppearance WithTypography(OverlayAppearance defaults, OverlayAppearance current) =>
         defaults with
         {
-            Font = current.Font, FontSize = current.FontSize, Weight = current.Weight, Alignment = current.Alignment,
+            Font = current.Font, FontLanguage = current.FontLanguage, LanguageFonts = current.LanguageFonts,
+            FontSize = current.FontSize, Weight = current.Weight, Alignment = current.Alignment,
             TwoLines = current.TwoLines, Animations = current.Animations, TransitionMs = current.TransitionMs
         };
 
@@ -277,7 +280,41 @@ public sealed class AndroidAppRuntime
         };
     }
 
-    public async Task ImportFontFileAsync(string pathOrUri)
+    public void SetDefaultFontLanguage(string languageTag)
+    {
+        if (LyricFontLanguages.NormalizeTag(languageTag) is not { } language) return;
+        var current = EffectiveOverlayAppearance;
+        if (language == current.FontLanguage) return;
+        string font = current.LanguageFonts.Fonts.GetValueOrDefault(language) ?? "";
+        var choices = current.LanguageFonts.Remove(language);
+        if (LanguageFontPreferences.ValidFamily(current.Font))
+            choices = choices.Set(current.FontLanguage, current.Font);
+        UpdateOverlayAppearance(a => a with { Font = font, FontLanguage = language, LanguageFonts = choices });
+    }
+
+    public void SetFontForLanguage(string languageTag, string fontId)
+    {
+        if (LyricFontLanguages.NormalizeTag(languageTag) is not { } language) return;
+        if (fontId.Length == 0)
+        {
+            RemoveLanguageFont(language);
+            return;
+        }
+        if (!LanguageFontPreferences.ValidFamily(fontId)) return;
+        UpdateOverlayAppearance(a => language == a.FontLanguage
+            ? a with { Font = fontId }
+            : a with { LanguageFonts = a.LanguageFonts.Set(language, fontId) });
+    }
+
+    public void RemoveLanguageFont(string languageTag)
+    {
+        if (LyricFontLanguages.NormalizeTag(languageTag) is not { } language) return;
+        UpdateOverlayAppearance(a => language == a.FontLanguage
+            ? a with { Font = "" }
+            : a with { LanguageFonts = a.LanguageFonts.Remove(language) });
+    }
+
+    public async Task ImportFontFileAsync(string pathOrUri, string? languageTag = null)
     {
         string font = await Task.Run(() => AndroidOverlayFonts.ImportAsync(context, DataRoot, pathOrUri)).ConfigureAwait(false);
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -285,7 +322,7 @@ public sealed class AndroidAppRuntime
         {
             try
             {
-                UpdateOverlayAppearance(a => a with { Font = font });
+                SetFontForLanguage(languageTag ?? EffectiveOverlayAppearance.FontLanguage, font);
                 completion.SetResult();
             }
             catch (Exception e) { completion.SetException(e); }
@@ -296,7 +333,8 @@ public sealed class AndroidAppRuntime
     public void UpdateSettings(Func<AndroidSettings, AndroidSettings> update, bool persist = true)
     {
         var old = Settings;
-        Settings = update(old);
+        var next = update(old);
+        Settings = next with { OverlayBlankHideSeconds = NormalizeBlankHideSeconds(next.OverlayBlankHideSeconds) };
         if (persist) PersistSettings();
         if (old == Settings) return;
         if (old.VerboseDiagnostics != Settings.VerboseDiagnostics)
@@ -309,6 +347,8 @@ public sealed class AndroidAppRuntime
             BeginLookup(keepDisplay: true);
         Notify();
     }
+
+    private static int NormalizeBlankHideSeconds(int seconds) => seconds == 0 ? 0 : Math.Clamp(seconds, 3, 60);
 
     internal void PersistSettings()
     {
@@ -342,6 +382,14 @@ public sealed class AndroidAppRuntime
                 if (result is not null)
                 {
                     LastImportStatus = $"已导入 {result.ImportedLyrics} 首原词、{result.ImportedTranslations} 条译文，跳过 {result.SkippedLyrics} 首原词、{result.SkippedTranslations} 条译文。";
+                    if (result.ImportedFontPreferences is { } synced)
+                    {
+                        LastImportStatus = LastImportStatus.TrimEnd('。') + "，已同步桌面多语言字体。";
+                        UpdateOverlayAppearance(a => a with
+                        {
+                            Font = synced.Font, FontLanguage = synced.FontLanguage, LanguageFonts = synced.LanguageFonts
+                        });
+                    }
                     completion.TrySetResult(result);
                 }
                 else if (failure is OperationCanceledException)

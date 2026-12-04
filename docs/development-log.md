@@ -2,6 +2,24 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-05 · Android v1.3.8 (9)：移除悬浮窗手柄、多语言与译文字体同步、空白间奏阈值及 Weezer 专辑艺人修复
+
+1. `LyricsOverlayService.cs` 移除悬浮窗右下角缩放手柄，保留卡片拖动定位。`MainActivity.cs` 的设置页继续提供主行字号、横竖屏宽度和内边距调节。
+2. `AndroidOverlayFonts.cs`、`AndroidOverlayCard.cs`、`AndroidAppRuntime.cs` 和 `MainActivity.cs` 以桌面的 `(Font, FontLanguage, LanguageFonts)` 模型分别解析原词与译文字体。设置页支持默认语言、默认字体、「中文译文字体（简体中文）」、为支持的语种新增、修改或移除字体，以及双语预览。`DesktopLyricsImport.cs` 从桌面 ZIP 或目录的 `state/settings.json` 或根目录 `settings.json` 读取 `OverlayFont`、`OverlayFontLanguage` 和 `OverlayLanguageFonts`，将有效配置同步到当前悬浮主题。设置文件缺失、无效或超限时仍可合并数据库。
+3. `AndroidOverlayFonts.cs` 扩充了拉丁样式、简繁日韩思源黑体和宋体、阿拉伯文、希伯来文、天城文（印地语）、泰文、孟加拉文及泰米尔文字体。CJK 字体按地区解析系统 TTC 索引，并探测系统及常见厂商字体。选择列表按语言优先排序，继续支持导入 `.ttf` 和 `.otf`。
+4. `AndroidSettings.OverlayBlankHideSeconds` 默认 10 秒。`MainActivity.cs` 提供 5、8、10、15、30 秒及「不隐藏」。阈值内 `LyricsOverlayService.cs` 保留悬浮窗，显示上一句，开头没有歌词时显示「♪」。达到阈值后隐藏，播放中每 250 ms 检查歌词是否恢复。整首已确认纯音乐立即隐藏。
+5. `AppleReleaseCatalog.FindVerifiedAlbumAsync` 根据播放元数据中的汉字或假名及专辑匹配情况，在 `Published` 与 `Localized` 中选择。Weezer《Pacific Daydream》的英文元数据保留 `Weezer`，日文元数据仍可选用 `ウィーザー`。新增 `AppleAlbumCatalogTests` 和 `DesktopLyricsImportTests` 回归用例。
+
+**验证结果**
+
+- Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core 528/528、Infrastructure 1,036/1,036，合计 **1,564 项全部通过**，0 失败、0 跳过。当前环境未提供 `--verify-cmd` 入口。
+- 据用户提供的 Android Studio 模拟器实测记录，`emulator-5554`（API 37）运行 `android-x64` Debug。
+  - 导入含 `state/settings.json` 的桌面备份 ZIP 后，同步了 `Font="cursive"`、`FontLanguage="en"` 和 `LanguageFonts={"zh-Hans":"Noto Serif CJK SC","ja":"Noto Serif CJK JP"}`。
+  - 解锁后的悬浮窗截图确认缩放手柄已移除，同一卡片内英文原词使用 `cursive`，中文译文使用 `Noto Serif CJK SC`。设置页的双语预览、「中文译文字体」「多语言字体配置」及「短暂器乐段隐藏阈值」布局正常。该轮 `logcat` 记录 0 崩溃。
+  - Weezer《Pacific Daydream》的 `Beach Boys` 和 `Feels Like Summer` 均保持 `Artist="Weezer"`，完成动态原词（LRCLIB `#560816`、`#562459`）与网易云社区中文译文（`#505900086`、`#515535626`）双库缓存。
+
+**待确认范围**。ARM64 真机安装、真机连接 Apple Music 在线预缓存 Weezer《Pacific Daydream》全专、厂商中文字体探测，以及长时间跨多段间奏的功耗与切换表现。
+
 ## 2026-12-04 · Android v1.3.7 (8)：外文歌曲社区中文译文对齐与获取修复
 
 - **对齐与过滤（`TranslationAlignment`）**。扩展 `Credits()`，识别行首带冒号的中英文制作、乐器、词曲和版权署名，包括「附加制作」「和声」「低音吉他」「弦乐编写」及 `Drums & Percussion`、`Published by`、`Vocals by`、`Background Vocals by`、`Additional Vocal by`、`Vocal Engineer`、`Vocals Produced by`、`Recorded at`、`Repertoire Owner`。单测确认普通歌词中的冒号保留。

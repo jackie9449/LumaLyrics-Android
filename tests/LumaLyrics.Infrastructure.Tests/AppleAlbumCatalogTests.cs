@@ -30,6 +30,29 @@ public sealed class AppleAlbumCatalogTests
     }
 
     [Fact]
+    public async Task IdenticalAlbumNamesKeepTheArtistLanguageOfThePlayingRecording()
+    {
+        const string japaneseArtist = "ウィーザー";
+        var playing = new Track("Beach Boys", "Weezer", "Pacific Daydream", 231000);
+        var second = playing with { Title = "Feels Like Summer", DurationMs = 195000 };
+        using var catalog = new AppleAlbumCatalog(new CatalogHandler(japaneseAvailable: true)
+        {
+            Published = (playing, second),
+            Localized = (playing with { Artist = japaneseArtist }, second with { Artist = japaneseArtist })
+        });
+
+        var published = await catalog.FindAlbumAsync(playing, default);
+        Assert.NotNull(published);
+        Assert.Equal("Weezer", published.Artist);
+        Assert.Equal([playing, second], published.Tracks);
+
+        var localized = await catalog.FindAlbumAsync(playing with { Artist = japaneseArtist }, default);
+        Assert.NotNull(localized);
+        Assert.Equal(japaneseArtist, localized.Artist);
+        Assert.All(localized.Tracks, song => Assert.Equal(japaneseArtist, song.Artist));
+    }
+
+    [Fact]
     public async Task UsOnlyFallbackRequiresOneAlbumAndOneMatchingRecording()
     {
         using var catalog = new AppleAlbumCatalog(new CatalogHandler());
@@ -48,20 +71,24 @@ public sealed class AppleAlbumCatalogTests
     private sealed class CatalogHandler(bool japaneseAvailable = false, bool multipleAlbums = false,
         bool repeatedRecording = false) : HttpMessageHandler
     {
+        public (Track First, Track Second) Published { get; init; } = (FirstTrack, SecondTrack);
+        public (Track First, Track Second) Localized { get; init; } = (LocalizedFirst, LocalizedSecond);
+
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             var uri = request.RequestUri!;
             bool japanese = uri.Query.Contains("country=jp&", StringComparison.Ordinal);
-            var first = japanese ? LocalizedFirst : FirstTrack;
-            var second = repeatedRecording ? first : japanese ? LocalizedSecond : SecondTrack;
+            var tracks = japanese ? Localized : Published;
+            var first = tracks.First;
+            var second = repeatedRecording ? first : tracks.Second;
             object[] rows = (uri.AbsolutePath, japanese && !japaneseAvailable) switch
             {
                 (_, true) => [],
                 ("/search", false) when multipleAlbums => [Song(AlbumId, first, 1), Song(AlbumId + 1, first, 1)],
                 ("/search", false) => [Song(AlbumId, first, 1)],
                 ("/lookup", false) when uri.Query.Contains($"id={AlbumId}&", StringComparison.Ordinal) =>
-                    [Header(first.Album), Song(AlbumId, second, 2), Song(AlbumId, first, 1)],
+                    [Header(first), Song(AlbumId, second, 2), Song(AlbumId, first, 1)],
                 _ => throw new InvalidOperationException($"Unexpected test request: {uri}")
             };
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
@@ -70,10 +97,10 @@ public sealed class AppleAlbumCatalogTests
             });
         }
 
-        private static object Header(string album) => new
+        private static object Header(Track track) => new
         {
-            wrapperType = "collection", collectionId = AlbumId, artistId = 7300, artistName = Artist,
-            collectionName = album, trackCount = 2
+            wrapperType = "collection", collectionId = AlbumId, artistId = 7300, artistName = track.Artist,
+            collectionName = track.Album, trackCount = 2
         };
 
         private static object Song(long albumId, Track track, int index) => new

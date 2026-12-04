@@ -5,13 +5,19 @@ using Microsoft.Data.Sqlite;
 
 namespace LumaLyrics.Infrastructure;
 
+public sealed record DesktopFontPreferences(string Font, string FontLanguage, LanguageFontPreferences LanguageFonts);
+
 public sealed record DesktopImportResult(int ImportedLyrics, int SkippedLyrics, int ImportedTranslations,
-    int SkippedTranslations, string SourceKind);
+    int SkippedTranslations, string SourceKind)
+{
+    public DesktopFontPreferences? ImportedFontPreferences { get; init; }
+}
 
 public static class DesktopLyricsImport
 {
     private const long MaxEntryBytes = 512L * 1024 * 1024;
     private const long MaxArchiveBytes = 8L * 1024 * 1024 * 1024;
+    private const int MaxSettingsBytes = 1024 * 1024;
 
     public static DesktopImportResult Import(string sourcePath, string targetDataRoot, CancellationToken token = default)
     {
@@ -21,16 +27,18 @@ public static class DesktopLyricsImport
         {
             string kind;
             List<string> sources;
+            string? settingsRoot = null;
             if (Directory.Exists(sourcePath))
             {
                 kind = "directory";
+                settingsRoot = sourcePath;
                 sources = FindDatabases(sourcePath);
             }
             else
             {
                 Span<byte> header = stackalloc byte[16];
                 header.Clear();
-                using (var stream = File.OpenRead(sourcePath))
+                using (var stream = File.Open(sourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
                 {
                     if (stream.ReadAtLeast(header, header.Length, false) < 4)
                         throw new InvalidDataException("桌面文件不完整。");
@@ -48,11 +56,16 @@ public static class DesktopLyricsImport
                     staging = Path.Combine(Path.GetTempPath(), "LumaDesktopImport-" + Guid.NewGuid().ToString("N"));
                     Directory.CreateDirectory(staging);
                     ExtractDatabases(sourcePath, staging, token);
+                    settingsRoot = staging;
                     sources = FindDatabases(staging);
                     if (sources.Count == 0)
                     {
                         var roots = Directory.GetDirectories(staging);
-                        if (roots.Length == 1) sources = FindDatabases(roots[0]);
+                        if (roots.Length == 1)
+                        {
+                            settingsRoot = roots[0];
+                            sources = FindDatabases(roots[0]);
+                        }
                     }
                 }
                 else throw new InvalidDataException("请选择桌面端 ZIP 备份或 SQLite 数据库。");
@@ -112,7 +125,10 @@ public static class DesktopLyricsImport
                     }
                 }
             }
-            return new(importedLyrics, skippedLyrics, importedTranslations, skippedTranslations, kind);
+            return new(importedLyrics, skippedLyrics, importedTranslations, skippedTranslations, kind)
+            {
+                ImportedFontPreferences = settingsRoot is null ? null : ReadFontPreferences(settingsRoot, token)
+            };
         }
         catch (Exception e) when (e is SqliteException or JsonException)
         {
@@ -141,6 +157,39 @@ public static class DesktopLyricsImport
         return result;
     }
 
+    private static DesktopFontPreferences? ReadFontPreferences(string root, CancellationToken token)
+    {
+        foreach (string path in new[] { Path.Combine(root, "state", "settings.json"), Path.Combine(root, "settings.json") })
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                if (!File.Exists(path)) continue;
+                using var stream = File.OpenRead(path);
+                if (stream.Length > MaxSettingsBytes) continue;
+                using var json = JsonDocument.Parse(stream);
+                var settings = json.RootElement;
+                if (settings.ValueKind != JsonValueKind.Object) continue;
+                bool hasFont = settings.TryGetProperty(nameof(AppSettings.OverlayFont), out var family);
+                bool hasLanguage = settings.TryGetProperty(nameof(AppSettings.OverlayFontLanguage), out var language);
+                bool hasFonts = settings.TryGetProperty(nameof(AppSettings.OverlayLanguageFonts), out var fonts);
+                if (!hasFont && !hasLanguage && !hasFonts) continue;
+
+                string font = hasFont ? family.GetString()?.Trim() ?? "" : "";
+                if (font == "Microsoft YaHei UI") font = "";
+                if (font.Length > 0 && !LanguageFontPreferences.ValidFamily(font)) continue;
+                string tag = LyricFontLanguages.NormalizeTag(hasLanguage ? language.GetString() : null) ?? "en";
+                var choices = hasFonts ? fonts.Deserialize<LanguageFontPreferences>() : null;
+                return new(font, tag, (choices ?? new()).Normalize(tag));
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException)
+            {
+                // A missing or malformed optional settings file must not affect database import.
+            }
+        }
+        return null;
+    }
+
     private static (string Path, bool Lyrics, bool Translations) Inspect(string path)
     {
         using var db = PersonalLibrarySnapshot.Open(path);
@@ -162,6 +211,7 @@ public static class DesktopLyricsImport
         using var archive = ZipFile.OpenRead(source);
         string prefix = Path.GetFullPath(staging) + Path.DirectorySeparatorChar;
         var files = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var settingsEntries = new List<(ZipArchiveEntry Entry, string Destination)>();
         long total = 0;
         var buffer = new byte[81920];
         foreach (var entry in archive.Entries)
@@ -177,6 +227,13 @@ public static class DesktopLyricsImport
             string destination = Path.GetFullPath(Path.Combine(staging, name));
             if (!destination.StartsWith(prefix, StringComparison.Ordinal) || !files.Add(destination.TrimEnd(Path.DirectorySeparatorChar)))
                 throw new InvalidDataException("ZIP 路径越界或重复。");
+            bool settings = parts[^1] == "settings.json" && !name.EndsWith('/') &&
+                (parts.Length <= 2 || parts.Length == 3 && parts[1] == "state");
+            if (settings)
+            {
+                if (entry.Length is > 0 and <= MaxSettingsBytes) settingsEntries.Add((entry, destination));
+                continue;
+            }
             if (entry.Length < 0 || entry.Length > MaxEntryBytes || entry.Length > MaxArchiveBytes - total)
                 throw new InvalidDataException("ZIP 超过解压大小上限。");
             total += entry.Length;
@@ -197,6 +254,28 @@ public static class DesktopLyricsImport
                 output.Write(buffer, 0, read);
             }
             if (written != entry.Length) throw new InvalidDataException("ZIP 解压长度不符。");
+        }
+
+        foreach (var (entry, destination) in settingsEntries)
+        {
+            token.ThrowIfCancellationRequested();
+            // A settings-only directory must not change which database root is selected.
+            string directory = Path.GetDirectoryName(destination)!;
+            string root = Path.GetFileName(directory) == "state" ? Path.GetDirectoryName(directory)! : directory;
+            if (!Directory.Exists(root) || FindDatabases(root).Count == 0) continue;
+            try
+            {
+                using var input = entry.Open();
+                byte[] content = new byte[(int)entry.Length];
+                input.ReadExactly(content);
+                if (input.ReadByte() != -1) continue;
+                Directory.CreateDirectory(directory);
+                File.WriteAllBytes(destination, content);
+            }
+            catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException or NotSupportedException)
+            {
+                // The databases are usable even if the optional settings entry cannot be read.
+            }
         }
     }
 }
