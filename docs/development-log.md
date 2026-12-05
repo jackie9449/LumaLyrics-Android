@@ -2,6 +2,19 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-05 · Android v1.3.10 (11)：悬浮歌词与设置间距修复、全语种字体扩充及按语言筛选
+
+- **UI 与悬浮卡片间距修复**：`AndroidOverlayCard` 设置 `CenterVertical`、`SetIncludeFontPadding(false)` 与 API 28+ `FallbackLineSpacing = false`，去除 `思源宋体 · 简体中文` 等 CJK/非拉丁字体的上下多余留白与跨语种回退行高膨胀；`MainActivity` 横排布局统一 `BaselineAligned = false`、加权列使用等高 `MatchParent` 并居中文本，设置页「默认字体」改为通栏按钮并在下方并排放置「导入字体 / 恢复默认」，多语言配置行放宽字体名称列宽权重（`2.4f : 1f`），弹窗列表统一内边距与行间距。
+- **全语种字体扩充与按语言严格筛选**：新增 `AndroidOverlayFontCatalog`（`LumaLyrics.Infrastructure`）与 `AndroidOverlayFontCatalogTests`，为 `LyricFontLanguages.All` 全部 30 个受支持语种均配置至少 3 款（4–16 款）内置非默认字体，包括简繁日韩 `Noto Sans CJK` 纤细/常规/粗黑（`wght` 可变字重 `250/400/850`）与 `Noto Serif CJK`、拉丁/西里尔/希腊多风格体、以及阿拉伯文/希伯来文/天城文/泰文/孟加拉文/泰米尔文的常规/纤细/粗体/UI/衬线变体；`LumaLyrics.Android.csproj` 随包内置仓库既有的 OFL 字体 `NotoSans-Regular.ttf` 与 `NotoSansArabic-Regular.ttf`（含 `OFL-Noto.txt`）于 `assets/Fonts/` 下作为系统缺失回退；`AndroidOverlayFonts.GetAvailableFontsForLanguage` 按当前设置的语种及文字系统筛选，并对花体/等宽/厂商/导入字体做 `Paint.HasGlyph` 字符集覆盖校验，同时保留已有历史选择可见。
+- **验证结果**：
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528**、Infrastructure **1,062/1,062**，合计 **1,590 项全部通过**（0 失败、0 跳过；含 `AndroidOverlayFontCatalogTests` 16 项回归测试）。
+  - Android `emulator-5554`（API 37、`android-x64` Debug）实测与截图核验：
+    - `暖纸留白` + `思源宋体 · 简体中文` 下，2 行/3 行悬浮卡片及设置预览上下边距均衡，默认字体与「导入字体 / 恢复默认」不再错位折行；
+    - 切换 `思源黑体 · 纤细（简体）` 与 `思源黑体 · 粗黑（简体）` 时，预览文本呈现明显不同字重；配置 `Noto Sans`、`Noto Sans Arabic`、`Noto Sans CJK JP` 后 `logcat` 零异常、零资源缺失警告；
+    - 「选择简体中文字体」弹窗仅显示 `系统默认` 与 4 项简体中文变体，不混入英文或其他语种字体；「选择英文字体」仅显示拉丁语系字体。
+  - Android ARM64 Release 安装包构建通过（0 警告、0 错误），输出 `artifacts/LumaLyrics-android-arm64-v1.3.10-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`，`aapt2 dump badging` 核验 `versionCode=11`、`versionName=1.3.10`，内含 `lib/arm64-v8a/` 下 11 个原生库及 `assets/Fonts/` 下 3 个字体与许可文件。
+- **待确认范围**：ARM64 真机安装、小米/OPPO/vivo/华为等国产机型系统目录中厂商字体的实际识别覆盖，以及全部 30 语种在真机混合歌词下的长期视觉抽检。
+
 ## 2026-12-05 · Android v1.3.9 (10)：专辑艺人本地化、双向歌词查询和离线修复
 
 - `AppleReleaseCatalog.FindVerifiedAlbumAsync` 改为按字段核对脚本：即使歌名或专辑名含汉字或假名、或合辑单曲含日文署名，只要正在播放的艺人仍为拉丁文且本地化版本引入了新的中日艺人署名，就保留 `Published` 英文艺人署名；同时允许台湾/香港目录保留拉丁艺人并显示中文标题。`AppleLocalizedRelease.FindDistinctRecording` 改为对照 `SameName` 兼容两端名称。

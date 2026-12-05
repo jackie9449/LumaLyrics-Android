@@ -2,6 +2,7 @@ using Android.Content;
 using Android.Graphics;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
+using System.Collections.Concurrent;
 using System.Text;
 using Path = System.IO.Path;
 
@@ -11,87 +12,54 @@ public static class AndroidOverlayFonts
 {
     public sealed record Option(string Id, string Name);
 
-    public static IReadOnlyList<Option> BuiltIn { get; } = Array.AsReadOnly<Option>(
-    [
-        new("", "系统默认"),
-        new("sans-serif", "无衬线标准"),
-        new("sans-serif-thin", "无衬线极细"),
-        new("sans-serif-light", "无衬线纤细"),
-        new("sans-serif-medium", "无衬线中等"),
-        new("sans-serif-black", "无衬线粗黑"),
-        new("sans-serif-condensed", "窄体无衬线"),
-        new("sans-serif-condensed-light", "窄体纤细"),
-        new("sans-serif-smallcaps", "小型大写"),
-        new("serif", "衬线体"),
-        new("monospace", "等宽体"),
-        new("serif-monospace", "衬线等宽"),
-        new("casual", "手写随性"),
-        new("cursive", "英文花体"),
-        new("Source Sans Pro", "Source Sans Pro"),
-        new("Carrois Gothic SC", "Carrois Gothic SC"),
-        new("Noto Sans", "Noto Sans · 多语无衬线"),
-        new("Noto Serif", "Noto Serif · 多语衬线"),
-        new("Noto Sans CJK SC", "思源黑体 · 简体中文"),
-        new("Noto Serif CJK SC", "思源宋体 · 简体中文"),
-        new("Noto Sans CJK TC", "思源黑体 · 繁体中文"),
-        new("Noto Serif CJK TC", "思源宋体 · 繁体中文"),
-        new("Noto Sans CJK JP", "思源黑体 · 日文"),
-        new("Noto Serif CJK JP", "思源宋体 · 日文"),
-        new("Noto Sans CJK KR", "思源黑体 · 韩文"),
-        new("Noto Serif CJK KR", "思源宋体 · 韩文"),
-        new("Noto Sans Arabic", "Noto Sans Arabic · 阿拉伯文"),
-        new("Noto Naskh Arabic", "Noto Naskh Arabic · 阿拉伯文"),
-        new("Noto Sans Hebrew", "Noto Sans Hebrew · 希伯来文"),
-        new("Noto Serif Hebrew", "Noto Serif Hebrew · 希伯来文"),
-        new("Noto Sans Devanagari", "Noto Sans Devanagari · 印地文"),
-        new("Noto Serif Devanagari", "Noto Serif Devanagari · 印地文"),
-        new("Noto Sans Thai", "Noto Sans Thai · 泰文"),
-        new("Noto Serif Thai", "Noto Serif Thai · 泰文"),
-        new("Noto Sans Bengali", "Noto Sans Bengali · 孟加拉文"),
-        new("Noto Serif Bengali", "Noto Serif Bengali · 孟加拉文"),
-        new("Noto Sans Tamil", "Noto Sans Tamil · 泰米尔文"),
-        new("Noto Serif Tamil", "Noto Serif Tamil · 泰米尔文")
-    ]);
+    public static IReadOnlyList<Option> BuiltIn { get; } =
+        Array.AsReadOnly(AndroidOverlayFontCatalog.BuiltIn.Select(font => new Option(font.Id, font.Name)).ToArray());
 
     private static bool IsFontFile(string path) =>
         Path.GetExtension(path).ToLowerInvariant() is ".ttf" or ".otf";
 
-    private static readonly string[] SystemDirectories = ["/system/fonts", "/product/fonts"];
+    private static readonly string[] SystemDirectories = ["/system/fonts", "/product/fonts", "/system_ext/fonts", "/vendor/fonts"];
     private static readonly string[] VendorPrefixes =
-        ["MiSans", "MiLanPro", "HarmonyOS_Sans", "OPPOSans", "vivoSans", "PingFang", "FangSong", "KaiTi",
-         "STSong", "SourceHanSans", "SourceHanSerif"];
+        ["MiSans", "MiLanPro", "HarmonyOS_Sans", "OPPOSans", "OneSans", "vivoSans", "PingFang", "FangSong", "KaiTi",
+         "STSong", "SourceHanSans", "SourceHanSerif", "SamsungOne", "Hiragino", "Motoya", "BIZUD", "Nanum"];
     private static readonly Lazy<IReadOnlyDictionary<string, string>> VendorFonts = new(ReadVendorFonts);
-    private static readonly HashSet<string> BuiltInIds = BuiltIn.Select(option => option.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<(string Root, string FontId, string LanguageTag), bool> GlyphCoverage = new();
     private static readonly Lazy<HashSet<string>> InstalledFallbacks = new(() => LyricFontLanguages.All
         .Select(language => language.Fallback).Distinct(StringComparer.Ordinal)
-        .Where(id => FindSystemFont(id, 400) is not null).ToHashSet(StringComparer.Ordinal));
-    private static readonly Dictionary<string, string> LanguageSuffixes = new()
-    {
-        ["zh-Hans"] = "CJK SC", ["zh-Hant"] = "CJK TC", ["ja"] = "CJK JP", ["ko"] = "CJK KR",
-        ["ar"] = "Arabic", ["he"] = "Hebrew", ["hi"] = "Devanagari", ["th"] = "Thai", ["bn"] = "Bengali", ["ta"] = "Tamil"
-    };
+        .Where(id => AndroidOverlayFontCatalog.FindBuiltIn(id)?.AssetPath is not null ||
+            FindSystemFont(id, 400) is not null).ToHashSet(StringComparer.Ordinal));
 
     public static IReadOnlyList<Option> GetAvailableFonts(string dataRoot) => GetAvailableFontsForLanguage(dataRoot, null);
 
-    public static IReadOnlyList<Option> GetAvailableFontsForLanguage(string dataRoot, string? languageTag)
+    public static IReadOnlyList<Option> GetAvailableFontsForLanguage(string dataRoot, string? languageTag, string? currentSelectedId = null)
     {
-        string? tag = LyricFontLanguages.NormalizeTag(languageTag);
-        string? suffix = tag is null ? null : LanguageSuffixes.GetValueOrDefault(tag);
-        var imported = FontFiles(Path.Combine(dataRoot, "fonts")).Select(path => Path.GetFileName(path)!).ToArray();
-        var vendors = VendorFonts.Value.Keys.Select(id => new Option(id, id));
-        var options = imported.Select(id => new Option(id, id)).Concat(BuiltIn).Concat(vendors)
-            .DistinctBy(option => option.Id, StringComparer.OrdinalIgnoreCase);
-        if (tag is null) return options.OrderBy(option => !BuiltInIds.Contains(option.Id)).ToArray();
+        var imported = FontFiles(Path.Combine(dataRoot, "fonts")).Select(path => Path.GetFileName(path)!);
+        return AndroidOverlayFontCatalog.FilterForLanguage(languageTag, imported, VendorFonts.Value.Keys,
+            (id, tag) => CoversLanguage(id, tag, dataRoot), currentSelectedId)
+            .Select(font => new Option(font.Id, font.Name)).ToArray();
+    }
 
-        var personalIds = imported.ToHashSet(StringComparer.OrdinalIgnoreCase);
-        return options.OrderBy(option =>
+    private static bool CoversLanguage(string fontId, string languageTag, string dataRoot)
+    {
+        if (string.IsNullOrWhiteSpace(fontId)) return false;
+        var key = (dataRoot, fontId, languageTag);
+        if (GlyphCoverage.TryGetValue(key, out bool cached)) return cached;
+        if (GlyphCoverage.Count >= 2048) GlyphCoverage.Clear();
+        return GlyphCoverage.GetOrAdd(key, static key =>
         {
-            if (suffix is not null && option.Id.EndsWith(" " + suffix, StringComparison.Ordinal)) return 0;
-            if (personalIds.Contains(option.Id)) return 1;
-            if (suffix is null && option.Id is ("Noto Sans" or "Noto Serif" or "sans-serif" or "serif")) return 0;
-            if (tag is ("zh-Hans" or "zh-Hant") && VendorFonts.Value.ContainsKey(option.Id)) return 2;
-            return 3;
-        }).ToArray();
+            var (root, id, tag) = key;
+            try
+            {
+                var spec = AndroidOverlayFontCatalog.FindBuiltIn(id);
+                var face = LoadTypeface(id, spec, spec?.FixedWeight ?? 400, root, allowFamilyFallback: false);
+                if (face is null || face.Equals(Typeface.Default)) return false;
+                using var paint = new Paint();
+                paint.SetTypeface(face);
+                var alphabet = LyricFontLanguages.Get(tag).Alphabet.EnumerateRunes().Distinct().ToArray();
+                return alphabet.Length > 0 && alphabet.Count(rune => paint.HasGlyph(rune.ToString())) * 100 >= alphabet.Length * 85;
+            }
+            catch (Java.Lang.RuntimeException) { return false; }
+        });
     }
 
     private static string[] FontFiles(string directory)
@@ -103,7 +71,19 @@ public static class AndroidOverlayFonts
     private static IReadOnlyDictionary<string, string> ReadVendorFonts()
     {
         var fonts = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        var files = SystemDirectories.SelectMany(FontFiles).Select(path => (Path: path, Id: Path.GetFileNameWithoutExtension(path))).ToArray();
+        IEnumerable<string> paths = SystemDirectories.SelectMany(FontFiles);
+        if (OperatingSystem.IsAndroidVersionAtLeast(29))
+        {
+            try
+            {
+                var registered = global::Android.Graphics.Fonts.SystemFonts.AvailableFonts
+                    .Select(font => font.File?.AbsolutePath).OfType<string>().ToArray();
+                paths = paths.Concat(registered);
+            }
+            catch (Java.Lang.RuntimeException) { }
+        }
+        var files = paths.Distinct(StringComparer.Ordinal)
+            .Select(path => (Path: path, Id: Path.GetFileNameWithoutExtension(path))).ToArray();
         foreach (string prefix in VendorPrefixes)
         {
             int count = 0;
@@ -189,53 +169,87 @@ public static class AndroidOverlayFonts
     public static Typeface ResolveTypeface(string? fontId, string weight, string dataRoot)
     {
         int numericWeight = weight switch { "Medium" => 500, "SemiBold" => 600, "Bold" => 700, _ => 400 };
-        Typeface? face = null;
-        if (!string.IsNullOrWhiteSpace(fontId))
+        var spec = AndroidOverlayFontCatalog.FindBuiltIn(fontId);
+        int effectiveWeight = spec?.FixedWeight ?? numericWeight;
+        var face = string.IsNullOrWhiteSpace(fontId) ? null :
+            LoadTypeface(fontId, spec, effectiveWeight, dataRoot, allowFamilyFallback: true);
+        return Typeface.Create(face ?? Typeface.Default, effectiveWeight, false) ?? Typeface.Default!;
+    }
+
+    private static Typeface? LoadTypeface(string fontId, OverlayFontSpec? spec, int weight, string dataRoot,
+        bool allowFamilyFallback)
+    {
+        string personal = Path.Combine(dataRoot, "fonts", Path.GetFileName(fontId));
+        if (IsFontFile(personal) && File.Exists(personal) && TryCreateFromFile(personal) is { } imported)
+            return imported;
+
+        string id = spec?.Id ?? fontId;
+        int? cjkIndex = CjkIndex(id);
+        bool indicLight = cjkIndex is null && spec?.FixedWeight == 300 && id.EndsWith(" Light", StringComparison.Ordinal);
+        bool boldVariant = spec?.FixedWeight == 700 && id.EndsWith(" Bold", StringComparison.Ordinal);
+        string family = indicLight ? id[..^" Light".Length] : boldVariant ? id[..^" Bold".Length] : id;
+        if (FindSystemFont(family, weight, preferVariable: indicLight) is { } system)
         {
-            string personal = Path.Combine(dataRoot, "fonts", Path.GetFileName(fontId));
-            if (IsFontFile(personal) && File.Exists(personal)) face = TryCreateFromFile(personal);
-            if (face is null && FindSystemFont(fontId, numericWeight) is { } system)
+            if (cjkIndex is not null || indicLight)
             {
-                if (CjkIndex(fontId) is int index)
+                try
                 {
-                    try
-                    {
-                        using var builder = new Typeface.Builder(system);
-                        builder.SetTtcIndex(index);
-                        face = builder.Build();
-                    }
-                    catch (Java.Lang.RuntimeException) { }
+                    using var builder = new Typeface.Builder(system);
+                    if (cjkIndex is int index) builder.SetTtcIndex(index);
+                    if (indicLight || IsSansCjk(id)) builder.SetFontVariationSettings($"'wght' {weight}");
+                    if (builder.Build() is { } built) return built;
                 }
-                face ??= TryCreateFromFile(system);
+                catch (Java.Lang.RuntimeException) { }
             }
-            string family = CjkIndex(fontId) is null ? fontId :
-                fontId.StartsWith("Noto Serif", StringComparison.Ordinal) ? "serif" : "sans-serif";
-            try { face ??= Typeface.Create(family, TypefaceStyle.Normal); }
+            if (TryCreateFromFile(system) is { } fileFont) return fileFont;
+        }
+
+        if (spec?.AssetPath is { } assetPath)
+        {
+            try
+            {
+                if (Typeface.CreateFromAsset(global::Android.App.Application.Context.Assets!, assetPath) is { } asset)
+                    return asset;
+            }
             catch (Java.Lang.RuntimeException) { }
         }
-        return Typeface.Create(face ?? Typeface.Default, numericWeight, false) ?? Typeface.Default!;
+
+        // Unrecognized named families resolve to Android's default. Only real system aliases
+        // may use the named-family path when measuring a font's coverage.
+        if (!allowFamilyFallback && family is not ("monospace" or "serif-monospace" or "casual" or "cursive"))
+            return null;
+        if (cjkIndex is not null) family = IsSansCjk(id) ? "sans-serif" : "serif";
+        else if (fontId.Equals("sans-serif-smallcaps", StringComparison.OrdinalIgnoreCase)) family = "sans-serif-smallcaps";
+        try { return Typeface.Create(family, TypefaceStyle.Normal); }
+        catch (Java.Lang.RuntimeException) { return null; }
     }
+
+    private static bool IsSansCjk(string id) => id.StartsWith("Noto Sans CJK ", StringComparison.Ordinal);
 
     private static int? CjkIndex(string id)
     {
-        if (!id.StartsWith("Noto Sans CJK ", StringComparison.Ordinal) &&
-            !id.StartsWith("Noto Serif CJK ", StringComparison.Ordinal)) return null;
-        return id[^2..] switch { "JP" => 0, "KR" => 1, "SC" => 2, "TC" => 3, _ => null };
+        string region;
+        if (IsSansCjk(id)) region = id["Noto Sans CJK ".Length..];
+        else if (id.StartsWith("Noto Serif CJK ", StringComparison.Ordinal)) region = id["Noto Serif CJK ".Length..];
+        else return null;
+        return region.Split(' ', 2)[0] switch { "JP" => 0, "KR" => 1, "SC" => 2, "TC" => 3, _ => null };
     }
 
-    private static string? FindSystemFont(string id, int weight)
+    private static string? FindSystemFont(string id, int weight, bool preferVariable = false)
     {
         if (CjkIndex(id) is not null)
         {
-            string name = id.StartsWith("Noto Serif", StringComparison.Ordinal) ? "NotoSerifCJK-Regular.ttc" : "NotoSansCJK-Regular.ttc";
+            string name = IsSansCjk(id) ? "NotoSansCJK-Regular.ttc" : "NotoSerifCJK-Regular.ttc";
             return SystemDirectories.Select(directory => Path.Combine(directory, name)).FirstOrDefault(File.Exists);
         }
-        if (VendorFonts.Value.TryGetValue(id, out var vendor)) return vendor;
-        if (!LanguageFontPreferences.ValidFamily(id) || BuiltInIds.Contains(id) && !id.Contains(' ')) return null;
+        var spec = AndroidOverlayFontCatalog.FindBuiltIn(id);
+        if (spec is null && VendorFonts.Value.TryGetValue(id, out var vendor)) return vendor;
+        if (!LanguageFontPreferences.ValidFamily(id) || !id.Contains(' ') && spec is not null) return null;
         string stem = id.Replace(" ", "", StringComparison.Ordinal);
-        string[] suffixes = weight >= 600 ? ["-Bold", "-VF", "-Regular", ""] : ["-Regular", "-VF", ""];
-        foreach (string directory in SystemDirectories)
-            foreach (string suffix in suffixes)
+        string[] suffixes = preferVariable ? ["-VF", "-Regular", ""] :
+            weight >= 600 ? ["-Bold", "-Regular", "-VF", ""] : ["-Regular", "-VF", ""];
+        foreach (string suffix in suffixes)
+            foreach (string directory in SystemDirectories)
                 foreach (string extension in new[] { ".ttf", ".otf" })
                 {
                     string path = Path.Combine(directory, stem + suffix + extension);

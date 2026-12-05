@@ -1364,9 +1364,10 @@ public sealed class MainActivity : Activity
 
         var defaultLanguage = Button(typography, "", () => ChooseFontLanguage(
             "默认歌词语言", LyricFontLanguages.All, Current().FontLanguage, runtime.SetDefaultFontLanguage));
+        var font = Button(typography, "", () => ChooseOverlayFont(Current().FontLanguage));
         var fontRow = Row(typography);
-        var font = Button(fontRow, "", () => ChooseOverlayFont(Current().FontLanguage));
         Button(fontRow, "导入字体", () => ChooseFontFile(Current().FontLanguage));
+        var resetDefaultFont = Button(fontRow, "恢复默认", () => runtime.SetFontForLanguage(Current().FontLanguage, ""));
 
         const string translationLanguage = "zh-Hans";
         Label(typography, "中文译文字体（简体中文）", 15, title: true);
@@ -1399,6 +1400,7 @@ public sealed class MainActivity : Activity
             var current = Current();
             Set(defaultLanguage, $"默认歌词语言 · {LyricFontLanguages.Get(current.FontLanguage).Name}");
             Set(font, $"默认字体 · {FontName(current.Font)}");
+            Enable(resetDefaultFont, current.Font.Length > 0);
             Set(translationFont, FontName(AndroidOverlayFonts.EffectiveFontId(current, translationLanguage)));
             Enable(resetTranslation, current.FontLanguage == translationLanguage
                 ? current.Font.Length > 0 : current.LanguageFonts.Fonts.ContainsKey(translationLanguage));
@@ -1411,7 +1413,7 @@ public sealed class MainActivity : Activity
                 foreach (string tag in tags)
                 {
                     var row = Row(languageRows);
-                    var choose = Button(row, "", () => ChooseOverlayFont(tag), trackTheme: false);
+                    var choose = Button(row, "", () => ChooseOverlayFont(tag), trackTheme: false, weight: 2.4f);
                     var remove = Button(row, "移除", () => runtime.RemoveLanguageFont(tag), trackTheme: false);
                     languageButtons.Add(tag, (choose, remove));
                 }
@@ -1600,14 +1602,14 @@ public sealed class MainActivity : Activity
     private static bool ValidHex(string value) => value.Length == 7 && value[0] == '#' &&
         value.Skip(1).All(char.IsAsciiHexDigit);
 
-    private static string FontName(string id) => AndroidOverlayFonts.BuiltIn.FirstOrDefault(option => option.Id == id)?.Name ?? id;
+    private static string FontName(string id) => AndroidOverlayFontCatalog.FindBuiltIn(id)?.Name ?? id;
 
     private void ChooseOverlayFont(string language, bool adding = false)
     {
         var appearance = runtime.EffectiveOverlayAppearance;
         bool isDefault = appearance.FontLanguage == language;
         string? selected = adding ? null : AndroidOverlayFonts.EffectiveFontId(appearance, language);
-        var options = AndroidOverlayFonts.GetAvailableFontsForLanguage(runtime.DataRoot, language);
+        var options = AndroidOverlayFonts.GetAvailableFontsForLanguage(runtime.DataRoot, language, selected);
         if (!isDefault)
             options = adding ? options.Where(option => option.Id.Length > 0).ToArray() :
                 options.Select(option => option.Id.Length == 0 ? option with { Name = "恢复语言默认字体" } : option).ToArray();
@@ -1638,8 +1640,11 @@ public sealed class MainActivity : Activity
         {
             var item = new Button(this) { Text = option.Name };
             item.SetAllCaps(false);
-            theme.StyleButton(item, selected: selected == option.Id);
-            options.AddView(item, -1, -2);
+            item.SetIncludeFontPadding(false);
+            item.SetMinHeight(Dp(44));
+            theme.StyleButton(item, selected: StringComparer.OrdinalIgnoreCase.Equals(selected, option.Id));
+            item.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
+            options.AddView(item, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(4) });
             item.Click += (_, _) =>
             {
                 dialog.Dismiss();
@@ -1844,7 +1849,7 @@ public sealed class MainActivity : Activity
 
     private LinearLayout Row(LinearLayout parent)
     {
-        var row = new LinearLayout(this) { Orientation = Orientation.Horizontal };
+        var row = new LinearLayout(this) { Orientation = Orientation.Horizontal, BaselineAligned = false };
         parent.AddView(row, -1, -2);
         return row;
     }
@@ -1923,26 +1928,27 @@ public sealed class MainActivity : Activity
         return label;
     }
 
-    private void Weight(LinearLayout parent, View view)
+    private void Weight(LinearLayout parent, View view, float weight = 1f)
     {
-        parent.AddView(view, new LinearLayout.LayoutParams(0, -2, 1)
+        parent.AddView(view, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MatchParent, weight)
         {
             LeftMargin = Dp(2), RightMargin = Dp(2), TopMargin = Dp(3), BottomMargin = Dp(3)
         });
     }
 
     private Button Button(LinearLayout parent, string text, Action? click, bool primary = false, Func<bool>? selected = null,
-        bool trackTheme = true)
+        bool trackTheme = true, float weight = 1f)
     {
-        var button = new Button(this) { Text = text, TextSize = 13 };
+        var button = new Button(this) { Text = text, TextSize = 13, Gravity = GravityFlags.Center };
+        button.SetIncludeFontPadding(false);
         button.SetMinHeight(Dp(44));
         button.SetAllCaps(false);
         button.SetMinimumWidth(0);
         if (trackTheme) Style(() => theme.StyleButton(button, primary, selected?.Invoke()));
         else theme.StyleButton(button, primary, selected?.Invoke());
-        button.SetPadding(Dp(5), Dp(4), Dp(5), Dp(4));
+        button.SetPadding(Dp(8), Dp(6), Dp(8), Dp(6));
         if (click is not null) button.Click += (_, _) => click();
-        if (parent.Orientation == Orientation.Horizontal) Weight(parent, button);
+        if (parent.Orientation == Orientation.Horizontal) Weight(parent, button, weight);
         else parent.AddView(button, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(4) });
         return button;
     }

@@ -21,6 +21,9 @@ internal sealed class AndroidOverlayCard : LinearLayout
     public AndroidOverlayCard(Context context) : base(context)
     {
         Orientation = Orientation.Vertical;
+        SetGravity(GravityFlags.CenterVertical);
+        SetClipChildren(false);
+        SetClipToPadding(false);
         primary = Line();
         translation = Line();
         next = Line();
@@ -31,6 +34,9 @@ internal sealed class AndroidOverlayCard : LinearLayout
     private TextView Line()
     {
         var line = new TextView(Context) { ImportantForAccessibility = ImportantForAccessibility.No };
+        line.SetIncludeFontPadding(false);
+        if (OperatingSystem.IsAndroidVersionAtLeast(28)) line.FallbackLineSpacing = false;
+        line.SetMinHeight(0);
         line.SetMaxLines(3);
         AddView(line, -1, -2);
         return line;
