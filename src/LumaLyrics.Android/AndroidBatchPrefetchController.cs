@@ -71,12 +71,13 @@ public sealed class AndroidBatchPrefetchController
         if (!File.Exists(database)) return;
 
         string message = Progress.Total == 0 ? "已加载本地记录" : Progress.Message;
+        var playing = currentTrack();
+        var played = history.Snapshot();
         _ = Task.Run(() =>
         {
             try
             {
-                using var repo = new LyricsRepository(database, readOnly: true);
-                var saved = repo.GetLibraryProgress(message);
+                var saved = ReadSavedProgress();
                 main.Post(() =>
                 {
                     if (run is null && LibraryRevision == revision) Report(saved);
@@ -91,6 +92,29 @@ public sealed class AndroidBatchPrefetchController
                 });
             }
         });
+
+        LibraryProgress ReadSavedProgress()
+        {
+            using (var repo = new LyricsRepository(database, readOnly: true))
+            {
+                if (!repo.HasPotentialMislocalizedAlbumTracks()) return repo.GetLibraryProgress(message);
+            }
+
+            try
+            {
+                using var writable = new LyricsRepository(database);
+                Track[] knownTracks = playing is null ? [.. played] : [.. played, playing];
+                int repaired = writable.RepairMislocalizedAlbumTracks(knownTracks);
+                if (repaired > 0) log.Info("AndroidBatch", $"Repaired {repaired} mislocalized album track(s).");
+                return writable.GetLibraryProgress(message);
+            }
+            catch (Exception e) when (e is IOException or SqliteException)
+            {
+                log.Warn("AndroidBatch", "Could not repair saved album artists.", e);
+                using var repo = new LyricsRepository(database, readOnly: true);
+                return repo.GetLibraryProgress(message);
+            }
+        }
     }
 
     public Task<(IReadOnlyList<AndroidLibraryTrackRow> Rows, int TotalMatches)> LoadLibraryTracksAsync(

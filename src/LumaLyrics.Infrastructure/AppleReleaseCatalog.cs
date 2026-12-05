@@ -23,10 +23,12 @@ internal sealed record AppleLocalizedRelease(AppleCatalogAlbum Published,AppleCa
             .Where(pair=>CatalogRecordingMatch.MatchesLocal(track,pair.First.Track,pair.Second.Track)).Take(2).ToArray();
         if(matches.Length!=1 || !HasDistinctRecording(matches[0].First.Track))return null;
         var (published,localized)=matches[0];
-        var name=localized.Track;
-        return name.Title.Equals(track.Title,StringComparison.OrdinalIgnoreCase)
-            && name.Artist.Equals(track.Artist,StringComparison.OrdinalIgnoreCase)
-            && name.Album.Equals(track.Album,StringComparison.OrdinalIgnoreCase)?null:(published.Track,name);
+        return MatchesPlaybackNames(published.Track) && MatchesPlaybackNames(localized.Track)
+            ?null:(published.Track,localized.Track);
+
+        bool MatchesPlaybackNames(Track edition)=>CatalogRecordingMatch.SameName(track.Title,edition.Title)
+            && CatalogRecordingMatch.SameName(track.Artist,edition.Artist)
+            && CatalogRecordingMatch.SameName(track.Album,edition.Album);
     }
 }
 
@@ -122,25 +124,42 @@ internal sealed partial class AppleReleaseCatalog : IDisposable
         if (release is not null)
         {
             var (published, localized) = (release.Published, release.Localized);
+            var recording = published.Songs.Zip(localized.Songs)
+                .FirstOrDefault(pair => CatalogRecordingMatch.MatchesLocal(track, pair.First.Track, pair.Second.Track));
+            if (recording.First is null) return published;
+
+            bool nativeArtist = HasNativeText(track.Artist);
+            bool localizedIntroducesNativeArtist =
+                (HasNativeText(localized.Artist) && !HasNativeText(published.Artist)) ||
+                localized.Songs.Zip(published.Songs).Any(pair =>
+                    HasNativeText(pair.First.Track.Artist) && !HasNativeText(pair.Second.Track.Artist));
+            if (!nativeArtist && localizedIntroducesNativeArtist) return published;
+
             bool localizedAlbumMatches = CatalogRecordingMatch.SameName(track.Album, localized.Name);
             bool publishedAlbumMatches = CatalogRecordingMatch.SameName(track.Album, published.Name);
-            if (HasNativeText(track.Title) || HasNativeText(track.Artist) || HasNativeText(track.Album))
+            var publishedSong = recording.First.Track;
+            var localizedSong = recording.Second.Track;
+            int publishedScore = MetadataMatches(publishedAlbumMatches, published.Artist, publishedSong.Artist, publishedSong.Title);
+            int localizedScore = MetadataMatches(localizedAlbumMatches, localized.Artist, localizedSong.Artist, localizedSong.Title);
+            if (!nativeArtist)
             {
-                var recording = published.Songs.Zip(localized.Songs)
-                    .First(pair => CatalogRecordingMatch.MatchesLocal(track, pair.First.Track, pair.Second.Track));
-                bool chooseLocalized = HasNativeText(localized.Name) || HasNativeText(localized.Artist) ||
-                    HasNativeText(recording.Second.Track.Title) || HasNativeText(recording.Second.Track.Artist) ||
-                    MetadataMatches(localizedAlbumMatches, localized.Artist, recording.Second.Track.Title) >
-                    MetadataMatches(publishedAlbumMatches, published.Artist, recording.First.Track.Title);
+                bool nativeTitle = HasNativeText(track.Title), nativeAlbum = HasNativeText(track.Album);
+                if (!nativeTitle && !nativeAlbum)
+                    return localizedAlbumMatches && !publishedAlbumMatches ? localized : published;
+
+                bool chooseLocalized = localizedScore > publishedScore || localizedScore == publishedScore &&
+                    (nativeAlbum && HasNativeText(localized.Name) || nativeTitle && HasNativeText(localizedSong.Title));
                 return chooseLocalized ? localized : published;
             }
 
-            return localizedAlbumMatches && !publishedAlbumMatches &&
-                (!HasNativeText(localized.Artist) || MatchRules.ArtistCreditsCover(localized.Artist, track.Artist, 0))
+            return localizedScore > publishedScore || localizedScore >= publishedScore &&
+                (HasNativeText(localized.Artist) || HasNativeText(localizedSong.Artist) ||
+                    HasNativeText(localized.Name) || HasNativeText(localizedSong.Title))
                 ? localized : published;
 
-            int MetadataMatches(bool albumMatches, string artist, string title) =>
-                (albumMatches ? 1 : 0) + (MatchRules.ArtistCreditsCover(artist, track.Artist, 0) ? 1 : 0) +
+            int MetadataMatches(bool albumMatches, string albumArtist, string songArtist, string title) =>
+                (albumMatches ? 1 : 0) + (MatchRules.ArtistCreditsCover(albumArtist, track.Artist, 0) ||
+                    MatchRules.ArtistCreditsCover(songArtist, track.Artist, 0) ? 1 : 0) +
                 (CatalogRecordingMatch.SameName(track.Title, title) ? 1 : 0);
         }
 

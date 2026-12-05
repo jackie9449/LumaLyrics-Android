@@ -53,6 +53,55 @@ public sealed class AppleAlbumCatalogTests
     }
 
     [Fact]
+    public async Task NativeTitleAndAlbumCannotReplaceALatinPlayingArtist()
+    {
+        var jpFirst = LocalizedFirst with { Artist = "ガーデン・クワイア" };
+        var jpSecond = LocalizedSecond with { Artist = jpFirst.Artist };
+        using var catalog = new AppleAlbumCatalog(new CatalogHandler(japaneseAvailable: true)
+        {
+            Localized = (jpFirst, jpSecond)
+        });
+
+        var album = await catalog.FindAlbumAsync(jpFirst with { Artist = Artist }, default);
+        Assert.NotNull(album);
+        Assert.Equal((AlbumName, Artist), (album.Name, album.Artist));
+        Assert.Equal([FirstTrack, SecondTrack], album.Tracks);
+    }
+
+    [Fact]
+    public async Task TaiwaneseTitlesCanBeSelectedWhenTheLatinArtistIsPreserved()
+    {
+        var twFirst = FirstTrack with { Title = "夜晚之歌", Album = "紙燈籠" };
+        var twSecond = SecondTrack with { Title = "清晨之歌", Album = twFirst.Album };
+        using var catalog = new AppleAlbumCatalog(new CatalogHandler(taiwaneseAvailable: true)
+        {
+            Localized = (twFirst, twSecond)
+        });
+
+        var album = await catalog.FindAlbumAsync(twFirst, default);
+        Assert.NotNull(album);
+        Assert.Equal((twFirst.Album, Artist), (album.Name, album.Artist));
+        Assert.Equal([twFirst, twSecond], album.Tracks);
+    }
+
+    [Fact]
+    public async Task CompilationRejectsAnAliasThatLocalizesAnotherTrackArtist()
+    {
+        var jpFirst = FirstTrack with { Album = AlbumName + " - Single" };
+        var jpSecond = SecondTrack with { Album = jpFirst.Album, Artist = "ガーデン・クワイア" };
+        using var catalog = new AppleAlbumCatalog(new CatalogHandler(japaneseAvailable: true)
+        {
+            Localized = (jpFirst, jpSecond),
+            AlbumArtist = "Various Artists"
+        });
+
+        var album = await catalog.FindAlbumAsync(jpFirst, default);
+        Assert.NotNull(album);
+        Assert.Equal((AlbumName, "Various Artists"), (album.Name, album.Artist));
+        Assert.Equal([FirstTrack, SecondTrack], album.Tracks);
+    }
+
+    [Fact]
     public async Task UsOnlyFallbackRequiresOneAlbumAndOneMatchingRecording()
     {
         using var catalog = new AppleAlbumCatalog(new CatalogHandler());
@@ -69,20 +118,22 @@ public sealed class AppleAlbumCatalogTests
     }
 
     private sealed class CatalogHandler(bool japaneseAvailable = false, bool multipleAlbums = false,
-        bool repeatedRecording = false) : HttpMessageHandler
+        bool repeatedRecording = false, bool taiwaneseAvailable = false) : HttpMessageHandler
     {
         public (Track First, Track Second) Published { get; init; } = (FirstTrack, SecondTrack);
         public (Track First, Track Second) Localized { get; init; } = (LocalizedFirst, LocalizedSecond);
+        public string? AlbumArtist { get; init; }
 
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
         {
             token.ThrowIfCancellationRequested();
             var uri = request.RequestUri!;
             bool japanese = uri.Query.Contains("country=jp&", StringComparison.Ordinal);
-            var tracks = japanese ? Localized : Published;
+            bool taiwanese = uri.Query.Contains("country=tw&", StringComparison.Ordinal);
+            var tracks = japanese || taiwanese ? Localized : Published;
             var first = tracks.First;
             var second = repeatedRecording ? first : tracks.Second;
-            object[] rows = (uri.AbsolutePath, japanese && !japaneseAvailable) switch
+            object[] rows = (uri.AbsolutePath, japanese && !japaneseAvailable || taiwanese && !taiwaneseAvailable) switch
             {
                 (_, true) => [],
                 ("/search", false) when multipleAlbums => [Song(AlbumId, first, 1), Song(AlbumId + 1, first, 1)],
@@ -97,9 +148,9 @@ public sealed class AppleAlbumCatalogTests
             });
         }
 
-        private static object Header(Track track) => new
+        private object Header(Track track) => new
         {
-            wrapperType = "collection", collectionId = AlbumId, artistId = 7300, artistName = track.Artist,
+            wrapperType = "collection", collectionId = AlbumId, artistId = 7300, artistName = AlbumArtist ?? track.Artist,
             collectionName = track.Album, trackCount = 2
         };
 

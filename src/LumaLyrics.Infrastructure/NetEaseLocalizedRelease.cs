@@ -261,8 +261,10 @@ public sealed partial class NetEaseTranslationProvider
     async Task<CatalogAlbum[]?> SearchReleaseNameAsync(AppleLocalizedRelease apple,string name,CancellationToken token)
     {
         var choices=await SearchReleasesAsync(apple,name,token,allowOverLimit:false);
-        return choices is null or {Length:0}
-            ?await SearchReleasesAsync(apple,name+" "+apple.Localized.Artist,token,allowOverLimit:true):choices;
+        if(choices is {Length:>0})return choices;
+        choices=await SearchReleasesAsync(apple,name+" "+apple.Localized.Artist,token,allowOverLimit:true);
+        return (choices is null or {Length:0}) && !CatalogRecordingMatch.SameName(apple.Localized.Artist,apple.Published.Artist)
+            ?await SearchReleasesAsync(apple,name+" "+apple.Published.Artist,token,allowOverLimit:true):choices;
     }
 
     async Task<CatalogAlbum[]?> SearchReleasesAsync(AppleLocalizedRelease apple,string term,CancellationToken token,bool allowOverLimit)

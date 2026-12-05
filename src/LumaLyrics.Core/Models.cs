@@ -75,13 +75,18 @@ public sealed record CatalogRecordingMatch(string ProviderName,long Id,Track Sou
 
     bool ConfirmsLocalizedSource()
     {
-        if(Id<=0 || !PlausibleDuration(PublishedTrack.DurationMs,LocalizedTrack.DurationMs) || SourceTrack.DurationMs is not >0)
+        if(Id<=0 || !PlausibleDuration(PublishedTrack.DurationMs,LocalizedTrack.DurationMs) ||
+            SourceTrack.DurationMs is not >0 || !MatchRules.SameRecordingVersion(PublishedTrack,LocalizedTrack))
             return false;
-        double delta=Math.Abs(SourceTrack.DurationMs.Value-LocalizedTrack.DurationMs!.Value);
-        return delta<=2000 && (MatchRules.AlbumMatches(LocalizedTrack.Album,SourceTrack.Album) || delta<=1000)
-            && MatchRules.SameRecordingVersion(PublishedTrack,LocalizedTrack)
-            && SameName(LocalizedTrack.Title,SourceTrack.Title) && SameName(LocalizedTrack.Artist,SourceTrack.Artist)
-            && MatchRules.SameRecordingVersion(LocalizedTrack,SourceTrack);
+        return MatchesSourceEdition(LocalizedTrack) || MatchesSourceEdition(PublishedTrack);
+
+        bool MatchesSourceEdition(Track edition)
+        {
+            double delta=Math.Abs(SourceTrack.DurationMs.Value-edition.DurationMs!.Value);
+            return delta<=2000 && (MatchRules.AlbumMatches(edition.Album,SourceTrack.Album) || delta<=1000)
+                && SameName(edition.Title,SourceTrack.Title) && SameName(edition.Artist,SourceTrack.Artist)
+                && MatchRules.SameRecordingVersion(edition,SourceTrack);
+        }
     }
 
     public static bool PlausibleDuration(double? first,double? second)

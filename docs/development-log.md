@@ -2,6 +2,19 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-05 · Android v1.3.9 (10)：专辑艺人本地化、双向歌词查询和离线修复
+
+- `AppleReleaseCatalog.FindVerifiedAlbumAsync` 改为按字段核对脚本：即使歌名或专辑名含汉字或假名、或合辑单曲含日文署名，只要正在播放的艺人仍为拉丁文且本地化版本引入了新的中日艺人署名，就保留 `Published` 英文艺人署名；同时允许台湾/香港目录保留拉丁艺人并显示中文标题。`AppleLocalizedRelease.FindDistinctRecording` 改为对照 `SameName` 兼容两端名称。
+- `LrclibProvider.LookupLocalizedAsync` 与 `CatalogRecordingMatch.ConfirmsLocalizedSource` 支持双向目录对照（播放片假名等本地化元数据时亦可向美区发行版反查并核验证据 JSON）。`NetEaseLocalizedRelease.SearchReleaseNameAsync` 在裸专辑名与本地化艺人查询未命中时回退至发行版英文艺人。`NetEaseTranslationProvider.ParseSongs` 修复部分旧专辑接口（如 `api/album/36674153`）返回重复占位 `position` 字段的问题，优先读取正整数 `no` 再回退 `position`。`AutomaticLyricsMatcher.PolicyVersion` 升至 `36`。
+- `LyricsRepository.HasPotentialMislocalizedAlbumTracks` 与 `RepairMislocalizedAlbumTracks` 在 Android 加载批量进度时先做只读检查，仅当本地 `Tracks`、播放历史或当前曲目能佐证唯一拉丁艺人时，修复活动 `android:album:*` 分组中的片假名艺人行：已缓存曲目关联为 `Cached`，未缓存曲目重置为 `Pending` 并清理新旧失败冷却、使 `LibrarySyncState` 失效；保留 `Manual` 状态及无拉丁佐证的原生日本艺人（如 `サカナクション`）。
+- **验证结果**：
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528**、Infrastructure **1,046/1,046**，合计 **1,574 项全部通过**（0 失败、0 跳过；含新增的 10 项混合文字、台湾目录、合集、片假名双向查询、网易云 `no` 优先解析与离线数据库修复回归用例）。
+  - Android `emulator-5554`（API 37）`android-x64` Debug 实测：
+    - Test A（离线旧数据自愈）：注入 4 条 `android:album:1270328038` `ウィーザー` 错配行与 1 条 `サカナクション` 对照行并冷启动后，4 条全部自动校正为 `Weezer`（已缓存的 `Beach Boys` / `Feels Like Summer` 恢复 `Cached/Synced`，`Mexican Fender` / `Happy Hour` 重入 `Pending`，`LookupFailures` 与 `LibrarySyncState` 清理完成），`サカナクション` 未受影响，词库页截图显示 `Weezer · Pacific Daydream`。
+    - Test B（片假名在线双向查询）：以 `Mexican Fender / ウィーザー / Pacific Daydream`（189,817 ms）通过 `ACTION_RUN_BATCH` 在线拉取，经 Apple `#1270328038` 与网易云 `#499384890`（`score=1.000`）命中并缓存动态原词（`LyricsDocuments.Hash` `794B191DC015FED55A3BDFD6B17193E94CBD395E6F9498185F1049FE6678483D`）与社区中文译文（`Found=1`，`Translations.SourceHash` 一致）。
+  - Android ARM64 Release 安装包构建通过（0 警告、0 错误），输出 `artifacts/LumaLyrics-android-arm64-v1.3.9-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`，经 `aapt2 dump badging` 核验 `versionCode=10`、`versionName=1.3.9`，内含 `lib/arm64-v8a/` 下 11 个原生库。
+- **待确认范围**：ARM64 真机安装、真机登录 Apple Music 在线整专预缓存，以及非网易云未覆盖曲目的片假名双向查询长尾样本。
+
 ## 2026-12-05 · Android v1.3.8 (9)：移除悬浮窗手柄、多语言与译文字体同步、空白间奏阈值及 Weezer 专辑艺人修复
 
 1. `LyricsOverlayService.cs` 移除悬浮窗右下角缩放手柄，保留卡片拖动定位。`MainActivity.cs` 的设置页继续提供主行字号、横竖屏宽度和内边距调节。
