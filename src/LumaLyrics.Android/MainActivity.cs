@@ -3,6 +3,7 @@ using Android.App;
 using Android.Content;
 using Android.Content.PM;
 using Android.Graphics;
+using Android.Graphics.Drawables;
 using Android.OS;
 using Android.Views;
 using Android.Widget;
@@ -32,7 +33,7 @@ public sealed class MainActivity : Activity
     private AndroidThemeRenderer theme = null!;
     private LinearLayout root = null!, body = null!;
     private ScrollView scroll = null!;
-    private Action? refresh, tick, batchRefresh, reloadTrackList;
+    private Action? refresh, refreshHeader, tick, batchRefresh, reloadTrackList;
     private CancellationTokenSource? previewCts;
     private CancellationTokenSource? listCts;
     private AlertDialog? manualLyricsDialog;
@@ -47,7 +48,7 @@ public sealed class MainActivity : Activity
     private int page, source, libraryFilter;
     private int overlayEditorTab, previewDesktop;
     private View? overlayEditor;
-    private bool resumed;
+    private bool resumed, renderedLandscape;
     private string desktopPath = "", batchPath = "";
     private string? pendingFontLanguage;
 
@@ -145,7 +146,8 @@ public sealed class MainActivity : Activity
         base.OnConfigurationChanged(newConfig);
         manualLyricsDialog?.Dismiss();
         DismissLogDialogs();
-        if (scroll is not null) positions[page] = scroll.ScrollY;
+        if (renderedLandscape != IsLandscape) Array.Clear(positions);
+        else if (scroll is not null) positions[page] = scroll.ScrollY;
         Render(false);
     }
 
@@ -199,7 +201,7 @@ public sealed class MainActivity : Activity
         pendingCacheRead = reloadCache = null;
         body?.Animate()?.Cancel();
         styles.Clear();
-        refresh = tick = batchRefresh = reloadTrackList = null;
+        refresh = refreshHeader = tick = batchRefresh = reloadTrackList = null;
         overlayEditor = null;
         lastSettings = null;
         theme = new(this, AppThemes.Find(runtime.Settings.UiTheme));
@@ -215,21 +217,42 @@ public sealed class MainActivity : Activity
                 Window!.SetDecorFitsSystemWindows(false);
         }
         else stage.SetFitsSystemWindows(true);
-        bool landscape = IsLandscape;
+        bool landscape = renderedLandscape = IsLandscape;
+        View? headerDivider = null;
         if (landscape)
         {
             var header = Row(root);
             header.SetGravity(GravityFlags.CenterVertical);
             header.SetPadding(Dp(14), Dp(4), Dp(14), Dp(4));
-            Style(() => header.Background = theme.Card(true));
             var appTitle = new TextView(this) { Text = "Luma Lyrics", TextSize = 18 };
             appTitle.SetTextColor(theme.Text);
             theme.StyleTitle(appTitle);
             appTitle.SetSingleLine(true);
             header.AddView(appTitle, new LinearLayout.LayoutParams(-2, -2) { RightMargin = Dp(14) });
             AddTabs(header);
+            contentRoot.SetClipToPadding(false);
+            headerDivider = Divider(root, 0);
         }
-        else Label(root, "Luma Lyrics", 23, title: true).SetPadding(Dp(18), Dp(10), Dp(18), Dp(8));
+        else
+        {
+            var header = Row(root);
+            header.SetGravity(GravityFlags.CenterVertical);
+            header.SetPadding(Dp(18), Dp(8), Dp(14), Dp(page == 0 ? 4 : 6));
+            var title = Label(header, "Luma Lyrics", 23, title: true);
+            title.SetSingleLine(true);
+            title.LayoutParameters = new LinearLayout.LayoutParams(0, -2, 1);
+            var permission = Button(header, "", GrantNextPermission, tone: ButtonTone.Tonal,
+                selected: () => !HasAllPermissions(), wrapInRow: true);
+            permission.TextSize = 11;
+            SetButtonHeight(permission, 40);
+            refreshHeader = () =>
+            {
+                bool ready = HasAllPermissions();
+                Set(permission, ready ? "● 权限就绪" : "需授权限 ›");
+                permission.Clickable = permission.Focusable = !ready;
+                Select(permission, !ready);
+            };
+        }
         var contentScroll = scroll = new ScrollView(this) { FillViewport = true };
         contentScroll.SetClipToPadding(false);
         root.AddView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
@@ -283,6 +306,7 @@ public sealed class MainActivity : Activity
         theme.SetSystemBars(Window!);
         if (OperatingSystem.IsAndroidVersionAtLeast(30)) stage.RequestApplyInsets();
         else stage.Post(ApplyLastInsets);
+        refreshHeader?.Invoke();
         refresh?.Invoke();
         tick?.Invoke();
         lastSettings = runtime.Settings;
@@ -303,6 +327,13 @@ public sealed class MainActivity : Activity
         {
             if (contentRoot.PaddingLeft != safeLeft || contentRoot.PaddingTop != safeTop || contentRoot.PaddingRight != safeRight)
                 contentRoot.SetPadding(safeLeft, safeTop, safeRight, 0);
+            if (headerDivider?.LayoutParameters is LinearLayout.LayoutParams lineParams &&
+                (lineParams.LeftMargin != -safeLeft || lineParams.RightMargin != -safeRight))
+            {
+                lineParams.LeftMargin = -safeLeft;
+                lineParams.RightMargin = -safeRight;
+                headerDivider.LayoutParameters = lineParams;
+            }
             var display = stage.Resources!.DisplayMetrics!;
             int screenWidth = stage.Width > 0 ? stage.Width - stage.PaddingLeft - stage.PaddingRight : display.WidthPixels;
             var metrics = AndroidDockMetrics.Compute(screenWidth, display.Density, safeLeft, safeRight, navBottom, imeBottom,
@@ -339,8 +370,9 @@ public sealed class MainActivity : Activity
                 int index = i;
                 var tab = Button(bar, Pages[i], () => SelectPage(index), trackTheme: false);
                 ((LinearLayout.LayoutParams)tab.LayoutParameters!).Height = ViewGroup.LayoutParams.WrapContent;
-                tab.SetMinHeight(Dp(38));
-                Style(() => theme.StyleButton(tab, selected: page == index, cornerRadius: 22));
+                SetButtonHeight(tab, 38);
+                Style(() => theme.StyleButton(tab, ButtonTone.Tonal, selected: page == index,
+                    cornerRadius: Math.Min(theme.ButtonRadius, 20)));
             }
         }
     }
@@ -433,6 +465,7 @@ public sealed class MainActivity : Activity
             theme.SetArtwork(palette);
             foreach (var apply in styles) apply();
         }
+        refreshHeader?.Invoke();
         refresh?.Invoke();
         tick?.Invoke();
         lastSettings = runtime.Settings;
@@ -450,14 +483,24 @@ public sealed class MainActivity : Activity
         bool landscape = IsLandscape;
         var (left, right) = landscape ? SplitColumns(body, .95f, 1.05f) : (body, body);
         var access = CardIn(left);
-        var permissions = Label(access, "", 13, muted: true);
-        var authorize = Button(access, "授予权限", GrantNextPermission, primary: true);
+        Label(access, "请授予悬浮窗、通知使用权和通知权限", 13, muted: true);
+        var authorize = Button(access, "授予权限", GrantNextPermission);
         var hero = CardIn(left, raised: true);
+        if (!landscape)
+        {
+            access.SetPadding(Dp(13), Dp(8), Dp(13), Dp(8));
+            SetButtonHeight(authorize, 40);
+            hero.SetPadding(Dp(13), Dp(8), Dp(13), Dp(8));
+        }
         var metadata = Row(hero);
         metadata.SetGravity(GravityFlags.CenterVertical);
         var artBox = new FrameLayout(this) { ClipToOutline = true };
-        Style(() => artBox.Background = theme.Shape(theme.Accent, 14));
-        int artSize = Dp(landscape ? 62 : 76);
+        Style(() =>
+        {
+            artBox.Background = theme.Shape(theme.Accent, 14);
+            artBox.Foreground = theme.Shape(Color.Transparent, 14, theme.QuietBorder, Dp(1));
+        });
+        int artSize = Dp(landscape ? 84 : 82);
         metadata.AddView(artBox, artSize, artSize);
         var note = new TextView(this) { Text = "♪", TextSize = 32, Gravity = GravityFlags.Center };
         note.SetTextColor(Color.ParseColor(theme.Theme.AccentText));
@@ -469,19 +512,28 @@ public sealed class MainActivity : Activity
         var details = Column();
         details.SetPadding(Dp(12), 0, 0, 0);
         metadata.AddView(details, new LinearLayout.LayoutParams(0, -2, 1));
-        var title = Label(details, "", 21, title: true);
-        var artist = Label(details, "", 13, muted: true);
+        var title = Label(details, "", 19, title: true);
+        var artist = Label(details, "", 13.5f, muted: true);
         var match = Badge(details);
-        var progress = Progress(hero);
-        var time = Label(hero, "", 12, muted: true);
+        var progress = Progress(hero, 4);
+        var times = Row(hero);
+        var elapsed = Label(times, "", 12, muted: true);
+        elapsed.FontFeatureSettings = "tnum";
+        elapsed.LayoutParameters = new LinearLayout.LayoutParams(0, -2, 1);
+        var total = Label(times, "", 12, muted: true);
+        total.FontFeatureSettings = "tnum";
+        total.Gravity = GravityFlags.End;
+        total.LayoutParameters = new LinearLayout.LayoutParams(0, -2, 1);
         var transport = Row(hero);
-        var previous = Button(transport, "上一首", () => Control("previous"));
-        var play = Button(transport, "播放", () => Control(runtime.Media.Latest?.Status == PlayState.Playing ? "pause" : "play"), primary: true);
-        var next = Button(transport, "下一首", () => Control("next"));
+        string PlaybackAction() => runtime.Media.Latest?.Status == PlayState.Playing ? "pause" : "play";
+        var previous = TransportButton(transport, "上一首", () => "previous", () => Control("previous"));
+        var play = TransportButton(transport, "播放", PlaybackAction, () => Control(PlaybackAction()), primary: true);
+        var next = TransportButton(transport, "下一首", () => "next", () => Control("next"));
 
         var stage = CardIn(right);
-        if (landscape) stage.SetMinimumHeight(Dp(210));
-        stage.SetMinimumHeight(Dp(145));
+        stage.SetMinimumHeight(Dp(landscape ? 210 : 180));
+        int lyricPadding = Dp(landscape ? 20 : 16);
+        stage.SetPadding(Dp(13), lyricPadding, Dp(13), lyricPadding);
         stage.SetGravity(GravityFlags.CenterVertical);
         var line = Label(stage, "", 22);
         line.SetTypeface(null, TypefaceStyle.Bold);
@@ -489,56 +541,51 @@ public sealed class MainActivity : Activity
         Style(() => translation.SetTextColor(theme.Accent));
         var following = Label(stage, "", 15, muted: true);
         foreach (var label in new[] { line, translation, following }) label.Gravity = GravityFlags.Center;
+        Divider(stage, landscape ? 10 : 8);
+        var songOffset = ValueHeading(stage, "本曲偏移", 13, heading: true);
+        var (resetSongOffset, offsetSteps) = OffsetControls(stage, global: false);
         var syncInfo = Label(stage, "", 12, muted: true);
-        syncInfo.Gravity = GravityFlags.Center;
-        syncInfo.SetPadding(0, Dp(10), 0, Dp(2));
-        var syncRow = Row(stage);
-        var earlierLarge = OffsetButton(syncRow, "−0.5s", () => runtime.AdjustSongOffset(-500));
-        var earlierSmall = OffsetButton(syncRow, "−0.1s", () => runtime.AdjustSongOffset(-100));
-        var resetSongOffset = OffsetButton(syncRow, "重置", () => runtime.SetSongOffset(0));
-        var laterSmall = OffsetButton(syncRow, "+0.1s", () => runtime.AdjustSongOffset(100));
-        var laterLarge = OffsetButton(syncRow, "+0.5s", () => runtime.AdjustSongOffset(500));
 
         var quick = CardIn(left);
+        Label(quick, "悬浮控制", 11, muted: true, title: true).AccessibilityHeading = true;
         var first = Row(quick);
-        var service = Button(first, "", ToggleService);
-        var visible = Button(first, "", () => runtime.UpdateSettings(s => s with { OverlayVisible = !s.OverlayVisible }));
-        var locked = Button(first, "", () => runtime.UpdateSettings(s => s with { OverlayLocked = !s.OverlayLocked }));
+        var service = Button(first, "", ToggleService, selected: () => runtime.OverlayRunning);
+        var visible = Button(first, "", () => runtime.UpdateSettings(s => s with { OverlayVisible = !s.OverlayVisible }),
+            selected: () => runtime.Settings.OverlayVisible);
+        var locked = Button(first, "", () => runtime.UpdateSettings(s => s with { OverlayLocked = !s.OverlayLocked }),
+            selected: () => runtime.Settings.OverlayLocked);
+        Divider(quick, landscape ? 5 : 4);
+        Label(quick, "歌词显示", 11, muted: true, title: true).AccessibilityHeading = true;
         var second = Row(quick);
-        var center = Button(second, "", () => runtime.UpdateSettings(s => s with { OverlayCenterMode = !s.OverlayCenterMode }),
+        var center = Button(second, "居中对齐", () => runtime.UpdateSettings(s => s with { OverlayCenterMode = !s.OverlayCenterMode }),
             selected: () => runtime.Settings.OverlayCenterMode);
-        var translated = Button(second, "", () => runtime.UpdateSettings(s => s with { ShowChineseTranslation = !s.ShowChineseTranslation }),
+        var translated = Button(second, "中文译文", () => runtime.UpdateSettings(s => s with { ShowChineseTranslation = !s.ShowChineseTranslation }),
             selected: () => runtime.Settings.ShowChineseTranslation);
+        var scripts = SegmentTrack(quick);
+        string[] ids = ["original", "simplified", "traditional"], names = ["原文", "简体", "繁體"];
+        var scriptButtons = ids.Select((id, i) => SegmentButton(scripts, names[i], () => runtime.UpdateSettings(s => s with { ChineseScript = id }),
+            selected: () => runtime.Settings.ChineseScript == id)).ToArray();
+        Divider(quick, landscape ? 5 : 4);
+        Label(quick, "常用工具", 11, muted: true, title: true).AccessibilityHeading = true;
         var manualRow = Row(quick);
         var manualSearch = Button(manualRow, "手动搜词", () =>
         {
             if (runtime.CurrentTrack is { } current) OpenManualLyricsDialog(current);
         });
         var prefetchAlbum = Button(manualRow, "预缓存本专辑", StartAlbumPrefetch);
-        var scripts = Row(quick);
-        string[] ids = ["original", "simplified", "traditional"], names = ["原文", "简体", "繁體"];
-        var scriptButtons = ids.Select((id, i) => Button(scripts, names[i], () => runtime.UpdateSettings(s => s with { ChineseScript = id }),
-            selected: () => runtime.Settings.ChineseScript == id)).ToArray();
-
         refresh = () =>
         {
-            var accessState = Permissions();
-            bool ready = accessState.Overlay && accessState.Listener && accessState.Notifications;
-            Show(access, !landscape || !ready);
-            Set(permissions, ready ? "权限已就绪" : "请授予悬浮窗、通知使用权和通知权限");
-            Show(authorize, !ready);
+            Show(access, !HasAllPermissions());
             var s = runtime.Settings;
             bool canAdjustSongOffset = runtime.CanAdjustSongOffset;
             string globalOffset = Math.Abs(runtime.GlobalOffsetMs) >= 1
                 ? $"全局 {AndroidAppRuntime.FormatOffsetSeconds(runtime.GlobalOffsetMs)}" : "";
+            Set(songOffset, AndroidAppRuntime.FormatCompactOffsetSeconds(runtime.SongOffsetMs));
             Set(syncInfo, canAdjustSongOffset
-                ? $"本曲偏移 {AndroidAppRuntime.FormatOffsetSeconds(runtime.SongOffsetMs)}" +
-                    (globalOffset.Length > 0 ? $" · {globalOffset}" : "（负值提前 · 正值延后）")
+                ? (globalOffset.Length > 0 ? globalOffset : "负值提前 · 正值延后")
                 : "当前曲目暂不支持同步调整" + (globalOffset.Length > 0 ? $"（{globalOffset}）" : ""));
-            Enable(earlierLarge, canAdjustSongOffset);
-            Enable(earlierSmall, canAdjustSongOffset);
-            Enable(laterSmall, canAdjustSongOffset);
-            Enable(laterLarge, canAdjustSongOffset);
+            foreach (var step in offsetSteps) Enable(step, canAdjustSongOffset);
+            Select(resetSongOffset, canAdjustSongOffset && Math.Abs(runtime.SongOffsetMs) >= 1, ButtonTone.Segment);
             Enable(resetSongOffset, canAdjustSongOffset && Math.Abs(runtime.SongOffsetMs) >= 1);
             var media = runtime.Media.Latest;
             var track = media?.Track;
@@ -557,16 +604,24 @@ public sealed class MainActivity : Activity
             Enable(next, media?.CanNext == true);
             Enable(manualSearch, track is not null);
             RefreshAlbumButton();
-            Set(play, media?.Status == PlayState.Playing ? "暂停" : "播放");
+            string playLabel = media?.Status == PlayState.Playing ? "暂停" : "播放";
+            if (play.ContentDescription != playLabel)
+            {
+                play.ContentDescription = playLabel;
+                SetTransportIcon(play, PlaybackAction(), primary: true);
+            }
             Set(service, runtime.OverlayRunning ? "停止悬浮" : "启动悬浮");
             Set(visible, s.OverlayVisible ? "隐藏悬浮" : "显示悬浮");
             Set(locked, s.OverlayLocked ? "解锁" : "锁定");
-            Set(center, s.OverlayCenterMode ? "居中已开启" : "自由位置");
-            Set(translated, s.ShowChineseTranslation ? "中文译文已开启" : "开启中文译文");
+            Select(service, runtime.OverlayRunning);
+            Select(visible, s.OverlayVisible);
+            Select(locked, s.OverlayLocked);
             Select(center, s.OverlayCenterMode);
             Select(translated, s.ShowChineseTranslation);
+            center.ContentDescription = s.OverlayCenterMode ? "居中已开启" : "自由位置";
+            translated.ContentDescription = s.ShowChineseTranslation ? "中文译文已开启" : "开启中文译文";
             Show(scripts, runtime.HasChineseOriginal || s.ShowChineseTranslation);
-            for (int i = 0; i < ids.Length; i++) Select(scriptButtons[i], s.ChineseScript == ids[i]);
+            for (int i = 0; i < ids.Length; i++) Select(scriptButtons[i], s.ChineseScript == ids[i], ButtonTone.Segment);
         };
         batchRefresh = RefreshAlbumButton;
 
@@ -579,7 +634,8 @@ public sealed class MainActivity : Activity
             var duration = frame.CurrentTrack?.DurationMs;
             progress.Progress = duration is > 0 && frame.PositionMs is double position
                 ? (int)Math.Clamp(position * 1000 / duration.Value, 0, 1000) : 0;
-            Set(time, $"{Time(frame.PositionMs)}  /  {Time(duration)}");
+            Set(elapsed, Time(frame.PositionMs));
+            Set(total, Time(duration));
             Line(line, frame.Instrumental ? "" : frame.PrimaryLine.Length == 0 ? frame.StatusText : frame.PrimaryLine);
             Line(translation, frame.TranslationLine);
             Line(following, frame.NextLine);
@@ -613,6 +669,9 @@ public sealed class MainActivity : Activity
                 source = index;
                 UpdateSource();
             }, selected: () => source == index);
+            SetButtonHeight(buttons[i], 36);
+            buttons[i].SetPadding(Dp(4), Dp(4), Dp(4), Dp(4));
+            buttons[i].TextSize = 12;
         }
         batch.AddView(files, -1, -2);
         path = Input(files, "", batchPath, value =>
@@ -626,28 +685,33 @@ public sealed class MainActivity : Activity
         var translationToggle = Toggle(batch, "同时缓存社区中文译文", s => s.BatchPrefetchTranslations,
             (s, v) => s with { BatchPrefetchTranslations = v });
         Label(batch, "单次获取上限", 13, muted: true);
-        var limits = Row(batch);
+        var limits = SegmentTrack(batch);
         int[] caps = [0, 50, 150];
-        var capButtons = caps.Select(cap => Button(limits, cap == 0 ? "不限" : $"{cap} 首",
+        var capButtons = caps.Select(cap => SegmentButton(limits, cap == 0 ? "不限" : $"{cap} 首",
             () => runtime.UpdateSettings(s => s with { BatchMaxPerRun = cap }),
             selected: () => runtime.Settings.BatchMaxPerRun == cap)).ToArray();
         var actions = Row(batch);
         var start = Button(actions, "开始获取", StartBatch, primary: true);
         var pause = Button(actions, "暂停", runtime.Batch.Pause);
-        var resetRetries = Button(batch, "清除失败冷却", () => _ = runtime.Batch.ResetRetriesAsync());
+        var resetRetries = Button(batch, "清除失败冷却", () => _ = runtime.Batch.ResetRetriesAsync(), tone: ButtonTone.Ghost);
         var progress = Progress(batch);
         var countsTop = Row(batch);
         var countsBottom = Row(batch);
-        var counters = Enumerable.Range(0, 6).Select(i => Badge(i < 3 ? countsTop : countsBottom)).ToArray();
+        string[] countLabels = ["总计", "动态", "纯音乐", "待处理", "待补齐", "重试"];
+        var counters = countLabels.Select((name, i) => StatTile(i < 3 ? countsTop : countsBottom, name)).ToArray();
         var status = Label(batch, "", 13, muted: true);
 
         var detailCard = CardIn(right, "曲目明细与补齐");
-        var filters = Row(detailCard);
+        var filters = SegmentTrack(detailCard);
         bool listScrollToTop = false;
         var listSummary = Label(detailCard, "", 12, muted: true);
-        var listScroll = new DetailScrollView(this);
+        var emptyState = Label(detailCard, "", 13, muted: true);
+        emptyState.Gravity = GravityFlags.Center;
+        emptyState.SetMinHeight(Dp(64));
+        Show(emptyState, false);
+        var listScroll = new MaxHeightDetailScrollView(this, Dp(260));
         var listBody = Column();
-        detailCard.AddView(listScroll, -1, Dp(260));
+        detailCard.AddView(listScroll, -1, -2);
         listScroll.AddView(listBody, -1, -2);
         var rowStyles = new List<Action>();
         Style(() => { foreach (var apply in rowStyles) apply(); });
@@ -663,7 +727,7 @@ public sealed class MainActivity : Activity
         for (int i = 0; i < filterNames.Length; i++)
         {
             int index = i;
-            filterButtons[i] = CompactButton(filters, filterNames[i], () =>
+            filterButtons[i] = SegmentButton(filters, filterNames[i], () =>
             {
                 libraryFilter = index;
                 UpdateFilterButtons();
@@ -671,14 +735,15 @@ public sealed class MainActivity : Activity
                 rowStyles.Clear();
                 listBody.RemoveAllViews();
                 RefreshTrackList();
-            }, selected: () => libraryFilter == index);
+            }, selected: () => libraryFilter == index, compact: true);
         }
         reloadTrackList = RefreshTrackList;
 
         var cache = CardIn(left, "本地缓存与日志");
         var summary = Label(cache, "", 14);
-        var logScroll = new ScrollView(this) { NestedScrollingEnabled = true };
-        cache.AddView(logScroll, -1, Dp(145));
+        var logScroll = new ScrollView(this) { NestedScrollingEnabled = true, ClipToOutline = true };
+        ConfigureLogScroll(logScroll, trackTheme: true);
+        cache.AddView(logScroll, new LinearLayout.LayoutParams(-1, Dp(148)) { TopMargin = Dp(4), BottomMargin = Dp(4) });
         var logBody = Column();
         logScroll.AddView(logBody, -1, -2);
         var logs = cacheLogs = Label(logBody, "", 12, muted: true);
@@ -719,9 +784,8 @@ public sealed class MainActivity : Activity
             Enable(pause, running);
             Enable(resetRetries, !running && (p.Unavailable > 0 || p.Errors > 0));
             progress.Progress = p.Total == 0 ? 0 : (int)(1000L * (p.Total - p.Pending) / p.Total);
-            string[] values = [$"总计 {p.Total}", $"动态 {p.Synced}", $"纯音乐 {p.Instrumental}",
-                $"待处理 {p.Pending}", $"待补齐 {p.Unavailable}", $"重试 {p.Errors}"];
-            for (int i = 0; i < values.Length; i++) Set(counters[i], values[i]);
+            int[] values = [p.Total, p.Synced, p.Instrumental, p.Pending, p.Unavailable, p.Errors];
+            for (int i = 0; i < values.Length; i++) Set(counters[i], values[i].ToString());
             Set(status, p.Manual > 0 ? $"{p.Message}（含手动保留 {p.Manual} 首）" : p.Message);
             RefreshCaps();
             RefreshSourcePreview();
@@ -733,7 +797,7 @@ public sealed class MainActivity : Activity
 
         void UpdateFilterButtons()
         {
-            for (int i = 0; i < filterButtons.Length; i++) Select(filterButtons[i], i == libraryFilter);
+            for (int i = 0; i < filterButtons.Length; i++) Select(filterButtons[i], i == libraryFilter, ButtonTone.Segment);
         }
 
         async void RefreshTrackList()
@@ -744,7 +808,12 @@ public sealed class MainActivity : Activity
             var request = listCts = new();
             var token = request.Token;
             string filter = LibraryFilterKeys[libraryFilter];
-            if (listScrollToTop || string.IsNullOrEmpty(listSummary.Text)) Set(listSummary, "正在读取曲目…");
+            if (listScrollToTop || string.IsNullOrEmpty(listSummary.Text))
+            {
+                Show(listSummary, true);
+                Show(emptyState, false);
+                Set(listSummary, "正在读取曲目…");
+            }
             try
             {
                 await Task.Delay(120, token);
@@ -752,9 +821,13 @@ public sealed class MainActivity : Activity
                 if (!resumed || IsDestroyed || listCts != request) return;
                 rowStyles.Clear();
                 listBody.RemoveAllViews();
-                if (rows.Count == 0)
+                bool hasRows = rows.Count > 0;
+                Show(emptyState, !hasRows);
+                Show(listScroll, hasRows);
+                Show(listSummary, hasRows);
+                if (!hasRows)
                 {
-                    Set(listSummary, runtime.Batch.Progress.Total == 0 ? "请先运行批量获取" : "当前筛选暂无曲目");
+                    Set(emptyState, runtime.Batch.Progress.Total == 0 ? "请先运行批量获取" : "当前筛选暂无曲目");
                 }
                 else
                 {
@@ -777,8 +850,8 @@ public sealed class MainActivity : Activity
             var card = DetailFrame(listBody);
             Label(card, row.Track.Title, 14).SetTypeface(null, TypefaceStyle.Bold);
             var metadata = new[] { StatusLabel(row), row.Track.Artist, row.Track.Album };
-            Label(card, string.Join(" · ", metadata.Where(s => s.Length > 0)), 12, muted: true);
-            if (!string.IsNullOrWhiteSpace(row.Detail)) Label(card, row.Detail, 11, muted: true);
+            Label(card, string.Join(" · ", metadata.Where(s => s.Length > 0)), 13, muted: true);
+            if (!string.IsNullOrWhiteSpace(row.Detail)) Label(card, row.Detail, 12, muted: true);
             var edit = Row(card);
             var search = CompactButton(edit, "手动搜词", () => OpenManualLyricsDialog(row.Track, row.Manual), trackTheme: false);
             Button action = null!;
@@ -799,12 +872,14 @@ public sealed class MainActivity : Activity
                     Enable(search, true);
                 }
             }, trackTheme: false);
-            rowStyles.Add(() =>
+            void ApplyStyle()
             {
-                card.Background = theme.Card(false);
-                theme.StyleButton(search);
-                theme.StyleButton(action);
-            });
+                card.Background = theme.Shape(theme.DetailSurface, theme.InputCorner);
+                theme.StyleButton(search, ButtonTone.Ghost);
+                theme.StyleButton(action, ButtonTone.Ghost);
+            }
+            rowStyles.Add(ApplyStyle);
+            ApplyStyle();
         }
 
         void UpdateSource()
@@ -818,7 +893,7 @@ public sealed class MainActivity : Activity
 
         void RefreshCaps()
         {
-            for (int i = 0; i < caps.Length; i++) Select(capButtons[i], runtime.Settings.BatchMaxPerRun == caps[i]);
+            for (int i = 0; i < caps.Length; i++) Select(capButtons[i], runtime.Settings.BatchMaxPerRun == caps[i], ButtonTone.Segment);
         }
 
         async void RefreshSourcePreview()
@@ -934,23 +1009,23 @@ public sealed class MainActivity : Activity
     {
         manualLyricsDialog?.Dismiss();
         var content = Column();
-        content.Background = theme.Card(true);
-        content.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+        content.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
         content.FocusableInTouchMode = true;
         Label(content, "手动搜词", 18, title: true).AccessibilityHeading = true;
         Label(content, $"{target.Title} · {target.Artist}", 12, muted: true);
         var titleInput = Input(content, "歌名", target.Title, trackTheme: false);
         var artistInput = Input(content, "歌手 / 关键词", target.Artist, trackTheme: false);
         var actions = Row(content);
-        var search = Button(actions, "搜索", null, primary: true, trackTheme: false);
+        var search = Button(actions, "搜索", null, tone: ButtonTone.Tonal, trackTheme: false);
         var instrumental = Button(actions, "标记纯音乐", null, trackTheme: false);
         var restore = (isManual ?? IsCurrentTrackManualMatch(target))
             ? Button(actions, "恢复自动", null, trackTheme: false) : null;
         var searchStatus = Label(content, "", 12, muted: true);
         var candidates = Column();
-        var candidateScroll = new DetailScrollView(this);
-        content.AddView(candidateScroll, -1, Math.Min(Dp(300), Resources!.DisplayMetrics!.HeightPixels / 2));
+        var candidateScroll = new MaxHeightDetailScrollView(this, Math.Min(Dp(300), Resources!.DisplayMetrics!.HeightPixels / 2));
+        content.AddView(candidateScroll, ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
         candidateScroll.AddView(candidates, -1, -2);
+        Show(candidateScroll, false);
         var dialogScroll = new ScrollView(this) { FillViewport = true };
         dialogScroll.AddView(content, -1, -2);
         using var builder = new AlertDialog.Builder(this);
@@ -968,8 +1043,7 @@ public sealed class MainActivity : Activity
             if (manualLyricsDialog == dialog) manualLyricsDialog = null;
             dialog.Dispose();
         };
-        dialog.Window?.SetSoftInputMode(SoftInput.StateAlwaysHidden | SoftInput.AdjustResize);
-        dialog.Show();
+        ShowDialog(dialog, hasInput: true);
         content.RequestFocus();
         _ = RunSearch(titleInput.Text, artistInput.Text);
 
@@ -977,6 +1051,7 @@ public sealed class MainActivity : Activity
         {
             if (saving || dismissed) return;
             CancelSearch();
+            Show(candidateScroll, false);
             candidates.RemoveAllViews();
             if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(artist))
             {
@@ -996,6 +1071,7 @@ public sealed class MainActivity : Activity
                 string unavailable = string.Join(" · ", result.UnavailableSources);
                 Set(searchStatus, unavailable.Length == 0 ? count : $"{count}\n{unavailable}");
                 foreach (var candidate in result) AddCandidate(candidate);
+                Show(candidateScroll, result.Count > 0);
                 candidateScroll.ScrollTo(0, 0);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -1025,9 +1101,8 @@ public sealed class MainActivity : Activity
             string preview = string.Join("\n", candidate.Content.Split('\n')
                 .Select(line => System.Text.RegularExpressions.Regex.Replace(line, @"^\s*(?:\[\d+:\d{2}(?:[.:]\d+)?\]\s*)+", "").Trim())
                 .Where(line => line.Length > 0).Take(2));
-            if (preview.Length > 0) Label(card, preview, 12, muted: true);
-            using var attributes = ObtainStyledAttributes([global::Android.Resource.Attribute.SelectableItemBackground]);
-            card.Foreground = attributes.GetDrawable(0);
+            if (preview.Length > 0) Label(card, preview, 13);
+            card.Background = theme.RowBackground();
             card.Focusable = true;
             card.ContentDescription = $"锁定歌词 · {heading} · {badge}\n{preview}";
             card.Click += (_, _) => _ = Save(() => runtime.ApplyManualCandidateAsync(target, candidate), "已手动锁定歌词");
@@ -1124,21 +1199,20 @@ public sealed class MainActivity : Activity
     {
         if (clearLogsDialog?.IsShowing == true) return;
         var content = Column();
-        content.Background = theme.Card(true);
-        content.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+        content.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
         Label(content, "清空日志", 18, title: true).AccessibilityHeading = true;
         Label(content, "确定清空所有本地应用日志和崩溃记录吗？", 14);
         using var builder = new AlertDialog.Builder(this);
         var dialog = clearLogsDialog = builder.SetView(content)!.Create()!;
         var actions = Row(content);
         Button(actions, "取消", dialog.Dismiss, trackTheme: false);
-        Button(actions, "清空", Clear, primary: true, trackTheme: false);
+        Button(actions, "清空", Clear, tone: ButtonTone.Tonal, trackTheme: false);
         dialog.DismissEvent += (_, _) =>
         {
             if (clearLogsDialog == dialog) clearLogsDialog = null;
             dialog.Dispose();
         };
-        dialog.Show();
+        ShowDialog(dialog);
 
         async void Clear()
         {
@@ -1158,8 +1232,7 @@ public sealed class MainActivity : Activity
         if (IsFinishing || IsDestroyed || logViewerDialog?.IsShowing == true) return;
         logViewerDialog?.Dismiss();
         var content = Column();
-        content.Background = theme.Card(true);
-        content.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+        content.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
         content.FocusableInTouchMode = true;
         Label(content, "诊断与日志", 18, title: true).AccessibilityHeading = true;
         var status = Label(content, "正在读取日志…", 12, muted: true);
@@ -1196,6 +1269,7 @@ public sealed class MainActivity : Activity
 
         var keywordInput = Input(content, "筛选关键词或模块", keyword, trackTheme: false);
         var outputScroll = new DetailScrollView(this);
+        ConfigureLogScroll(outputScroll);
         int outputHeight = IsLandscape
             ? Math.Max(Dp(110), Math.Min(Dp(155), Resources!.DisplayMetrics!.HeightPixels * 24 / 100))
             : Math.Min(Dp(320), Resources!.DisplayMetrics!.HeightPixels * 45 / 100);
@@ -1222,15 +1296,15 @@ public sealed class MainActivity : Activity
         };
 
         var actions = Row(content);
-        CompactButton(actions, "复制摘要", CopyDiagnosticSummary, trackTheme: false);
-        CompactButton(actions, "导出日志", StartExportDiagnostics, trackTheme: false);
+        CompactButton(actions, "复制摘要", CopyDiagnosticSummary, trackTheme: false, tone: ButtonTone.Neutral);
+        CompactButton(actions, "导出日志", StartExportDiagnostics, trackTheme: false, tone: ButtonTone.Neutral);
         var remainingActions = IsLandscape ? actions : Row(content);
         CompactButton(remainingActions, "清空日志", () => ConfirmClearLogs(() =>
         {
             selectedFile = null;
             Reload();
-        }), trackTheme: false);
-        CompactButton(remainingActions, "关闭", dialog.Dismiss, trackTheme: false);
+        }), trackTheme: false, tone: ButtonTone.Ghost);
+        CompactButton(remainingActions, "关闭", dialog.Dismiss, trackTheme: false, tone: ButtonTone.Tonal);
 
         dialog.DismissEvent += (_, _) =>
         {
@@ -1242,8 +1316,7 @@ public sealed class MainActivity : Activity
             }
             dialog.Dispose();
         };
-        dialog.Window?.SetSoftInputMode(SoftInput.StateAlwaysHidden | SoftInput.AdjustResize);
-        dialog.Show();
+        ShowDialog(dialog, hasInput: true);
         content.RequestFocus();
         Reload();
 
@@ -1259,8 +1332,7 @@ public sealed class MainActivity : Activity
         {
             if (files.Count == 0 || logFileDialog?.IsShowing == true) return;
             var pickerContent = Column();
-            pickerContent.Background = theme.Card(true);
-            pickerContent.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+            pickerContent.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
             Label(pickerContent, "选择日志文件", 18, title: true).AccessibilityHeading = true;
             var pickerScroll = new ScrollView(this);
             var options = Column();
@@ -1284,7 +1356,7 @@ public sealed class MainActivity : Activity
                 if (logFileDialog == picker) logFileDialog = null;
                 picker.Dispose();
             };
-            picker.Show();
+            ShowDialog(picker);
         }
 
         async void Reload(bool debounce = false, bool keepScroll = false)
@@ -1319,7 +1391,8 @@ public sealed class MainActivity : Activity
                 outputScroll.Post(() =>
                 {
                     if (token.IsCancellationRequested || logViewerDialog != dialog || !dialog.IsShowing) return;
-                    outputScroll.ScrollTo(0, scrollToEnd ? Math.Max(0, output.Height - outputScroll.Height) : scrollY);
+                    int viewportHeight = outputScroll.Height - outputScroll.PaddingTop - outputScroll.PaddingBottom;
+                    outputScroll.ScrollTo(0, scrollToEnd ? Math.Max(0, output.Height - viewportHeight) : scrollY);
                 });
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -1363,7 +1436,7 @@ public sealed class MainActivity : Activity
             tile.Focusable = true;
             tile.Selected = theme.Theme.Id == option.Id;
             tile.SetPadding(Dp(5), Dp(9), Dp(5), Dp(9));
-            tile.SetMinimumHeight(Dp(landscape ? 78 : 88));
+            tile.SetMinimumHeight(Dp(94));
             row.AddView(tile, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MatchParent, 1)
             {
                 LeftMargin = Dp(2), RightMargin = Dp(2), TopMargin = Dp(3), BottomMargin = Dp(3)
@@ -1372,7 +1445,8 @@ public sealed class MainActivity : Activity
             dots.SetGravity(GravityFlags.Center);
             foreach (var hex in new[] { option.WindowEnd, option.Panel, option.Accent })
             {
-                var dot = new View(this) { Background = theme.Shape(Color.ParseColor(hex), 10, Color.ParseColor(option.Border), Dp(1)) };
+                var dot = new View(this) { ImportantForAccessibility = ImportantForAccessibility.No };
+                Style(() => dot.Background = theme.SwatchDot(hex, 10, option.IsDark));
                 var size = new LinearLayout.LayoutParams(Dp(13), Dp(13));
                 size.SetMargins(Dp(2), 0, Dp(2), 0);
                 dots.AddView(dot, size);
@@ -1380,60 +1454,60 @@ public sealed class MainActivity : Activity
             var name = Label(tile, option.Name, 14);
             name.Gravity = GravityFlags.Center;
             name.SetTextColor(Color.ParseColor(option.Text));
-            var english = Label(tile, option.EnglishName, landscape ? 9 : 10);
-            english.SetMinLines(2);
-            english.SetMaxLines(2);
+            string englishName = option.Id switch
+            {
+                "liquid" => "LIQUID GLASS", "frost" => "FROST", "material" => "SOFT FORM",
+                "paper" => "PAPER", "studio" => "AFTER HOURS", "bauhaus" => "BAUHAUS", _ => option.EnglishName
+            };
+            var english = Label(tile, englishName, landscape ? 9 : 10);
+            english.SetSingleLine(true);
             english.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
             english.Gravity = GravityFlags.CenterHorizontal | GravityFlags.Top;
             english.SetTextColor(Color.ParseColor(option.Muted));
             tile.ContentDescription = $"{option.Name} {option.EnglishName}";
-            Style(() => tile.Background = new global::Android.Graphics.Drawables.RippleDrawable(
-                ColorStateList.ValueOf(Color.ParseColor(option.Border)), theme.Swatch(option, tile.Selected), null));
+            Style(() => tile.Background = theme.Swatch(option, tile.Selected));
             tile.Click += (_, _) => runtime.UpdateSettings(s => s with { UiTheme = option.Id });
         }
 
         var refreshOverlay = BuildOverlayEditor();
 
         var (leftBottom, rightBottom) = landscape ? SplitColumns(body) : (body, body);
-        var syncCard = CardIn(leftBottom, "歌词同步");
-        var globalSyncLabel = Label(syncCard, "", 13, muted: true);
-        var syncRow = Row(syncCard);
-        OffsetButton(syncRow, "−0.5s", () => runtime.AdjustGlobalOffset(-500));
-        OffsetButton(syncRow, "−0.1s", () => runtime.AdjustGlobalOffset(-100));
-        var resetGlobalOffset = OffsetButton(syncRow, "重置", () => runtime.SetGlobalOffset(0));
-        OffsetButton(syncRow, "+0.1s", () => runtime.AdjustGlobalOffset(100));
-        OffsetButton(syncRow, "+0.5s", () => runtime.AdjustGlobalOffset(500));
+        var syncCard = CardIn(leftBottom);
+        var globalSyncValue = ValueHeading(syncCard, "歌词同步", 18, heading: true);
+        Label(syncCard, "全局偏移适用于蓝牙延迟，正值延后，负值提前。", 13, muted: true);
+        var (resetGlobalOffset, _) = OffsetControls(syncCard, global: true);
 
         var access = CardIn(rightBottom, "权限与播放器偏好");
-        var overlayAccess = Button(access, "", RequestOverlay);
-        var listenerAccess = Button(access, "", () => LaunchSettings(Settings.ActionNotificationListenerSettings));
-        var notifications = Button(access, "", RequestNotifications);
+        var overlayAccess = SettingRow(access, "悬浮窗权限", RequestOverlay, inlineStatus: true);
+        var listenerAccess = SettingRow(access, "通知使用权", () => LaunchSettings(Settings.ActionNotificationListenerSettings), inlineStatus: true);
+        var notifications = SettingRow(access, "显示通知", RequestNotifications, inlineStatus: true);
         var package = Input(access, "首选播放器包名", runtime.Settings.PreferredPackage);
-        Button(access, "保存首选播放器", () => runtime.UpdateSettings(s => s with { PreferredPackage = package.Text?.Trim() ?? "" }));
+        Button(access, "保存首选播放器", () => runtime.UpdateSettings(s => s with { PreferredPackage = package.Text?.Trim() ?? "" }),
+            tone: ButtonTone.Tonal);
 
         var diagnostics = Card("诊断与日志");
         var verbose = Toggle(diagnostics, "详细诊断日志", s => s.VerboseDiagnostics,
             (s, v) => s with { VerboseDiagnostics = v });
         var diagnosticStatus = Label(diagnostics, "", 12, muted: true);
         var diagnosticActions = Row(diagnostics);
-        Button(diagnosticActions, "查看日志", OpenLogViewerDialog, primary: true);
+        Button(diagnosticActions, "查看日志", OpenLogViewerDialog);
         Button(diagnosticActions, "复制诊断摘要", CopyDiagnosticSummary);
         diagnosticActions = Row(diagnostics);
         Button(diagnosticActions, "导出诊断日志", StartExportDiagnostics);
-        Button(diagnosticActions, "清空日志", () => ConfirmClearLogs());
+        Button(diagnosticActions, "清空日志", () => ConfirmClearLogs(), tone: ButtonTone.Ghost);
         int logFiles = 0, crashFiles = 0;
         nextLogStatsReadAt = 0;
 
         refresh = () =>
         {
             if (lastSettings != runtime.Settings) refreshOverlay();
-            Set(globalSyncLabel, $"全局歌词偏移 {AndroidAppRuntime.FormatOffsetSeconds(runtime.GlobalOffsetMs)}（正数延后，负数提前；适用于蓝牙延迟）");
+            Set(globalSyncValue, AndroidAppRuntime.FormatCompactOffsetSeconds(runtime.GlobalOffsetMs));
+            Select(resetGlobalOffset, Math.Abs(runtime.GlobalOffsetMs) >= 1, ButtonTone.Segment);
             Enable(resetGlobalOffset, Math.Abs(runtime.GlobalOffsetMs) >= 1);
             var state = Permissions();
-            Set(overlayAccess, state.Overlay ? "悬浮窗已授权" : "授予悬浮窗权限");
-            Set(listenerAccess, state.Listener ? "通知使用权已授权" : "授予通知使用权");
-            Set(notifications, state.Notifications ? "通知已允许" : "允许显示通知");
-            Enable(notifications, !state.Notifications);
+            overlayAccess(state.Overlay ? "已授权" : "去授权 ›");
+            listenerAccess(state.Listener ? "已授权" : "去授权 ›");
+            notifications(state.Notifications ? "已授权" : "去授权 ›");
             verbose();
             long now = System.Environment.TickCount64;
             if (now >= nextLogStatsReadAt || lastSettings?.VerboseDiagnostics != runtime.Settings.VerboseDiagnostics)
@@ -1474,7 +1548,7 @@ public sealed class MainActivity : Activity
             if (args.Right - args.Left != args.OldRight - args.OldLeft) ConfigurePreview();
         };
         string[] desktops = ["#222631", "#EAEFF3", "#376E83"];
-        var desktopRow = Row(leftPane);
+        var desktopRow = SegmentTrack(leftPane);
         string[] desktopNames = ["深色桌面", "浅色桌面", "彩色桌面"];
         for (int i = 0; i < desktopNames.Length; i++)
         {
@@ -1487,57 +1561,78 @@ public sealed class MainActivity : Activity
         for (int i = 0; i < OverlayThemes.All.Count; i++)
         {
             if (i % 2 == 0) row = Row(leftPane);
-            string name = OverlayThemes.All[i].Name;
-            Choice(row, name, () => runtime.SelectOverlayPreset(name), () => Current().Preset == name);
+            var preset = OverlayThemes.All[i];
+            var tile = Column();
+            tile.SetGravity(GravityFlags.Center);
+            tile.Focusable = true;
+            tile.ContentDescription = preset.Name;
+            tile.SetMinimumHeight(Dp(60));
+            tile.SetPadding(Dp(5), Dp(6), Dp(5), Dp(6));
+            Weight(row, tile);
+            var sample = Row(tile);
+            sample.SetGravity(GravityFlags.Center);
+            foreach (string hex in new[] { preset.Appearance.Background, preset.Appearance.Color, preset.Appearance.Accent })
+            {
+                var dot = new View(this) { ImportantForAccessibility = ImportantForAccessibility.No };
+                Style(() => dot.Background = theme.SwatchDot(hex, 8, theme.Theme.IsDark));
+                sample.AddView(dot, new LinearLayout.LayoutParams(Dp(14), Dp(11)) { LeftMargin = Dp(2), RightMargin = Dp(2) });
+            }
+            var label = Label(tile, preset.Name, 12);
+            label.Gravity = GravityFlags.Center;
+            label.ImportantForAccessibility = ImportantForAccessibility.No;
+            bool Selected() => Current().Preset == preset.Name;
+            void ApplyTile()
+            {
+                tile.Selected = Selected();
+                tile.Background = theme.Tile(tile.Selected);
+            }
+            Style(ApplyTile);
+            updates.Add(() => { if (tile.Selected != Selected()) ApplyTile(); });
+            tile.Click += (_, _) => runtime.SelectOverlayPreset(preset.Name);
         }
-        Button(leftPane, "重置当前主题", runtime.ResetCurrentOverlayTheme);
+        var themeFooter = Row(leftPane);
+        themeFooter.SetGravity(GravityFlags.End);
+        Button(themeFooter, "重置当前主题", runtime.ResetCurrentOverlayTheme, tone: ButtonTone.Ghost, wrapInRow: true);
 
-        var tabs = Row(rightPane);
+        var tabs = SegmentTrack(rightPane);
         Choice(tabs, "文字与排版", () => { overlayEditorTab = 0; Update(); }, () => overlayEditorTab == 0);
         Choice(tabs, "背景与布局", () => { overlayEditorTab = 1; Update(); }, () => overlayEditorTab == 1);
         rightPane.AddView(typography, -1, -2);
         rightPane.AddView(background, -1, -2);
 
-        var defaultLanguage = Button(typography, "", () => ChooseFontLanguage(
+        var defaultLanguage = SettingRow(typography, "默认歌词语言", () => ChooseFontLanguage(
             "默认歌词语言", LyricFontLanguages.All, Current().FontLanguage, runtime.SetDefaultFontLanguage));
-        var font = Button(typography, "", () => ChooseOverlayFont(Current().FontLanguage));
+        var font = SettingRow(typography, "默认字体", () => ChooseOverlayFont(Current().FontLanguage));
         var fontRow = Row(typography);
         Button(fontRow, "导入字体", () => ChooseFontFile(Current().FontLanguage));
-        var resetDefaultFont = Button(fontRow, "恢复默认", () => runtime.SetFontForLanguage(Current().FontLanguage, ""));
+        var resetDefaultFont = Button(fontRow, "恢复默认", () => runtime.SetFontForLanguage(Current().FontLanguage, ""), tone: ButtonTone.Ghost);
 
         const string translationLanguage = "zh-Hans";
-        Label(typography, "中文译文字体（简体中文）", 15, title: true);
-        var translationFont = Button(typography, "", () => ChooseOverlayFont(translationLanguage));
+        var translationFont = SettingRow(typography, "中文译文字体（简体中文）", () => ChooseOverlayFont(translationLanguage));
         var translationActions = Row(typography);
         Button(translationActions, "为译文导入字体", () => ChooseFontFile(translationLanguage));
-        var resetTranslation = Button(translationActions, "恢复默认", () => runtime.RemoveLanguageFont(translationLanguage));
+        var resetTranslation = Button(translationActions, "恢复默认", () => runtime.RemoveLanguageFont(translationLanguage), tone: ButtonTone.Ghost);
 
-        Label(typography, "多语言字体配置", 15, title: true);
+        Label(typography, "多语言字体配置", 15, title: true).AccessibilityHeading = true;
         var languageRows = Column();
         typography.AddView(languageRows, -1, -2);
-        var languageButtons = new Dictionary<string, (Button Font, Button Remove)>();
-        Style(() =>
-        {
-            foreach (var (choose, remove) in languageButtons.Values)
-            {
-                theme.StyleButton(choose);
-                theme.StyleButton(remove);
-            }
-        });
+        var languageButtons = new Dictionary<string, Action<string>>();
+        var languageStyles = new List<Action>();
+        Style(() => { foreach (var apply in languageStyles) apply(); });
         var addLanguage = Button(typography, "添加语言字体", () =>
         {
             var current = Current();
             ChooseFontLanguage("添加语言字体", LyricFontLanguages.All.Where(language =>
                 language.Tag != current.FontLanguage && !current.LanguageFonts.Fonts.ContainsKey(language.Tag)),
                 null, tag => ChooseOverlayFont(tag, adding: true));
-        });
+        }, tone: ButtonTone.Ghost);
         updates.Add(() =>
         {
             var current = Current();
-            Set(defaultLanguage, $"默认歌词语言 · {LyricFontLanguages.Get(current.FontLanguage).Name}");
-            Set(font, $"默认字体 · {FontName(current.Font)}");
+            defaultLanguage(LyricFontLanguages.Get(current.FontLanguage).Name);
+            font(FontName(current.Font));
             Enable(resetDefaultFont, current.Font.Length > 0);
-            Set(translationFont, FontName(AndroidOverlayFonts.EffectiveFontId(current, translationLanguage)));
+            translationFont(FontName(AndroidOverlayFonts.EffectiveFontId(current, translationLanguage)));
             Enable(resetTranslation, current.FontLanguage == translationLanguage
                 ? current.Font.Length > 0 : current.LanguageFonts.Fonts.ContainsKey(translationLanguage));
 
@@ -1546,16 +1641,24 @@ public sealed class MainActivity : Activity
             {
                 languageRows.RemoveAllViews();
                 languageButtons.Clear();
+                languageStyles.Clear();
                 foreach (string tag in tags)
                 {
                     var row = Row(languageRows);
-                    var choose = Button(row, "", () => ChooseOverlayFont(tag), trackTheme: false, weight: 2.4f);
-                    var remove = Button(row, "移除", () => runtime.RemoveLanguageFont(tag), trackTheme: false);
-                    languageButtons.Add(tag, (choose, remove));
+                    row.SetGravity(GravityFlags.CenterVertical);
+                    var chooseColumn = Column();
+                    row.AddView(chooseColumn, new LinearLayout.LayoutParams(0, -2, 1));
+                    string name = LyricFontLanguages.Get(tag).Name;
+                    var choose = SettingRow(chooseColumn, name, () => ChooseOverlayFont(tag), styleGroup: languageStyles);
+                    var remove = Button(row, "移除", () => runtime.RemoveLanguageFont(tag), trackTheme: false,
+                        tone: ButtonTone.Ghost, wrapInRow: true);
+                    remove.ContentDescription = $"移除{name}字体";
+                    languageStyles.Add(() => theme.StyleButton(remove, ButtonTone.Ghost));
+                    languageButtons.Add(tag, choose);
                 }
             }
-            foreach (var (tag, buttons) in languageButtons)
-                Set(buttons.Font, $"{LyricFontLanguages.Get(tag).Name} · {FontName(current.LanguageFonts.Fonts[tag])}");
+            foreach (var (tag, setFont) in languageButtons)
+                setFont(FontName(current.LanguageFonts.Fonts[tag]));
             Enable(addLanguage, tags.Length + 1 < LyricFontLanguages.All.Count);
         });
         Segments(typography, "字重", ["常规", "中等", "半粗", "粗体"], ["Normal", "Medium", "SemiBold", "Bold"],
@@ -1569,6 +1672,8 @@ public sealed class MainActivity : Activity
         Metric(typography, "切换时长", " ms", 120, 500, a => a.TransitionMs, (a, v) => a with { TransitionMs = v });
         ColorPicker(typography, "文字颜色", a => a.Color, (a, value) => a with { Color = value });
         ColorPicker(typography, "强调/译文颜色", a => a.Accent, (a, value) => a with { Accent = value });
+        updates.Add(Toggle(typography, "显示中文译文", s => s.ShowChineseTranslation,
+            (s, v) => s with { ShowChineseTranslation = v }));
         AppearanceToggle(typography, "显示下一句歌词", a => a.TwoLines, (a, v) => a with { TwoLines = v });
         AppearanceToggle(typography, "文字柔和阴影", a => a.Shadow, (a, v) => a with { Shadow = v });
         AppearanceToggle(typography, "歌词切换动画", a => a.Animations, (a, v) => a with { Animations = v });
@@ -1592,7 +1697,7 @@ public sealed class MainActivity : Activity
         LinearLayout thresholdRow = null!;
         for (int i = 0; i < thresholds.Length; i++)
         {
-            if (i % 3 == 0) thresholdRow = Row(background);
+            if (i % 3 == 0) thresholdRow = SegmentTrack(background);
             int seconds = thresholds[i];
             Choice(thresholdRow, BlankHideLabel(seconds),
                 () => runtime.UpdateSettings(s => s with { OverlayBlankHideSeconds = seconds }),
@@ -1615,15 +1720,15 @@ public sealed class MainActivity : Activity
 
         void Choice(LinearLayout parent, string title, Action click, Func<bool> selected)
         {
-            var choice = Button(parent, title, click, selected: selected);
-            updates.Add(() => Select(choice, selected()));
+            var choice = SegmentButton(parent, title, click, selected: selected);
+            updates.Add(() => Select(choice, selected(), ButtonTone.Segment));
         }
 
         void Segments(LinearLayout parent, string title, string[] names, string[] values,
             Func<OverlayAppearance, string> read, Func<OverlayAppearance, string, OverlayAppearance> write)
         {
             Label(parent, title, 14);
-            var segment = Row(parent);
+            var segment = SegmentTrack(parent);
             for (int i = 0; i < values.Length; i++)
             {
                 string value = values[i];
@@ -1656,16 +1761,25 @@ public sealed class MainActivity : Activity
                 var swatch = new Button(this) { ContentDescription = $"{title} {color}" };
                 swatch.SetMinimumWidth(0);
                 swatch.SetMinWidth(0);
-                swatch.SetMinHeight(Dp(40));
+                SetButtonHeight(swatch, 40);
+                swatch.SetPadding(0, 0, 0, 0);
                 swatch.BackgroundTintList = null;
+                AndroidThemeRenderer.RemoveElevation(swatch);
                 Weight(swatches, swatch);
                 void ApplySwatch()
                 {
                     bool selected = read(Current()) == color;
                     swatch.Selected = selected;
-                    swatch.Background = new global::Android.Graphics.Drawables.RippleDrawable(
-                        ColorStateList.ValueOf(theme.Accent),
-                        theme.Shape(Color.ParseColor(color), 7, selected ? theme.Accent : theme.Muted, Dp(selected ? 3 : 1)), null);
+                    var sample = theme.Shape(Color.ParseColor(color), 7, theme.QuietBorder, Dp(1));
+                    Drawable fill = sample;
+                    if (selected)
+                    {
+                        var ring = new LayerDrawable([
+                            theme.Shape(theme.SubtleSurface, 10, theme.Accent, Dp(1)), sample]);
+                        ring.SetLayerInset(1, Dp(3), Dp(3), Dp(3), Dp(3));
+                        fill = ring;
+                    }
+                    swatch.Background = new RippleDrawable(ColorStateList.ValueOf(theme.Accent), fill, null);
                 }
                 Style(ApplySwatch);
                 updates.Add(() => { if (swatch.Selected != (read(Current()) == color)) ApplySwatch(); });
@@ -1760,11 +1874,8 @@ public sealed class MainActivity : Activity
     private void ChooseOverlayOption(string title, IEnumerable<AndroidOverlayFonts.Option> choices, string? selected, Action<string> onSelected)
     {
         var list = Column();
-        list.Background = theme.Card(true);
-        list.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
-        var heading = new TextView(this) { Text = title, TextSize = 18 };
-        heading.SetTextColor(theme.Text);
-        list.AddView(heading, -1, -2);
+        list.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
+        Label(list, title, 18, title: true).AccessibilityHeading = true;
         var picker = new ScrollView(this);
         var options = Column();
         picker.AddView(options, -1, -2);
@@ -1774,20 +1885,16 @@ public sealed class MainActivity : Activity
         dialog.DismissEvent += (_, _) => dialog.Dispose();
         foreach (var option in choices)
         {
-            var item = new Button(this) { Text = option.Name };
-            item.SetAllCaps(false);
-            item.SetIncludeFontPadding(false);
-            item.SetMinHeight(Dp(44));
-            theme.StyleButton(item, selected: StringComparer.OrdinalIgnoreCase.Equals(selected, option.Id));
-            item.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
-            options.AddView(item, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(4) });
-            item.Click += (_, _) =>
+            var item = Button(options, option.Name, () =>
             {
                 dialog.Dismiss();
                 onSelected(option.Id);
-            };
+            }, selected: () => StringComparer.OrdinalIgnoreCase.Equals(selected, option.Id), trackTheme: false,
+                tone: ButtonTone.Segment);
+            item.Gravity = GravityFlags.Start | GravityFlags.CenterVertical;
+            item.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
         }
-        dialog.Show();
+        ShowDialog(dialog);
     }
 
     private void ChooseFontFile(string language)
@@ -1803,6 +1910,12 @@ public sealed class MainActivity : Activity
         var manager = (NotificationManager)GetSystemService(NotificationService)!;
         return (Settings.CanDrawOverlays(this), manager.IsNotificationListenerAccessGranted(LyricsNotificationListenerService.ComponentName),
             manager.AreNotificationsEnabled());
+    }
+
+    private bool HasAllPermissions()
+    {
+        var (overlay, listener, notifications) = Permissions();
+        return overlay && listener && notifications;
     }
 
     private void GrantNextPermission()
@@ -2016,7 +2129,11 @@ public sealed class MainActivity : Activity
     private LinearLayout CardIn(LinearLayout parent, string? title = null, bool raised = false)
     {
         var card = Column();
-        Style(() => card.Background = theme.Card(raised));
+        Style(() =>
+        {
+            card.Background = theme.Card(raised);
+            card.Elevation = theme.CardElevation(raised);
+        });
         card.SetPadding(Dp(13), Dp(10), Dp(13), Dp(10));
         parent.AddView(card, new LinearLayout.LayoutParams(-1, -2) { BottomMargin = Dp(9) });
         if (title is not null) Label(card, title, 18, title: true).AccessibilityHeading = true;
@@ -2026,13 +2143,13 @@ public sealed class MainActivity : Activity
     private LinearLayout DetailFrame(LinearLayout parent)
     {
         var card = Column();
-        card.Background = theme.Card(false);
+        card.Background = theme.Shape(theme.DetailSurface, theme.InputCorner);
         card.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
         parent.AddView(card, new LinearLayout.LayoutParams(-1, -2) { BottomMargin = Dp(6) });
         return card;
     }
 
-    private sealed class DetailScrollView : ScrollView
+    private class DetailScrollView : ScrollView
     {
         public DetailScrollView(Context context) : base(context) => NestedScrollingEnabled = true;
 
@@ -2047,7 +2164,29 @@ public sealed class MainActivity : Activity
         }
     }
 
-    private TextView Label(LinearLayout parent, string text, int size, bool muted = false, bool title = false)
+    private sealed class MaxHeightDetailScrollView(Context context, int maxHeightPx) : DetailScrollView(context)
+    {
+        protected override void OnMeasure(int widthMeasureSpec, int heightMeasureSpec)
+        {
+            int height = MeasureSpec.GetMode(heightMeasureSpec) == MeasureSpecMode.Unspecified ? maxHeightPx :
+                Math.Min(maxHeightPx, MeasureSpec.GetSize(heightMeasureSpec));
+            base.OnMeasure(widthMeasureSpec, MeasureSpec.MakeMeasureSpec(height, MeasureSpecMode.AtMost));
+        }
+    }
+
+    private void ConfigureLogScroll(ScrollView view, bool trackTheme = false)
+    {
+        void ApplyBackground() => view.Background = theme.Shape(theme.SubtleSurface, 12, theme.QuietBorder, Dp(1));
+        if (trackTheme) Style(ApplyBackground);
+        else ApplyBackground();
+        view.ClipToOutline = true;
+        view.SetClipToPadding(true);
+        view.SetPadding(Dp(12), Dp(10), Dp(12), Dp(10));
+        view.VerticalFadingEdgeEnabled = true;
+        view.SetFadingEdgeLength(Dp(12));
+    }
+
+    private TextView Label(LinearLayout parent, string text, float size, bool muted = false, bool title = false)
     {
         var label = new TextView(this) { Text = text, TextSize = size };
         label.SetTextColor(muted ? theme.Muted : theme.Text);
@@ -2060,12 +2199,160 @@ public sealed class MainActivity : Activity
     private TextView Badge(LinearLayout parent)
     {
         var label = new TextView(this) { TextSize = 11, Gravity = GravityFlags.Center };
-        label.SetTextColor(theme.Text);
-        Style(() => label.Background = theme.Shape(Color.ParseColor(theme.Theme.AccentSoft), 10));
+        label.SetTextColor(theme.Muted);
+        Style(() => label.Background = theme.Shape(theme.SubtleSurface, theme.InputCorner));
         label.SetPadding(Dp(5), Dp(3), Dp(5), Dp(3));
         if (parent.Orientation == Orientation.Horizontal) Weight(parent, label);
         else parent.AddView(label, -2, -2);
         return label;
+    }
+
+    private TextView ValueHeading(LinearLayout parent, string title, float size, bool heading = false)
+    {
+        var row = Row(parent);
+        row.SetGravity(GravityFlags.CenterVertical);
+        var label = Label(row, title, size, title: heading);
+        label.AccessibilityHeading = heading;
+        label.LayoutParameters = new LinearLayout.LayoutParams(0, -2, 1);
+        var value = Badge(row);
+        value.LayoutParameters = new LinearLayout.LayoutParams(-2, -2) { LeftMargin = Dp(8) };
+        value.SetMinWidth(Dp(64));
+        value.TextSize = 12;
+        value.FontFeatureSettings = "tnum";
+        value.SetTypeface(Typeface.Monospace, TypefaceStyle.Normal);
+        return value;
+    }
+
+    private TextView StatTile(LinearLayout row, string title)
+    {
+        var tile = Column();
+        Weight(row, tile);
+        Style(() => tile.Background = theme.Shape(theme.DetailSurface, theme.InputCorner));
+        tile.SetPadding(Dp(3), Dp(4), Dp(3), Dp(4));
+        var count = Label(tile, "0", 20);
+        count.FontFeatureSettings = "tnum";
+        count.SetTypeface(Typeface.Monospace, TypefaceStyle.Bold);
+        count.Gravity = GravityFlags.Center;
+        Label(tile, title, 11, muted: true).Gravity = GravityFlags.Center;
+        return count;
+    }
+
+    private Action<string> SettingRow(LinearLayout parent, string title, Action click, bool inlineStatus = false,
+        List<Action>? styleGroup = null)
+    {
+        var row = Row(parent);
+        row.SetGravity(GravityFlags.CenterVertical);
+        row.SetPadding(Dp(10), Dp(5), Dp(8), Dp(5));
+        row.SetMinimumHeight(Dp(48));
+        ((LinearLayout.LayoutParams)row.LayoutParameters!).BottomMargin = Dp(3);
+        row.Clickable = row.Focusable = true;
+        row.Click += (_, _) => click();
+        if (styleGroup is null) Style(() => row.Background = theme.RowBackground());
+        else
+        {
+            row.Background = theme.RowBackground();
+            styleGroup.Add(() => row.Background = theme.RowBackground());
+        }
+        var left = Column();
+        row.AddView(left, new LinearLayout.LayoutParams(0, -2, 1));
+        var name = Label(left, title, 13);
+        name.ImportantForAccessibility = ImportantForAccessibility.No;
+        TextView detail;
+        if (inlineStatus)
+        {
+            detail = new TextView(this) { TextSize = 11 };
+            detail.SetPadding(Dp(7), Dp(4), Dp(7), Dp(4));
+            void BadgeStyle()
+            {
+                detail.SetTextColor(theme.Accent);
+                detail.Background = theme.Shape(theme.SubtleSurface, theme.InputCorner);
+            }
+            Style(BadgeStyle);
+            row.AddView(detail, new LinearLayout.LayoutParams(-2, -2) { LeftMargin = Dp(6) });
+        }
+        else
+        {
+            detail = Label(left, "", 12, muted: true);
+            var chevron = new TextView(this) { Text = "›", TextSize = 19, ImportantForAccessibility = ImportantForAccessibility.No };
+            chevron.SetTextColor(theme.Muted);
+            row.AddView(chevron, new LinearLayout.LayoutParams(-2, -2) { LeftMargin = Dp(5) });
+        }
+        detail.ImportantForAccessibility = ImportantForAccessibility.No;
+        detail.SetSingleLine(true);
+        detail.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
+        row.ContentDescription = title;
+        return value =>
+        {
+            Set(detail, value);
+            row.ContentDescription = value.Length == 0 ? title : $"{title} · {value}";
+        };
+    }
+
+    private View Divider(LinearLayout parent, int margin = 8)
+    {
+        var line = new View(this) { ImportantForAccessibility = ImportantForAccessibility.No };
+        Style(() => line.SetBackgroundColor(theme.QuietBorder));
+        parent.AddView(line, new LinearLayout.LayoutParams(-1, Dp(1)) { TopMargin = Dp(margin), BottomMargin = Dp(margin) });
+        return line;
+    }
+
+    private (Button Reset, Button[] Steps) OffsetControls(LinearLayout parent, bool global)
+    {
+        var row = SegmentTrack(parent);
+        void Adjust(int ms)
+        {
+            if (global) runtime.AdjustGlobalOffset(ms);
+            else runtime.AdjustSongOffset(ms);
+        }
+        var earlierLarge = SegmentButton(row, "−0.5s", () => Adjust(-500), compact: true);
+        var earlierSmall = SegmentButton(row, "−0.1s", () => Adjust(-100), compact: true);
+        var reset = SegmentButton(row, "重置", () =>
+        {
+            if (global) runtime.SetGlobalOffset(0);
+            else runtime.SetSongOffset(0);
+        }, () => Math.Abs(global ? runtime.GlobalOffsetMs : runtime.SongOffsetMs) >= 1, compact: true);
+        var laterSmall = SegmentButton(row, "+0.1s", () => Adjust(100), compact: true);
+        var laterLarge = SegmentButton(row, "+0.5s", () => Adjust(500), compact: true);
+        return (reset, [earlierLarge, earlierSmall, laterSmall, laterLarge]);
+    }
+
+    private Button TransportButton(LinearLayout row, string description, Func<string> icon, Action click, bool primary = false)
+    {
+        var button = Button(row, "", click, primary, weight: primary ? 1.35f : 1, tone: primary ? ButtonTone.Primary : ButtonTone.Ghost);
+        button.ContentDescription = description;
+        SetButtonHeight(button, 48);
+        Style(() => SetTransportIcon(button, icon(), primary));
+        button.Touch += (_, args) =>
+        {
+            if (args.Event?.ActionMasked is MotionEventActions.Down or MotionEventActions.Up or MotionEventActions.Cancel)
+            {
+                var animator = button.Animate();
+                animator?.Cancel();
+                if (ValueAnimator.AreAnimatorsEnabled())
+                {
+                    float scale = args.Event.ActionMasked == MotionEventActions.Down ? .94f : 1f;
+                    animator?.ScaleX(scale)?.ScaleY(scale)?.SetDuration(100)?.Start();
+                }
+                else button.ScaleX = button.ScaleY = 1;
+            }
+            args.Handled = false;
+        };
+        return button;
+    }
+
+    private void SetTransportIcon(Button button, string icon, bool primary)
+    {
+        var foreground = new LayerDrawable([theme.TransportIcon(icon, primary ? theme.AccentText : theme.Text)]);
+        foreground.SetLayerSize(0, Dp(22), Dp(22));
+        foreground.SetLayerGravity(0, GravityFlags.Center);
+        button.Foreground = foreground;
+    }
+
+    private void ShowDialog(AlertDialog dialog, bool hasInput = false)
+    {
+        if (hasInput) dialog.Window?.SetSoftInputMode(SoftInput.StateAlwaysHidden | SoftInput.AdjustResize);
+        dialog.Show();
+        dialog.Window?.SetBackgroundDrawable(theme.DialogSurface());
     }
 
     private void Weight(LinearLayout parent, View view, float weight = 1f)
@@ -2077,58 +2364,88 @@ public sealed class MainActivity : Activity
     }
 
     private Button Button(LinearLayout parent, string text, Action? click, bool primary = false, Func<bool>? selected = null,
-        bool trackTheme = true, float weight = 1f)
+        bool trackTheme = true, float weight = 1f, ButtonTone? tone = null, bool wrapInRow = false)
     {
         var button = new Button(this) { Text = text, TextSize = 13, Gravity = GravityFlags.Center };
         button.SetIncludeFontPadding(false);
-        button.SetMinHeight(Dp(44));
+        SetButtonHeight(button, 44);
         button.SetAllCaps(false);
         button.SetMinimumWidth(0);
-        if (trackTheme) Style(() => theme.StyleButton(button, primary, selected?.Invoke()));
-        else theme.StyleButton(button, primary, selected?.Invoke());
+        button.SetMinWidth(0);
+        var buttonTone = tone ?? (primary ? ButtonTone.Primary : selected is null ? ButtonTone.Neutral : ButtonTone.Tonal);
+        if (trackTheme) Style(() => theme.StyleButton(button, buttonTone, selected?.Invoke()));
+        else theme.StyleButton(button, buttonTone, selected?.Invoke());
         button.SetPadding(Dp(8), Dp(6), Dp(8), Dp(6));
         if (click is not null) button.Click += (_, _) => click();
-        if (parent.Orientation == Orientation.Horizontal) Weight(parent, button, weight);
+        if (parent.Orientation == Orientation.Horizontal && wrapInRow) parent.AddView(button, -2, -2);
+        else if (parent.Orientation == Orientation.Horizontal) Weight(parent, button, weight);
         else parent.AddView(button, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(4) });
         return button;
     }
 
-    private Button OffsetButton(LinearLayout row, string text, Action click)
+    private LinearLayout SegmentTrack(LinearLayout parent)
     {
-        var button = CompactButton(row, text, click);
-        button.SetMinHeight(Dp(38));
+        var row = Row(parent);
+        row.SetPadding(Dp(3), Dp(3), Dp(3), Dp(3));
+        Style(() => row.Background = theme.SegmentTrack());
+        var margins = (LinearLayout.LayoutParams)row.LayoutParameters!;
+        margins.TopMargin = Dp(4);
+        margins.BottomMargin = Dp(4);
+        return row;
+    }
+
+    private Button SegmentButton(LinearLayout row, string text, Action click, Func<bool>? selected = null, bool compact = false)
+    {
+        var button = Button(row, text, click, selected: selected, tone: ButtonTone.Segment);
+        button.TextSize = 12;
+        SetButtonHeight(button, compact ? 34 : 38);
+        button.SetPadding(Dp(2), Dp(4), Dp(2), Dp(4));
+        button.LayoutParameters = new LinearLayout.LayoutParams(0, -1, 1);
         return button;
     }
 
     private Button CompactButton(LinearLayout row, string text, Action? click, Func<bool>? selected = null,
-        bool trackTheme = true)
+        bool trackTheme = true, ButtonTone? tone = null)
     {
-        var button = Button(row, text, click, selected: selected, trackTheme: trackTheme);
+        var button = Button(row, text, click, selected: selected, trackTheme: trackTheme,
+            tone: tone ?? (selected is null ? ButtonTone.Ghost : ButtonTone.Tonal));
         button.TextSize = 11;
         button.SetSingleLine(true);
-        button.SetMinHeight(Dp(36));
+        SetButtonHeight(button, 36);
         button.SetPadding(Dp(2), Dp(3), Dp(2), Dp(3));
         return button;
+    }
+
+    private void SetButtonHeight(Button button, int dp)
+    {
+        button.SetMinimumHeight(Dp(dp));
+        button.SetMinHeight(Dp(dp));
     }
 
     private EditText Input(LinearLayout parent, string hint, string initial, Action<string>? update = null, bool trackTheme = true)
     {
         var field = new EditText(this) { Text = initial, Hint = hint, TextSize = 14 };
         field.SetSingleLine(true);
-        field.SetTextColor(theme.Text);
-        field.SetHintTextColor(theme.Muted);
-        if (trackTheme) Style(() => field.BackgroundTintList = ColorStateList.ValueOf(theme.Accent));
-        else field.BackgroundTintList = ColorStateList.ValueOf(theme.Accent);
+        void ApplyStyle()
+        {
+            field.BackgroundTintList = null;
+            field.Background = theme.InputBackground();
+            field.SetPadding(Dp(14), Dp(10), Dp(14), Dp(10));
+            field.SetTextColor(theme.Text);
+            field.SetHintTextColor(theme.Muted);
+        }
+        if (trackTheme) Style(ApplyStyle);
+        else ApplyStyle();
         if (update is not null) field.TextChanged += (_, _) => update(field.Text ?? "");
-        parent.AddView(field, -1, -2);
+        parent.AddView(field, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(4), BottomMargin = Dp(4) });
         return field;
     }
 
-    private ProgressBar Progress(LinearLayout parent)
+    private ProgressBar Progress(LinearLayout parent, int height = 5)
     {
         var progress = new ProgressBar(this, null, global::Android.Resource.Attribute.ProgressBarStyleHorizontal) { Max = 1000 };
-        Style(() => progress.ProgressTintList = ColorStateList.ValueOf(theme.Accent));
-        parent.AddView(progress, -1, Dp(15));
+        Style(() => ApplyProgressStyle(progress));
+        parent.AddView(progress, new LinearLayout.LayoutParams(-1, Dp(height)) { TopMargin = Dp(8), BottomMargin = Dp(2) });
         return progress;
     }
 
@@ -2138,9 +2455,7 @@ public sealed class MainActivity : Activity
         var toggle = new Switch(this) { Text = title, Checked = read(runtime.Settings) };
         toggle.SetMinHeight(Dp(46));
         toggle.SetTextColor(theme.Text);
-        Style(() => toggle.ThumbTintList = new ColorStateList(
-            [new[] { global::Android.Resource.Attribute.StateChecked }, Array.Empty<int>()],
-            [theme.Accent.ToArgb(), theme.Muted.ToArgb()]));
+        Style(() => theme.StyleSwitch(toggle));
         parent.AddView(toggle, -1, -2);
         toggle.CheckedChange += (_, args) =>
         {
@@ -2152,12 +2467,15 @@ public sealed class MainActivity : Activity
     private Action Slider(LinearLayout parent, string name, string unit, int min, int max,
         Func<int> read, Action<int, bool> write)
     {
-        var label = Label(parent, "", 14);
+        var valueLabel = ValueHeading(parent, name, 14);
         var slider = new SeekBar(this) { Max = max - min, ContentDescription = name };
         Style(() =>
         {
-            slider.ProgressTintList = ColorStateList.ValueOf(theme.Accent);
-            slider.ThumbTintList = ColorStateList.ValueOf(theme.Accent);
+            ApplyProgressStyle(slider);
+            slider.ThumbTintList = null;
+            slider.SetThumb(theme.SeekThumb());
+            slider.ThumbOffset = Dp(9);
+            slider.SplitTrack = false;
         });
         parent.AddView(slider, -1, Dp(38));
         bool tracking = false;
@@ -2174,14 +2492,22 @@ public sealed class MainActivity : Activity
         return () =>
         {
             int value = Math.Clamp(read(), min, max);
-            Set(label, $"{name}  {value}{unit}");
+            Set(valueLabel, $"{value}{unit}");
             if (slider.Progress != value - min) slider.Progress = value - min;
         };
     }
 
-    private void Select(Button button, bool selected)
+    private void ApplyProgressStyle(ProgressBar progress)
     {
-        if (button.Selected != selected) theme.StyleButton(button, selected: selected);
+        progress.ProgressTintList = null;
+        progress.ProgressBackgroundTintList = null;
+        progress.SecondaryProgressTintList = null;
+        progress.ProgressDrawable = theme.ProgressTrack();
+    }
+
+    private void Select(Button button, bool selected, ButtonTone tone = ButtonTone.Tonal)
+    {
+        if (button.Selected != selected) theme.StyleButton(button, tone, selected);
     }
 
     private static void Enable(Button button, bool enabled)

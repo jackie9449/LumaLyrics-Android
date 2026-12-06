@@ -2,6 +2,26 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-06 · Android v1.3.12 (13)：整体 UI 审美升级、控件层级重构与实测缺陷修复
+
+- **全局质感、按钮层级与统一基础控件（`AndroidThemeRenderer`、`MainActivity`）**：
+  - 清除卡片内子按钮/Chip 脏阴影（`StateListAnimator = null`、`Elevation = 0f`），仅顶层卡片与悬浮胶囊 Dock 保留柔和投影；降低普通描边透明度，并为 `liquid`/`frost` 封面取色加入亮度对比度钳制；建立 `Primary` / `TonalActive` / `Neutral` / `Ghost` 四级按钮层级。
+  - 统一凹槽轨道分段控件（简繁、偏移步进、预览底色、编辑器页签、字重、对齐、批量上限与 5 项曲目筛选不截断），美化圆角凹槽 `EditText` 输入框、圆角胶囊 `ProgressBar` 与自定义 `SeekBar`（配右对齐等宽数值徽章）；移除 Dock 选中内胶囊描边消除左右边缘双边重影。
+  - 自定义 `Switch` 的 `TrackDrawable` 与 `ThumbDrawable`（实色 `Accent` 开启轨道 + 自适应对比滑块），修复系统原生 `Switch` 轨道透明度稀释导致的浅色主题 ON/OFF 视觉反差弱或倒挂问题。
+- **页面布局与弹窗重构（`MainActivity`）**：
+  - 竖屏顶栏新增紧凑权限状态胶囊，全权就绪时自动隐藏大权限卡；播放页放大封面、引入矢量图标播控栏、等宽时间戳与分层快捷控制微组，微调纵向间距使首屏「常用工具」完整位于 Dock 上方。
+  - 词库页改用 `2×3` 数据方格与轻量化列表行，筛选空态折叠为居中提示不再撑出 260dp 空白；日志预览与诊断弹窗日志框增加圆角凹槽容器与上下渐隐边缘；设置页统一主题卡片单行副标与色点自适应描边、可视化悬浮预设色点预览、语言字体分组列表行（消除孤字折行）及同步「显示中文译文」开关，权限行改用紧凑状态徽章。
+  - 修复横屏歌词区 `minHeight` 被覆盖的缺陷，移除横屏顶栏外框并让页签圆角跟随主题，方向切换时清除残留滚动偏移；「手动搜词」候选区改用 `MaxHeightDetailScrollView`，加载与空态自动收起无空白；主题弹窗与诊断弹窗按主次区分按钮层级。
+- **真实悬浮窗与弹出菜单（`AndroidOverlayCard`、`LyricsOverlayService`）**：
+  - 悬浮卡片按解析圆角比例启用 `ViewOutlineProvider` + `ClipToOutline` 防止高圆角内容溢出，并补充原文/译文组合读屏 `ContentDescription`；点击悬浮弹出菜单支持超安全区高度时自动滚动。
+- **验证结果**：
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528**、Infrastructure **1,068/1,068**，合计 **1,596 项全部通过**（0 失败、0 跳过）。
+  - Android `emulator-5554`（API 37、`android-x64` Debug）两轮实测与截图核验：
+    - 第 1 轮核验「雾白」「液态玻璃」「纸间」与横屏播放/词库/设置/弹窗，定位并修复 `Switch` 对比度倒挂、手动搜词空态留白、横屏顶栏外框与旧滚动残留、日志边缘硬切、色点深底可读性及竖屏首屏 Dock 遮挡 6 项问题；
+    - 第 2 轮复测截图确认 Light/Dark 主题 `Switch` 开关状态清晰、手动搜词加载态紧凑、`纸间` 横屏顶栏与 0dp 页签及起始滚动位置正常、诊断弹窗 4 键层级清晰、`logcat` 零异常与零崩溃。
+  - Android ARM64 Release 安装包构建通过（0 警告、0 错误），输出 `artifacts/LumaLyrics-android-arm64-v1.3.12-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`，经 `aapt2 dump badging` 核验 `versionCode='13'`、`versionName='1.3.12'`，包含 11 个 `lib/arm64-v8a/` 原生库与 `assets/Fonts/` 资源。
+- **待确认范围**：ARM64 真机安装、播放中悬浮卡片 TalkBack 读屏播报、悬浮弹窗 14 项菜单在极矮分屏下的滚动与锁定穿透手势，以及各设备字体渲染长期抽检。
+
 ## 2026-12-06 · Android v1.3.11 (12)：苹果悬浮胶囊导航 Dock 与屏幕安全区适配
 
 - **屏幕与全面屏适配（`AndroidDockMetrics`、`MainActivity`、`AndroidThemeRenderer`）**：底层背景全屏铺展，在 API 29+ 关闭系统导航栏对比度遮罩并配置透明状态栏/导航栏；`Insets` 分别读取 `SystemBars | DisplayCutout`、`Ime` 与底部屏幕圆角半径（API 31+），动态计算 Dock 宽度（上限 `340dp` 并避让左右安全区与物理圆角）、底部浮动边距、`ScrollView` 底部留白与渐隐遮罩高度；软键盘弹出或横屏时自动隐藏底部 Dock，横屏顶部标签栏按钮设为 `WrapContent` 避免混合行高裁切。

@@ -22,8 +22,10 @@ internal sealed class AndroidOverlayCard : LinearLayout
     {
         Orientation = Orientation.Vertical;
         SetGravity(GravityFlags.CenterVertical);
-        SetClipChildren(false);
-        SetClipToPadding(false);
+        OutlineProvider = new RoundedOutline(this);
+        ClipToOutline = true;
+        ImportantForAccessibility = ImportantForAccessibility.Yes;
+        ScreenReaderFocusable = true;
         primary = Line();
         translation = Line();
         next = Line();
@@ -38,6 +40,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
         if (OperatingSystem.IsAndroidVersionAtLeast(28)) line.FallbackLineSpacing = false;
         line.SetMinHeight(0);
         line.SetMaxLines(3);
+        line.Ellipsize = global::Android.Text.TextUtils.TruncateAt.End;
         AddView(line, -1, -2);
         return line;
     }
@@ -85,6 +88,8 @@ internal sealed class AndroidOverlayCard : LinearLayout
         SetLine(primary, original);
         SetLine(translation, translated);
         SetLine(next, appearance.TwoLines ? following : "");
+        string description = original.Length == 0 ? translated : translated.Length == 0 ? original : $"{original}\n{translated}";
+        if (ContentDescription != description) ContentDescription = description;
         if (!changed) return;
         if (original.Length == 0 || !IsAttachedToWindow || !appearance.Animations || !ValueAnimator.AreAnimatorsEnabled())
         {
@@ -145,7 +150,21 @@ internal sealed class AndroidOverlayCard : LinearLayout
         primary.Alpha = 1;
     }
 
-    private void ApplySurface() => Background = Surface(appearance, Width, Height, Dp(1), windowAlpha);
+    private void ApplySurface()
+    {
+        Background = Surface(appearance, Width, Height, Dp(1), windowAlpha);
+        InvalidateOutline();
+    }
+
+    private sealed class RoundedOutline(AndroidOverlayCard card) : ViewOutlineProvider
+    {
+        public override void GetOutline(View? view, Outline? outline)
+        {
+            if (view is null || outline is null) return;
+            outline.SetRoundRect(0, 0, view.Width, view.Height,
+                (float)card.appearance.ResolveCornerRadius(view.Width, view.Height));
+        }
+    }
 
     internal static GradientDrawable Surface(OverlayAppearance appearance, int width, int height, int stroke, float windowAlpha = 1)
     {

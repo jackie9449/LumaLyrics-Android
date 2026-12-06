@@ -8,24 +8,40 @@ using LumaLyrics.Infrastructure;
 
 namespace LumaLyrics.Android;
 
+internal enum ButtonTone { Neutral, Primary, Tonal, Ghost, Segment }
+
 internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 {
     public AppTheme Theme { get; } = theme;
     public Color Text => Color.ParseColor(Theme.Text);
     public Color Muted => Color.ParseColor(Theme.Muted);
-    public Color Accent => Tint(Theme.Accent, .17f);
-    private Color? cover;
+    public Color Accent => palette.Accent;
+    public Color AccentText => Color.ParseColor(Theme.AccentText);
+    public Color SubtleSurface => Mix(palette.Panel, palette.Control, .62f);
+    public Color DetailSurface => Mix(palette.Panel, palette.Control, .34f);
+    public Color QuietBorder => WithAlpha(palette.Border, .30f);
+    private Palette palette = CreatePalette(theme, null);
+
+    private sealed record Palette(Color Start, Color End, Color Panel, Color Raised, Color Control,
+        Color Soft, Color Border, Color Accent);
     private int Corner => Theme.Id switch
     {
         "paper" => 0, "bauhaus" => 2, "studio" => 4, "frost" => 22, "material" => 24, _ => 20
     };
 
+    public float InputCorner => Corner >= 20 ? 12 : Corner;
+    public float ButtonRadius => InputCorner;
+    public int CardElevation(bool raised) => Theme.IsDark || Theme.Id is "paper" or "bauhaus" ? 0 : Dp(raised ? 4 : 2);
     public int Dp(float value) => (int)Math.Round(value * context.Resources!.DisplayMetrics!.Density);
 
     public void SetArtwork(Bitmap? bitmap)
     {
-        cover = null;
-        if (bitmap is null || Theme.Id is not ("liquid" or "frost")) return;
+        if (Theme.Id is not ("liquid" or "frost")) return;
+        if (bitmap is null)
+        {
+            palette = CreatePalette(Theme, null);
+            return;
+        }
         int red = 0, green = 0, blue = 0, n = 0;
         for (int y = 1; y <= 5; y++)
         for (int x = 1; x <= 5; x++)
@@ -37,21 +53,27 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
             blue += (int)(argb & 0xff);
             n++;
         }
-        if (n == 0) return;
-        red /= n;
-        green /= n;
-        blue /= n;
-        if (Math.Max(red, Math.Max(green, blue)) - Math.Min(red, Math.Min(green, blue)) >= 10)
-            cover = Color.Rgb(red, green, blue);
+        Color? cover = null;
+        if (n > 0)
+        {
+            red /= n;
+            green /= n;
+            blue /= n;
+            if (Math.Max(red, Math.Max(green, blue)) - Math.Min(red, Math.Min(green, blue)) >= 10)
+                cover = Color.Rgb(red, green, blue);
+        }
+        palette = CreatePalette(Theme, cover);
     }
 
     public GradientDrawable Background() => new(GradientDrawable.Orientation.TlBr,
-        [Tint(Theme.WindowStart, .12f).ToArgb(), Tint(Theme.WindowEnd, .21f).ToArgb()]);
+        [palette.Start.ToArgb(), palette.End.ToArgb()]);
 
-    public GradientDrawable Card(bool raised = false) => Shape(Tint(raised ? Theme.Raised : Theme.Panel, .12f),
-        Corner, Tint(Theme.Border, .18f), Dp(1));
+    public GradientDrawable Card(bool raised = false) => Shape(raised ? palette.Raised : palette.Panel,
+        Corner, WithAlpha(palette.Border, Theme.IsDark || Theme.Id is "paper" or "bauhaus" ? .56f : .31f), Dp(1));
 
-    public GradientDrawable PreviewBackdrop(Color fill) => Shape(fill, Corner, Tint(Theme.Border, .20f), Dp(1));
+    public GradientDrawable DialogSurface() => Shape(palette.Panel, Corner, QuietBorder, Dp(1));
+
+    public GradientDrawable PreviewBackdrop(Color fill) => Shape(fill, 14, QuietBorder, Dp(1));
 
     public GradientDrawable Shape(Color fill, float radius, Color? border = null, int stroke = 0)
     {
@@ -62,23 +84,140 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
         return shape;
     }
 
-    public GradientDrawable Swatch(AppTheme sample, bool selected) => Shape(Color.ParseColor(sample.WindowStart),
-        Corner, selected ? Accent : Color.ParseColor(sample.Border), Dp(selected ? 2 : 1));
+    public Drawable Swatch(AppTheme sample, bool selected) => Ripple(
+        Shape(Color.ParseColor(sample.WindowStart), InputCorner, selected ? Accent :
+            WithAlpha(Color.ParseColor(sample.Border), .60f), Dp(selected ? 2 : 1)), Color.ParseColor(sample.Text));
 
-    public void StyleButton(Button button, bool emphasized = false, bool? selected = null, float? cornerRadius = null)
+    public Drawable SwatchDot(string hex, float radius, bool darkSurface)
     {
-        bool filled = emphasized || selected == true;
-        float radius = cornerRadius ?? (Corner >= 20 ? 28 : Corner);
-        Color onAccent = Color.ParseColor(Theme.AccentText);
-        var shape = Shape(filled ? Accent : Tint(Theme.Control, .13f), radius,
-            filled ? null : Tint(Theme.Border, .12f), Dp(1));
-        Color ink = filled ? onAccent : Text;
-        var states = new[] { new[] { global::Android.Resource.Attribute.StateFocused }, Array.Empty<int>() };
-        var colors = new[] { Color.Argb(70, ink.R, ink.G, ink.B).ToArgb(), Color.Argb(38, ink.R, ink.G, ink.B).ToArgb() };
-        button.Background = new RippleDrawable(new ColorStateList(states, colors), shape, null);
+        const float ringOpacity = .18f;
+        var baseRing = QuietBorder;
+        float alpha = ringOpacity + baseRing.A / 255f * (1 - ringOpacity);
+        var ring = Mix(baseRing, darkSurface ? Color.White : Color.Black, ringOpacity / alpha);
+        return Shape(Color.ParseColor(hex), radius, WithAlpha(ring, alpha), Dp(1));
+    }
+
+    public Drawable SegmentTrack() => Shape(SubtleSurface, InputCorner, QuietBorder, Dp(1));
+
+    public Drawable Tile(bool selected) => Ripple(
+        Shape(selected ? palette.Soft : DetailSurface, InputCorner, selected ? Accent : QuietBorder, Dp(selected ? 2 : 1)), Text);
+
+    public Drawable RowBackground() => Ripple(Shape(DetailSurface, InputCorner), Text);
+
+    public Drawable InputBackground()
+    {
+        var result = new StateListDrawable();
+        result.AddState([global::Android.Resource.Attribute.StateFocused], Shape(SubtleSurface, InputCorner, Accent, Dp(1)));
+        result.AddState([], Shape(SubtleSurface, InputCorner, QuietBorder, Dp(1)));
+        return result;
+    }
+
+    public static void RemoveElevation(View view)
+    {
+        view.StateListAnimator = null;
+        view.Elevation = 0;
+        view.TranslationZ = 0;
+    }
+
+    public void StyleButton(Button button, ButtonTone tone = ButtonTone.Neutral, bool? selected = null,
+        float? cornerRadius = null)
+    {
+        bool active = selected == true;
+        bool tonal = tone == ButtonTone.Tonal && selected != false;
+        float radius = cornerRadius ?? (tone == ButtonTone.Segment ? Math.Max(0, InputCorner - 3) :
+            tone == ButtonTone.Primary && Corner >= 20 ? 24 : ButtonRadius);
+        Color fill = tone switch
+        {
+            ButtonTone.Primary => Accent,
+            ButtonTone.Tonal when tonal => palette.Soft,
+            ButtonTone.Segment when active => palette.Raised,
+            ButtonTone.Ghost or ButtonTone.Segment => Color.Transparent,
+            _ => palette.Control
+        };
+        Color? border = tone switch
+        {
+            ButtonTone.Tonal when tonal => WithAlpha(Accent, .24f),
+            ButtonTone.Neutral or ButtonTone.Tonal => WithAlpha(palette.Border, .25f),
+            _ => null
+        };
+        Color ink = tone == ButtonTone.Primary ? AccentText : active || tonal ? Accent : tone == ButtonTone.Ghost ? Muted : Text;
+        button.BackgroundTintList = null;
+        button.Background = Ripple(Shape(fill, radius, border, Dp(1)), ink, Shape(Color.White, radius));
         button.SetTextColor(ink);
+        button.SetTypeface(Typeface.Default, tone == ButtonTone.Primary || active ? TypefaceStyle.Bold : TypefaceStyle.Normal);
         button.Alpha = button.Enabled ? 1 : .5f;
         if (selected is { } value) button.Selected = value;
+        RemoveElevation(button);
+    }
+
+    private Drawable Ripple(Drawable shape, Color ink, Drawable? mask = null) => new RippleDrawable(
+        new ColorStateList([[global::Android.Resource.Attribute.StateFocused], []],
+            [WithAlpha(ink, .27f).ToArgb(), WithAlpha(ink, .15f).ToArgb()]), shape, mask);
+
+    public Drawable ProgressTrack()
+    {
+        var fill = new ClipDrawable(Shape(Accent, 5), GravityFlags.Start, ClipDrawableOrientation.Horizontal);
+        var secondary = new ClipDrawable(Shape(SubtleSurface, 5), GravityFlags.Start, ClipDrawableOrientation.Horizontal);
+        var track = new LayerDrawable([Shape(SubtleSurface, 5), secondary, fill]);
+        track.SetId(0, global::Android.Resource.Id.Background);
+        track.SetId(1, global::Android.Resource.Id.SecondaryProgress);
+        track.SetId(2, global::Android.Resource.Id.Progress);
+        for (int i = 0; i < track.NumberOfLayers; i++)
+        {
+            track.SetLayerHeight(i, Dp(5));
+            track.SetLayerGravity(i, GravityFlags.CenterVertical | GravityFlags.FillHorizontal);
+        }
+        return track;
+    }
+
+    public Drawable SeekThumb()
+    {
+        var thumb = Shape(Accent, 9, AccentText, Dp(1));
+        thumb.SetSize(Dp(18), Dp(18));
+        return thumb;
+    }
+
+    public void StyleSwitch(Switch toggle)
+    {
+        int inset = Dp(3);
+        int width = Dp(46);
+        var offTrack = Mix(palette.Control, Muted, Theme.IsDark ? .25f : .14f);
+        var offThumb = Theme.IsDark ? Mix(Color.White, Muted, .28f) : Color.White;
+        var offThumbBorder = Theme.IsDark ? (Color?)null : WithAlpha(Muted, .45f);
+        var track = new StateListDrawable();
+        track.AddState([global::Android.Resource.Attribute.StateChecked], Track(Accent));
+        track.AddState([], Track(offTrack, QuietBorder));
+        var thumb = new StateListDrawable();
+        thumb.AddState([global::Android.Resource.Attribute.StateChecked], Thumb(AccentText));
+        thumb.AddState([], Thumb(offThumb, offThumbBorder));
+
+        toggle.ShowText = false;
+        toggle.SwitchMinWidth = width;
+        toggle.SplitTrack = false;
+        toggle.TrackTintList = null;
+        toggle.ThumbTintList = null;
+        toggle.TrackDrawable = track;
+        toggle.ThumbDrawable = thumb;
+        RemoveElevation(toggle);
+
+        Drawable Track(Color fill, Color? border = null)
+        {
+            float radius = Corner >= 20 ? 13 : Math.Min(ButtonRadius, 13);
+            var shape = Shape(fill, radius, border, Dp(1));
+            shape.SetSize(width, Dp(26));
+            shape.SetPadding(inset, 0, inset, 0);
+            return shape;
+        }
+
+        Drawable Thumb(Color fill, Color? border = null)
+        {
+            var dot = Shape(fill, 10, border, Dp(1));
+            dot.SetSize(Dp(20), Dp(20));
+            var layer = new LayerDrawable([dot]);
+            layer.SetLayerInset(0, inset, inset, inset, inset);
+            layer.SetPadding(inset, inset, inset, inset);
+            return layer;
+        }
     }
 
     public void StyleTitle(TextView title)
@@ -122,17 +261,17 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
     {
         bool dark = Theme.IsDark;
         float alpha = dark ? .88f : .92f;
-        var top = Blend(Tint(Theme.Raised, dark ? .16f : .12f), Color.White, dark ? .08f : .22f);
+        var top = Mix(palette.Raised, Color.White, dark ? .06f : .22f);
         var surface = new GradientDrawable(GradientDrawable.Orientation.TopBottom,
-            [WithAlpha(top, alpha).ToArgb(), WithAlpha(Tint(Theme.Panel, .14f), alpha).ToArgb()]);
+            [WithAlpha(top, alpha).ToArgb(), WithAlpha(palette.Panel, alpha).ToArgb()]);
         surface.SetCornerRadius(Dp(32));
-        surface.SetStroke(Dp(1), WithAlpha(Tint(Theme.Border, .25f), dark ? .70f : .85f));
+        surface.SetStroke(Dp(1), WithAlpha(palette.Border, .58f));
 
         var sheen = new GradientDrawable(GradientDrawable.Orientation.TopBottom,
             [WithAlpha(Color.White, dark ? .09f : .20f).ToArgb(), Color.Transparent.ToArgb(), Color.Transparent.ToArgb()]);
         int inset = Dp(1);
         sheen.SetCornerRadius(Dp(32) - inset);
-        sheen.SetStroke(inset, WithAlpha(Color.White, dark ? .20f : .65f));
+        sheen.SetStroke(inset, WithAlpha(Color.White, dark ? .13f : .43f));
         var layers = new LayerDrawable([surface, sheen]);
         layers.SetLayerInset(1, inset, inset, inset, inset);
         return layers;
@@ -140,17 +279,57 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
     public Drawable DockTabBackground(bool selected)
     {
-        var content = selected ? Shape(WithAlpha(Tint(Theme.AccentSoft, .16f), Theme.IsDark ? .88f : .96f),
-            26, WithAlpha(Accent, .28f), Dp(1)) : null;
+        var content = selected ? Shape(WithAlpha(palette.Soft, Theme.IsDark ? .88f : .96f), 26) : null;
         return new RippleDrawable(ColorStateList.ValueOf(WithAlpha(Text, .12f)), content, Shape(Color.White, 26));
     }
 
     public Color DockTabForeground(bool selected) => selected ? Accent : Muted;
 
     public Drawable DockBackdropScrim() => new GradientDrawable(GradientDrawable.Orientation.TopBottom,
-        [Color.Transparent.ToArgb(), WithAlpha(Tint(Theme.WindowEnd, .21f), .84f).ToArgb()]);
+        [Color.Transparent.ToArgb(), WithAlpha(palette.End, .84f).ToArgb()]);
 
     public Drawable DockIcon(int index, Color color, bool selected) => new DockGlyph(index, color, selected ? 2f : 1.7f, Dp(20));
+
+    public Drawable TransportIcon(string action, Color color) => new TransportGlyph(action, color, Dp(22));
+
+    private sealed class TransportGlyph(string action, Color color, int size) : Drawable
+    {
+        public override int IntrinsicWidth => size;
+        public override int IntrinsicHeight => size;
+        public override int Opacity => (int)Format.Translucent;
+        public override void SetAlpha(int alpha) { }
+        public override void SetColorFilter(ColorFilter? colorFilter) { }
+
+        public override void Draw(Canvas canvas)
+        {
+            using var paint = new Paint(PaintFlags.AntiAlias) { Color = color };
+            using var triangle = new global::Android.Graphics.Path();
+            int saved = canvas.Save();
+            canvas.Translate(Bounds.Left, Bounds.Top);
+            canvas.Scale(Bounds.Width() / 24f, Bounds.Height() / 24f);
+            if (action == "pause")
+            {
+                canvas.DrawRoundRect(6, 4, 10, 20, 1.25f, 1.25f, paint);
+                canvas.DrawRoundRect(14, 4, 18, 20, 1.25f, 1.25f, paint);
+            }
+            else
+            {
+                if (action == "previous")
+                {
+                    canvas.Translate(24, 0);
+                    canvas.Scale(-1, 1);
+                }
+                float left = action == "play" ? 7 : 4;
+                triangle.MoveTo(left, 4.5f);
+                triangle.LineTo(left + 12, 12);
+                triangle.LineTo(left, 19.5f);
+                triangle.Close();
+                canvas.DrawPath(triangle, paint);
+                if (action != "play") canvas.DrawRoundRect(17, 4.5f, 20, 19.5f, 1, 1, paint);
+            }
+            canvas.RestoreToCount(saved);
+        }
+    }
 
     private sealed class DockGlyph(int index, Color color, float strokeWidth, int size) : Drawable
     {
@@ -229,15 +408,70 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
     private static Color WithAlpha(Color color, float alpha) =>
         Color.Argb((int)Math.Clamp(Math.Round(alpha * 255), 0, 255), color.R, color.G, color.B);
 
-    private static Color Blend(Color from, Color to, float amount)
+    private static Color Mix(Color from, Color to, float amount)
     {
-        return Color.Argb(from.A, Channel(from.R, to.R), Channel(from.G, to.G), Channel(from.B, to.B));
+        return Color.Rgb(Channel(from.R, to.R), Channel(from.G, to.G), Channel(from.B, to.B));
         int Channel(int start, int end) => (int)Math.Round(start + amount * (end - start));
     }
 
-    private Color Tint(string hex, float amount)
+    private static Palette CreatePalette(AppTheme theme, Color? cover)
     {
-        var original = Color.ParseColor(hex);
-        return cover is { } shade ? Blend(original, shade, amount) : original;
+        var text = Color.ParseColor(theme.Text);
+        var muted = Color.ParseColor(theme.Muted);
+        var onAccent = Color.ParseColor(theme.AccentText);
+        var backing = theme.IsDark ? Color.Black : Color.White;
+        var start = Surface(ThemeColor(theme.WindowStart), .12f);
+        var end = Surface(ThemeColor(theme.WindowEnd), .21f);
+        var panel = Surface(ThemeColor(theme.Panel, end), .12f);
+        var raised = Surface(ThemeColor(theme.Raised, panel), .12f);
+        var control = Surface(ThemeColor(theme.Control), .13f);
+        var soft = Surface(ThemeColor(theme.AccentSoft), .16f);
+        var border = Tint(ThemeColor(theme.Border, panel), .18f);
+        var accent = Tint(ThemeColor(theme.Accent), .17f);
+        if (theme.Id is "liquid" or "frost")
+        {
+            Color[] surfaces = [start, end, panel, raised, control, soft];
+            accent = EnsureContrast(accent, theme.IsDark ? Color.White : Color.Black, candidate =>
+                Math.Min(Contrast(candidate, onAccent), surfaces.Min(surface => Contrast(candidate, surface))));
+        }
+        return new Palette(start, end, panel, raised, control, soft, border, accent);
+
+        Color ThemeColor(string hex, Color? behind = null)
+        {
+            Color original = Color.ParseColor(hex);
+            return original.A == 255 ? original : Mix(behind ?? backing, original, original.A / 255f);
+        }
+
+        Color Tint(Color original, float amount) => cover is { } sample ? Mix(original, sample, amount) : original;
+        Color Surface(Color original, float amount)
+        {
+            if (theme.Id is not ("liquid" or "frost")) return original;
+            return EnsureContrast(Tint(original, amount), backing,
+                candidate => Math.Min(Contrast(candidate, text), Contrast(candidate, muted)));
+        }
+    }
+
+    private static Color EnsureContrast(Color color, Color toward, Func<Color, float> contrast)
+    {
+        const float minimum = 4.6f;
+        for (int step = 0; step <= 32; step++)
+        {
+            var candidate = Mix(color, toward, step / 32f);
+            if (contrast(candidate) >= minimum) return candidate;
+        }
+        return toward;
+    }
+
+    private static float Contrast(Color first, Color second)
+    {
+        float a = Luminance(first), b = Luminance(second);
+        return (Math.Max(a, b) + .05f) / (Math.Min(a, b) + .05f);
+
+        static float Luminance(Color color) => .2126f * Linear(color.R) + .7152f * Linear(color.G) + .0722f * Linear(color.B);
+        static float Linear(int channel)
+        {
+            float component = channel / 255f;
+            return component <= .04045f ? component / 12.92f : MathF.Pow((component + .055f) / 1.055f, 2.4f);
+        }
     }
 }

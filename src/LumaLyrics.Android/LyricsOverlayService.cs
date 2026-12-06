@@ -51,6 +51,7 @@ public sealed class LyricsOverlayService : Service
     private readonly Handler menuHandler = new(Looper.MainLooper!);
     private Java.Lang.Runnable? menuTimeout, menuPlacement;
     private LinearLayout? menuView;
+    private ScrollView? menuScroll;
     private WindowManagerLayoutParams? menuLayout;
     private Button? menuTranslation, menuCenter, menuPlay;
     private Button? menuOffsetReset;
@@ -531,9 +532,13 @@ public sealed class LyricsOverlayService : Service
         if (!attached || runtime.Settings.OverlayLocked || !runtime.Settings.OverlayVisible) return;
 
         var menu = new LinearLayout(this) { Orientation = Orientation.Vertical };
-        menu.SetPadding(Dp(5), Dp(5), Dp(5), Dp(5));
-        menu.Touch += (_, args) =>
+        menu.SetPadding(Dp(6), Dp(6), Dp(6), Dp(6));
+        var scroller = new ScrollView(this) { ClipToOutline = true };
+        scroller.AddView(menu, -1, -2);
+        scroller.Touch += (_, args) =>
         {
+            if (args.Event?.ActionMasked is MotionEventActions.Down or MotionEventActions.Move)
+                RestartMenuTimeout();
             if (args.Event is not { ActionMasked: MotionEventActions.Outside } touch || card is null) return;
             // The card receives the same tap and toggles the menu on release.
             int[] location = new int[2];
@@ -564,6 +569,7 @@ public sealed class LyricsOverlayService : Service
         menuOffsetButtons[4] = Add(third, "+0.5s", () => runtime.AdjustSongOffset(500));
 
         menuView = menu;
+        menuScroll = scroller;
         menuLayout = new WindowManagerLayoutParams(-2, -2, WindowManagerTypes.ApplicationOverlay,
             WindowManagerFlags.NotFocusable | WindowManagerFlags.WatchOutsideTouch | WindowManagerFlags.LayoutInScreen,
             Format.Translucent)
@@ -577,7 +583,7 @@ public sealed class LyricsOverlayService : Service
             RefreshMenu(runtime.Frame().PlayState);
             LocateMenu();
             ApplyMenuSurface();
-            window.AddView(menu, menuLayout);
+            window.AddView(scroller, menuLayout);
             RestartMenuTimeout();
         }
         catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
@@ -596,12 +602,13 @@ public sealed class LyricsOverlayService : Service
         Button Add(LinearLayout row, string text, Action action)
         {
             var button = new Button(this) { Text = text, TextSize = 12 };
-            button.SetSingleLine(true);
             button.SetAllCaps(false);
             button.SetMinimumWidth(0);
             button.SetMinWidth(0);
-            button.SetMinHeight(GetDisplayViewport().IsLandscape ? Dp(34) : Dp(40));
-            button.SetPadding(Dp(2), Dp(3), Dp(2), Dp(3));
+            int minimumHeight = GetDisplayViewport().IsLandscape ? Dp(34) : Dp(40);
+            button.SetMinimumHeight(minimumHeight);
+            button.SetMinHeight(minimumHeight);
+            button.SetPadding(Dp(2), Dp(4), Dp(2), Dp(4));
             row.AddView(button, new LinearLayout.LayoutParams(0, -2, 1)
             {
                 LeftMargin = Dp(2), RightMargin = Dp(2), TopMargin = Dp(2), BottomMargin = Dp(2)
@@ -665,6 +672,7 @@ public sealed class LyricsOverlayService : Service
         button.SetTextColor(selected ? (luminance >= 140 ? Color.Black : Color.White) : text);
         shape.SetCornerRadius(Dp(9));
         button.BackgroundTintList = null;
+        AndroidThemeRenderer.RemoveElevation(button);
         button.Background = new RippleDrawable(
             ColorStateList.ValueOf(AndroidOverlayCard.WithOpacity(selected ? Color.Gray : accent, .24f)), shape, null);
     }
@@ -677,7 +685,8 @@ public sealed class LyricsOverlayService : Service
             Opacity = Math.Max(.88, .82 + .18 * menuAppearance!.Opacity),
             CornerRatio = Math.Min(menuAppearance.CornerRatio ?? .4, .26)
         };
-        menuView!.Background = AndroidOverlayCard.Surface(appearance, menuView.MeasuredWidth, menuView.MeasuredHeight, Dp(1));
+        menuScroll!.Background = AndroidOverlayCard.Surface(appearance,
+            Math.Max(0, menuLayout!.Width), Math.Max(0, menuLayout.Height), Dp(1));
     }
 
     private void LocateMenu()
@@ -691,7 +700,7 @@ public sealed class LyricsOverlayService : Service
         int width = Math.Max(1, Math.Min(Dp(340), maxRight - minX));
         menuView!.Measure(View.MeasureSpec.MakeMeasureSpec(width, MeasureSpecMode.Exactly),
             View.MeasureSpec.MakeMeasureSpec(0, MeasureSpecMode.Unspecified));
-        int height = menuView.MeasuredHeight;
+        int height = Math.Min(menuView.MeasuredHeight, Math.Max(1, maxBottom - minY));
         int[] position = new int[2];
         card!.GetLocationOnScreen(position);
         int cardLeft = position[0], cardTop = position[1];
@@ -712,6 +721,7 @@ public sealed class LyricsOverlayService : Service
         }
         else y = cardTop - minY >= maxBottom - cardBottom ? minY : maxBottom - height;
         menuLayout!.Width = width;
+        menuLayout.Height = height;
         menuLayout.X = Math.Clamp(x, minX, Math.Max(minX, maxRight - width));
         menuLayout.Y = Math.Clamp(y, minY, Math.Max(minY, maxBottom - height));
     }
@@ -725,12 +735,12 @@ public sealed class LyricsOverlayService : Service
 
     private void PlaceMenu()
     {
-        if (menuView is null || menuLayout is null) return;
+        if (menuScroll is null || menuLayout is null) return;
         try
         {
             LocateMenu();
             ApplyMenuSurface();
-            window.UpdateViewLayout(menuView, menuLayout);
+            window.UpdateViewLayout(menuScroll, menuLayout);
         }
         catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
         {
@@ -747,9 +757,10 @@ public sealed class LyricsOverlayService : Service
 
     private void CloseMenu()
     {
-        if (menuView is not { } menu) return;
+        if (menuScroll is not { } menu) return;
         menuHandler.RemoveCallbacksAndMessages(null);
         menuView = null;
+        menuScroll = null;
         menuLayout = null;
         menuAppearance = null;
         menuTranslation = menuCenter = menuPlay = null;
