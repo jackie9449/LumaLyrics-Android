@@ -2,6 +2,19 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-06 · Android v1.3.11 (12)：苹果悬浮胶囊导航 Dock 与屏幕安全区适配
+
+- **屏幕与全面屏适配（`AndroidDockMetrics`、`MainActivity`、`AndroidThemeRenderer`）**：底层背景全屏铺展，在 API 29+ 关闭系统导航栏对比度遮罩并配置透明状态栏/导航栏；`Insets` 分别读取 `SystemBars | DisplayCutout`、`Ime` 与底部屏幕圆角半径（API 31+），动态计算 Dock 宽度（上限 `340dp` 并避让左右安全区与物理圆角）、底部浮动边距、`ScrollView` 底部留白与渐隐遮罩高度；软键盘弹出或横屏时自动隐藏底部 Dock，横屏顶部标签栏按钮设为 `WrapContent` 避免混合行高裁切。
+- **苹果悬浮胶囊 Dock 视觉设计**：竖屏底部叠加两层式高光半透明玻璃胶囊 Dock（带顶部高光细边与 1dp 描边）、自绘矢量图标与选中态内嵌胶囊，在全部 6 套主题间同步颜色、封面取色与系统动画偏好。
+- **验证结果**：
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528**、Infrastructure **1,068/1,068**，合计 **1,596 项全部通过**（0 失败、0 跳过；含 `AndroidDockMetricsTests` 6 项布局适配用例）。
+  - Android `emulator-5554`（API 37、`android-x64` Debug）实测与截图核验：
+    - 竖屏「液态玻璃」（深色）、「雾白」（浅色）与「纸间」主题下，Dock 居中悬浮在底部手势条上方（`[107, 2204][973, 2327]`），图标与胶囊选中态清晰，无系统底栏黑/白垫块遮挡；
+    - 「设置」与「词库」滑到底部时最末卡片和版本号 `Luma Lyrics v1.3.11 (12)` 完整滚出 Dock 上方；打开软键盘后 Dock 自动隐藏，收起键盘后恢复；
+    - 横屏顶栏胶囊标签高度完整显示，`logcat` 零异常、零崩溃。
+  - Android ARM64 Release 安装包构建通过（0 警告、0 错误），输出 `artifacts/LumaLyrics-android-arm64-v1.3.11-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`，经 `aapt2 dump badging` 确认 `versionCode=12`、`versionName=1.3.11`，内含 11 个 `lib/arm64-v8a/` 原生库与 `assets/Fonts/` 资源。
+- **待确认范围**：ARM64 真机安装、物理大圆角/三键导航机型及分屏窗口下的实机显示与触摸手感。
+
 ## 2026-12-05 · Android v1.3.10 (11)：悬浮歌词与设置间距修复、全语种字体扩充及按语言筛选
 
 - **UI 与悬浮卡片间距修复**：`AndroidOverlayCard` 设置 `CenterVertical`、`SetIncludeFontPadding(false)` 与 API 28+ `FallbackLineSpacing = false`，去除 `思源宋体 · 简体中文` 等 CJK/非拉丁字体的上下多余留白与跨语种回退行高膨胀；`MainActivity` 横排布局统一 `BaselineAligned = false`、加权列使用等高 `MatchParent` 并居中文本，设置页「默认字体」改为通栏按钮并在下方并排放置「导入字体 / 恢复默认」，多语言配置行放宽字体名称列宽权重（`2.4f : 1f`），弹窗列表统一内边距与行间距。

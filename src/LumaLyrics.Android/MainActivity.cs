@@ -58,6 +58,7 @@ public sealed class MainActivity : Activity
     {
         base.OnCreate(state);
         RequestWindowFeature(WindowFeatures.NoTitle);
+        Window?.SetSoftInputMode(SoftInput.AdjustResize);
         if (Window?.Attributes is { } attrs)
         {
             attrs.LayoutInDisplayCutoutMode = OperatingSystem.IsAndroidVersionAtLeast(30)
@@ -204,15 +205,16 @@ public sealed class MainActivity : Activity
         theme = new(this, AppThemes.Find(runtime.Settings.UiTheme));
         palette = runtime.Media.CurrentArtwork;
         theme.SetArtwork(palette);
-        root = Column();
-        Style(() => root.Background = theme.Background());
+        var stage = new FrameLayout(this);
+        Style(() => stage.Background = theme.Background());
+        var contentRoot = root = Column();
+        stage.AddView(contentRoot, ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent);
         if (OperatingSystem.IsAndroidVersionAtLeast(30))
         {
             if (!OperatingSystem.IsAndroidVersionAtLeast(35))
                 Window!.SetDecorFitsSystemWindows(false);
-            root.SetOnApplyWindowInsetsListener(new Insets());
         }
-        else root.SetFitsSystemWindows(true);
+        else stage.SetFitsSystemWindows(true);
         bool landscape = IsLandscape;
         if (landscape)
         {
@@ -228,28 +230,59 @@ public sealed class MainActivity : Activity
             AddTabs(header);
         }
         else Label(root, "Luma Lyrics", 23, title: true).SetPadding(Dp(18), Dp(10), Dp(18), Dp(8));
-        scroll = new ScrollView(this) { FillViewport = true };
+        var contentScroll = scroll = new ScrollView(this) { FillViewport = true };
+        contentScroll.SetClipToPadding(false);
         root.AddView(scroll, new LinearLayout.LayoutParams(-1, 0, 1));
         body = Column();
         if (landscape) body.SetPadding(Dp(12), Dp(6), Dp(12), Dp(8));
         else body.SetPadding(Dp(14), Dp(4), Dp(14), Dp(10));
         scroll.AddView(body, -1, -2);
+        View? scrim = null;
+        LinearLayout? dock = null;
         if (!landscape)
         {
-            var tabs = Row(root);
-            tabs.SetPadding(Dp(10), Dp(3), Dp(10), Dp(5));
-            Style(() => tabs.Background = theme.Card(true));
-            AddTabs(tabs);
+            var backdrop = new View(this)
+            {
+                Clickable = false, Focusable = false, ImportantForAccessibility = ImportantForAccessibility.No
+            };
+            scrim = backdrop;
+            Style(() => backdrop.Background = theme.DockBackdropScrim());
+            stage.AddView(backdrop, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(96), GravityFlags.Bottom));
+
+            dock = BuildDock();
+            stage.AddView(dock, new FrameLayout.LayoutParams(Dp(320), ViewGroup.LayoutParams.WrapContent,
+                GravityFlags.Bottom | GravityFlags.CenterHorizontal));
         }
+
+        var lastInsets = (Left: 0, Top: 0, Right: 0, NavBottom: 0, ImeBottom: 0, Corner: 0);
+        if (OperatingSystem.IsAndroidVersionAtLeast(30))
+        {
+            stage.SetOnApplyWindowInsetsListener(new Insets((left, top, right, navBottom, imeBottom, corner) =>
+            {
+                lastInsets = (left, top, right, navBottom, imeBottom, corner);
+                ApplyLastInsets();
+            }));
+        }
+        stage.LayoutChange += (_, args) =>
+        {
+            if (args.Right - args.Left != args.OldRight - args.OldLeft) ApplyLastInsets();
+        };
+        if (dock is not null)
+            dock.LayoutChange += (_, args) =>
+            {
+                if (args.Bottom - args.Top != args.OldBottom - args.OldTop) ApplyLastInsets();
+            };
+
         switch (page)
         {
             case 0: Playback(); break;
             case 1: Library(); break;
             case 2: Preferences(); break;
         }
-        SetContentView(root);
+        SetContentView(stage);
         theme.SetSystemBars(Window!);
-        root.RequestApplyInsets();
+        if (OperatingSystem.IsAndroidVersionAtLeast(30)) stage.RequestApplyInsets();
+        else stage.Post(ApplyLastInsets);
         refresh?.Invoke();
         tick?.Invoke();
         lastSettings = runtime.Settings;
@@ -263,15 +296,118 @@ public sealed class MainActivity : Activity
             body.Animate()?.Alpha(1)?.TranslationY(0)?.SetDuration(150)?.Start();
         }
 
+        void ApplyLastInsets() => ApplyDockLayout(lastInsets.Left, lastInsets.Top, lastInsets.Right,
+            lastInsets.NavBottom, lastInsets.ImeBottom, lastInsets.Corner);
+
+        void ApplyDockLayout(int safeLeft, int safeTop, int safeRight, int navBottom, int imeBottom, int bottomCornerRadius)
+        {
+            if (contentRoot.PaddingLeft != safeLeft || contentRoot.PaddingTop != safeTop || contentRoot.PaddingRight != safeRight)
+                contentRoot.SetPadding(safeLeft, safeTop, safeRight, 0);
+            var display = stage.Resources!.DisplayMetrics!;
+            int screenWidth = stage.Width > 0 ? stage.Width - stage.PaddingLeft - stage.PaddingRight : display.WidthPixels;
+            var metrics = AndroidDockMetrics.Compute(screenWidth, display.Density, safeLeft, safeRight, navBottom, imeBottom,
+                bottomCornerRadius, dock?.Height ?? 0, landscape);
+            if (contentScroll.PaddingBottom != metrics.ScrollBottomPaddingPx)
+                contentScroll.SetPadding(0, 0, 0, metrics.ScrollBottomPaddingPx);
+            if (dock is null || scrim is null) return;
+
+            var visibility = metrics.ShowDock ? ViewStates.Visible : ViewStates.Gone;
+            if (dock.Visibility != visibility) dock.Visibility = visibility;
+            if (scrim.Visibility != visibility) scrim.Visibility = visibility;
+
+            // Respect the actual viewport even in split screen where the nominal minimum width may not fit.
+            int dockWidth = Math.Min(metrics.DockWidthPx, Math.Max(0, screenWidth - 2 * metrics.HorizontalMarginPx));
+            var dockParams = (FrameLayout.LayoutParams)dock.LayoutParameters!;
+            if (dockParams.Width != dockWidth || dockParams.BottomMargin != metrics.BottomMarginPx)
+            {
+                dockParams.Width = dockWidth;
+                dockParams.BottomMargin = metrics.BottomMarginPx;
+                dock.LayoutParameters = dockParams;
+            }
+            var scrimParams = (FrameLayout.LayoutParams)scrim.LayoutParameters!;
+            if (scrimParams.Height != metrics.ScrimHeightPx)
+            {
+                scrimParams.Height = metrics.ScrimHeightPx;
+                scrim.LayoutParameters = scrimParams;
+            }
+        }
+
         void AddTabs(LinearLayout bar)
         {
             for (int i = 0; i < Pages.Length; i++)
             {
                 int index = i;
-                var tab = Button(bar, Pages[i], () => SelectPage(index), selected: () => page == index);
-                if (landscape) tab.SetMinHeight(Dp(38));
+                var tab = Button(bar, Pages[i], () => SelectPage(index), trackTheme: false);
+                ((LinearLayout.LayoutParams)tab.LayoutParameters!).Height = ViewGroup.LayoutParams.WrapContent;
+                tab.SetMinHeight(Dp(38));
+                Style(() => theme.StyleButton(tab, selected: page == index, cornerRadius: 22));
             }
         }
+    }
+
+    private LinearLayout BuildDock()
+    {
+        var dock = new LinearLayout(this)
+        {
+            Orientation = Orientation.Horizontal, BaselineAligned = false, ClipToOutline = true,
+            OutlineProvider = ViewOutlineProvider.Background, Elevation = Dp(10)
+        };
+        dock.SetGravity(GravityFlags.CenterVertical);
+        Style(() =>
+        {
+            dock.Background = theme.DockSurface();
+            dock.SetPadding(Dp(5), Dp(5), Dp(5), Dp(5));
+        });
+
+        for (int i = 0; i < Pages.Length; i++)
+        {
+            int index = i;
+            var item = new LinearLayout(this)
+            {
+                Orientation = Orientation.Vertical, Clickable = true, Focusable = true, ContentDescription = Pages[index]
+            };
+            item.SetGravity(GravityFlags.Center);
+            item.SetMinimumHeight(Dp(46));
+            var icon = new ImageView(this) { ImportantForAccessibility = ImportantForAccessibility.No };
+            var label = new TextView(this)
+            {
+                Text = Pages[index], TextSize = 11, ImportantForAccessibility = ImportantForAccessibility.No
+            };
+            label.SetSingleLine(true);
+            label.SetIncludeFontPadding(false);
+            item.AddView(icon, Dp(20), Dp(20));
+            item.AddView(label, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WrapContent, ViewGroup.LayoutParams.WrapContent)
+            {
+                TopMargin = Dp(2)
+            });
+            Style(() =>
+            {
+                bool active = page == index;
+                item.Selected = active;
+                item.Background = theme.DockTabBackground(active);
+                item.SetPadding(Dp(4), Dp(5), Dp(4), Dp(5));
+                var foreground = theme.DockTabForeground(active);
+                icon.SetImageDrawable(theme.DockIcon(index, foreground, active));
+                label.SetTextColor(foreground);
+                label.SetTypeface(Typeface.Default, active ? TypefaceStyle.Bold : TypefaceStyle.Normal);
+            });
+            item.Click += (_, _) => SelectPage(index);
+            item.Touch += (_, args) =>
+            {
+                if (args.Event is { ActionMasked: MotionEventActions.Down or MotionEventActions.Up or MotionEventActions.Cancel } touch)
+                {
+                    bool motion = ValueAnimator.AreAnimatorsEnabled();
+                    float scale = motion && touch.ActionMasked == MotionEventActions.Down ? .95f : 1f;
+                    var animator = item.Animate();
+                    animator?.Cancel();
+                    if (motion) animator?.ScaleX(scale)?.ScaleY(scale)?.SetDuration(100)?.Start();
+                    else item.ScaleX = item.ScaleY = 1f;
+                }
+                args.Handled = false;
+            };
+            dock.AddView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1));
+        }
+        return dock;
     }
 
     private void SelectPage(int index)
@@ -1831,14 +1967,18 @@ public sealed class MainActivity : Activity
         StartActivity(intent);
     }
 
-    private sealed class Insets : Java.Lang.Object, View.IOnApplyWindowInsetsListener
+    private sealed class Insets(Action<int, int, int, int, int, int> apply) : Java.Lang.Object, View.IOnApplyWindowInsetsListener
     {
         public WindowInsets OnApplyWindowInsets(View view, WindowInsets insets)
         {
             if (OperatingSystem.IsAndroidVersionAtLeast(30))
             {
-                var safe = insets.GetInsets(WindowInsets.Type.SystemBars() | WindowInsets.Type.DisplayCutout() | WindowInsets.Type.Ime());
-                view.SetPadding(safe.Left, safe.Top, safe.Right, safe.Bottom);
+                var safe = insets.GetInsets(WindowInsets.Type.SystemBars() | WindowInsets.Type.DisplayCutout());
+                int imeBottom = insets.GetInsets(WindowInsets.Type.Ime()).Bottom;
+                int corner = OperatingSystem.IsAndroidVersionAtLeast(31) ? Math.Max(
+                    insets.GetRoundedCorner((int)RoundedCornerPosition.BottomLeft)?.Radius ?? 0,
+                    insets.GetRoundedCorner((int)RoundedCornerPosition.BottomRight)?.Radius ?? 0) : 0;
+                apply(safe.Left, safe.Top, safe.Right, safe.Bottom, imeBottom, corner);
             }
             return insets;
         }

@@ -65,10 +65,10 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
     public GradientDrawable Swatch(AppTheme sample, bool selected) => Shape(Color.ParseColor(sample.WindowStart),
         Corner, selected ? Accent : Color.ParseColor(sample.Border), Dp(selected ? 2 : 1));
 
-    public void StyleButton(Button button, bool emphasized = false, bool? selected = null)
+    public void StyleButton(Button button, bool emphasized = false, bool? selected = null, float? cornerRadius = null)
     {
         bool filled = emphasized || selected == true;
-        float radius = Corner >= 20 ? 28 : Corner;
+        float radius = cornerRadius ?? (Corner >= 20 ? 28 : Corner);
         Color onAccent = Color.ParseColor(Theme.AccentText);
         var shape = Shape(filled ? Accent : Tint(Theme.Control, .13f), radius,
             filled ? null : Tint(Theme.Border, .12f), Dp(1));
@@ -93,24 +93,151 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
     public void SetSystemBars(Window window)
     {
+        if (OperatingSystem.IsAndroidVersionAtLeast(29))
+        {
+            window.NavigationBarContrastEnforced = false;
+#pragma warning disable CA1422
+            window.StatusBarContrastEnforced = false;
+#pragma warning restore CA1422
+        }
+
         const int lightStatusAndNavigation = 8 | 16;
         if (OperatingSystem.IsAndroidVersionAtLeast(30))
             window.InsetsController?.SetSystemBarsAppearance(Theme.IsDark ? 0 : lightStatusAndNavigation, lightStatusAndNavigation);
-        else
-        {
 #pragma warning disable CS0618
-            window.SetStatusBarColor(Color.ParseColor(Theme.WindowStart));
-            window.SetNavigationBarColor(Color.ParseColor(Theme.WindowEnd));
-            window.DecorView.SystemUiVisibility = (StatusBarVisibility)(Theme.IsDark ? 0 : (8192 | 16));
-#pragma warning restore CS0618
+        if (!OperatingSystem.IsAndroidVersionAtLeast(35))
+        {
+            window.SetStatusBarColor(Color.Transparent);
+            window.SetNavigationBarColor(Color.Transparent);
         }
+        if (!OperatingSystem.IsAndroidVersionAtLeast(30))
+        {
+            const int layoutBehindBars = 256 | 512 | 1024;
+            window.DecorView.SystemUiVisibility = (StatusBarVisibility)(layoutBehindBars | (Theme.IsDark ? 0 : (8192 | 16)));
+        }
+#pragma warning restore CS0618
+    }
+
+    public Drawable DockSurface()
+    {
+        bool dark = Theme.IsDark;
+        float alpha = dark ? .88f : .92f;
+        var top = Blend(Tint(Theme.Raised, dark ? .16f : .12f), Color.White, dark ? .08f : .22f);
+        var surface = new GradientDrawable(GradientDrawable.Orientation.TopBottom,
+            [WithAlpha(top, alpha).ToArgb(), WithAlpha(Tint(Theme.Panel, .14f), alpha).ToArgb()]);
+        surface.SetCornerRadius(Dp(32));
+        surface.SetStroke(Dp(1), WithAlpha(Tint(Theme.Border, .25f), dark ? .70f : .85f));
+
+        var sheen = new GradientDrawable(GradientDrawable.Orientation.TopBottom,
+            [WithAlpha(Color.White, dark ? .09f : .20f).ToArgb(), Color.Transparent.ToArgb(), Color.Transparent.ToArgb()]);
+        int inset = Dp(1);
+        sheen.SetCornerRadius(Dp(32) - inset);
+        sheen.SetStroke(inset, WithAlpha(Color.White, dark ? .20f : .65f));
+        var layers = new LayerDrawable([surface, sheen]);
+        layers.SetLayerInset(1, inset, inset, inset, inset);
+        return layers;
+    }
+
+    public Drawable DockTabBackground(bool selected)
+    {
+        var content = selected ? Shape(WithAlpha(Tint(Theme.AccentSoft, .16f), Theme.IsDark ? .88f : .96f),
+            26, WithAlpha(Accent, .28f), Dp(1)) : null;
+        return new RippleDrawable(ColorStateList.ValueOf(WithAlpha(Text, .12f)), content, Shape(Color.White, 26));
+    }
+
+    public Color DockTabForeground(bool selected) => selected ? Accent : Muted;
+
+    public Drawable DockBackdropScrim() => new GradientDrawable(GradientDrawable.Orientation.TopBottom,
+        [Color.Transparent.ToArgb(), WithAlpha(Tint(Theme.WindowEnd, .21f), .84f).ToArgb()]);
+
+    public Drawable DockIcon(int index, Color color, bool selected) => new DockGlyph(index, color, selected ? 2f : 1.7f, Dp(20));
+
+    private sealed class DockGlyph(int index, Color color, float strokeWidth, int size) : Drawable
+    {
+        private readonly Paint paint = new(PaintFlags.AntiAlias)
+        {
+            Color = color, StrokeWidth = strokeWidth, StrokeCap = Paint.Cap.Round, StrokeJoin = Paint.Join.Round
+        };
+
+        public override int IntrinsicWidth => size;
+        public override int IntrinsicHeight => size;
+        public override int Opacity => (int)Format.Translucent;
+
+        public override void SetAlpha(int alpha)
+        {
+            paint.Alpha = alpha;
+            InvalidateSelf();
+        }
+
+        public override void SetColorFilter(ColorFilter? colorFilter)
+        {
+            paint.SetColorFilter(colorFilter);
+            InvalidateSelf();
+        }
+
+        public override void Draw(Canvas canvas)
+        {
+            var bounds = Bounds;
+            int saved = canvas.Save();
+            canvas.Translate(bounds.Left, bounds.Top);
+            canvas.Scale(bounds.Width() / 24f, bounds.Height() / 24f);
+            paint.SetStyle(Paint.Style.Stroke);
+            switch (index)
+            {
+                case 0:
+                    canvas.DrawLine(8.6f, 17.6f, 8.6f, 6.8f, paint);
+                    canvas.DrawLine(19.2f, 15.1f, 19.2f, 4.3f, paint);
+                    canvas.DrawLine(8.6f, 6.8f, 19.2f, 4.3f, paint);
+                    canvas.DrawLine(8.6f, 9.1f, 19.2f, 6.6f, paint);
+                    paint.SetStyle(Paint.Style.Fill);
+                    canvas.DrawOval(3.1f, 16.1f, 9.3f, 20.7f, paint);
+                    canvas.DrawOval(13.7f, 13.6f, 19.9f, 18.2f, paint);
+                    break;
+                case 1:
+                    canvas.DrawLine(7.3f, 4.2f, 17.1f, 4.2f, paint);
+                    canvas.DrawRoundRect(3.5f, 7.2f, 20.5f, 20.5f, 2.8f, 2.8f, paint);
+                    canvas.DrawLine(12.3f, 11.7f, 16.9f, 11.7f, paint);
+                    canvas.DrawLine(12.3f, 15.9f, 16.9f, 15.9f, paint);
+                    canvas.DrawLine(8.7f, 11.7f, 8.7f, 15.6f, paint);
+                    paint.SetStyle(Paint.Style.Fill);
+                    canvas.DrawOval(6.2f, 14.7f, 9.4f, 17.2f, paint);
+                    break;
+                case 2:
+                    Slider(5.5f, 9);
+                    Slider(12, 15.5f);
+                    Slider(18.5f, 10.5f);
+                    break;
+            }
+            canvas.RestoreToCount(saved);
+
+            void Slider(float y, float thumb)
+            {
+                const float radius = 2f;
+                canvas.DrawLine(3.6f, y, thumb - radius, y, paint);
+                canvas.DrawLine(thumb + radius, y, 20.4f, y, paint);
+                canvas.DrawCircle(thumb, y, radius, paint);
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) paint.Dispose();
+            base.Dispose(disposing);
+        }
+    }
+
+    private static Color WithAlpha(Color color, float alpha) =>
+        Color.Argb((int)Math.Clamp(Math.Round(alpha * 255), 0, 255), color.R, color.G, color.B);
+
+    private static Color Blend(Color from, Color to, float amount)
+    {
+        return Color.Argb(from.A, Channel(from.R, to.R), Channel(from.G, to.G), Channel(from.B, to.B));
+        int Channel(int start, int end) => (int)Math.Round(start + amount * (end - start));
     }
 
     private Color Tint(string hex, float amount)
     {
         var original = Color.ParseColor(hex);
-        if (cover is not { } shade) return original;
-        return Color.Argb(original.A, Blend(original.R, shade.R), Blend(original.G, shade.G), Blend(original.B, shade.B));
-        int Blend(int from, int to) => (int)Math.Round(from + amount * (to - from));
+        return cover is { } shade ? Blend(original, shade, amount) : original;
     }
 }
