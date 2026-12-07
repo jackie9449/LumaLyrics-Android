@@ -156,7 +156,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
 
     private void ApplySurface()
     {
-        Background = Surface(appearance, Width, Height, Dp(1), windowAlpha);
+        Background = Surface(appearance, Width, Height, Dp(1), Resources!.DisplayMetrics!.Density, windowAlpha);
         InvalidateOutline();
     }
 
@@ -170,12 +170,14 @@ internal sealed class AndroidOverlayCard : LinearLayout
         }
     }
 
-    internal static GradientDrawable Surface(OverlayAppearance appearance, int width, int height, int stroke, float windowAlpha = 1)
+    internal static Drawable Surface(OverlayAppearance appearance, int width, int height, int stroke, float density, float windowAlpha = 1)
     {
         float effect = (float)appearance.BackgroundEffectOpacity();
         float opacity = Math.Clamp((float)appearance.Opacity / windowAlpha, 0, 1) * effect;
         var bottom = Color.ParseColor(appearance.Background);
         var accent = Color.ParseColor(appearance.Accent);
+        if (appearance.Material == "liquid" && !appearance.Transparent && opacity > 0)
+            return new LiquidOverlayGlassDrawable(appearance, bottom, accent, density, opacity);
         float light = .26f * (float)appearance.GlassIntensity;
         var top = Color.Rgb(
             (int)(bottom.R + (accent.R - bottom.R) * light),

@@ -1,0 +1,889 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.Versioning;
+using Android.Content;
+using Android.Content.PM;
+using Android.Graphics;
+using Android.Graphics.Drawables;
+using Android.Views;
+using Android.Widget;
+using LumaLyrics.Infrastructure;
+using Path = Android.Graphics.Path;
+
+namespace LumaLyrics.Android;
+
+internal enum LiquidGlassVariant
+{
+    Card, RaisedCard, Dialog, Dock, DockPill, FloatingIsland, RecessedWell,
+    ButtonNeutral, ButtonTonal, ButtonPrimary, SegmentActive, Badge, ThemeSwatch
+}
+
+internal readonly record struct LiquidAtmosphereColors(
+    Color WindowStart, Color WindowEnd, Color Glow, Color GlowSecondary, Color Accent)
+{
+    public LiquidAtmosphereColors BlendTo(LiquidAtmosphereColors target, float amount) => new(
+        LiquidOptics.Mix(WindowStart, target.WindowStart, amount),
+        LiquidOptics.Mix(WindowEnd, target.WindowEnd, amount),
+        LiquidOptics.Mix(Glow, target.Glow, amount),
+        LiquidOptics.Mix(GlowSecondary, target.GlowSecondary, amount),
+        LiquidOptics.Mix(Accent, target.Accent, amount));
+}
+
+internal static class LiquidOptics
+{
+    public static Color Alpha(Color color, float opacity) =>
+        Color.Argb((int)MathF.Round(255 * Math.Clamp(opacity, 0f, 1f)), color.R, color.G, color.B);
+
+    public static Color Mix(Color from, Color to, float amount) =>
+        Color.Rgb(Channel(from.R, to.R, amount), Channel(from.G, to.G, amount), Channel(from.B, to.B, amount));
+
+    private static int Channel(int from, int to, float amount) => (int)MathF.Round(from + (to - from) * amount);
+}
+
+internal sealed class LiquidAtmosphereDrawable(LiquidAtmosphereColors colors) : Drawable
+{
+    private readonly Paint paint = new();
+    private readonly Matrix drift = new();
+    private Shader? baseShader, mainGlow, sideGlow, dockGlow, vignette;
+    private LiquidAtmosphereColors colors = colors;
+    private float phase;
+    private int opacity = 255;
+    public LiquidAtmosphereColors Colors => colors;
+    public override int Opacity => (int)Format.Translucent;
+
+    public void UpdateColors(LiquidAtmosphereColors value)
+    {
+        if (colors == value) return;
+        colors = value;
+        RebuildColors(Bounds);
+        InvalidateSelf();
+    }
+
+    public void SetPhase(float value)
+    {
+        if (phase == value) return;
+        phase = value;
+        ApplyDrift(Bounds);
+        InvalidateSelf();
+    }
+
+    protected override void OnBoundsChange(Rect bounds)
+    {
+        base.OnBoundsChange(bounds);
+        if (bounds.IsEmpty) return;
+        RebuildColors(bounds);
+        float w = bounds.Width(), h = bounds.Height();
+        vignette?.Dispose();
+        vignette = new RadialGradient(0, 0, 1,
+            [0, 0, 0x20000510], [0f, .70f, 1f], Shader.TileMode.Clamp!);
+        using var matrix = new Matrix();
+        matrix.SetScale(w * .69f, h * .73f);
+        matrix.PostTranslate(bounds.Left + w * .50f, bounds.Top + h * .46f);
+        vignette.SetLocalMatrix(matrix);
+    }
+
+    private void RebuildColors(Rect bounds)
+    {
+        if (bounds.IsEmpty) return;
+        float x = bounds.Left, y = bounds.Top, w = bounds.Width(), h = bounds.Height();
+        float span = Math.Max(w, h);
+        baseShader?.Dispose();
+        baseShader = new LinearGradient(x, y, x + w * .28f, y + h,
+            [colors.WindowStart.ToArgb(), LiquidOptics.Mix(colors.WindowStart, colors.WindowEnd, .43f).ToArgb(),
+                colors.WindowEnd.ToArgb()], [0f, .53f, 1f], Shader.TileMode.Clamp!);
+        mainGlow?.Dispose();
+        sideGlow?.Dispose();
+        dockGlow?.Dispose();
+        mainGlow = Glow(x + w * .17f, y + h * .13f, span * .64f, colors.Glow, .48f);
+        sideGlow = Glow(x + w * .93f, y + h * .62f, span * .54f, colors.GlowSecondary, .38f);
+        dockGlow = Glow(x + w * .64f, y + h * .99f, span * .44f, colors.Accent, .15f);
+        ApplyDrift(bounds);
+
+        static RadialGradient Glow(float x, float y, float radius, Color color, float alpha) => new(x, y, radius,
+            [LiquidOptics.Alpha(color, alpha).ToArgb(), LiquidOptics.Alpha(color, alpha * .40f).ToArgb(),
+                LiquidOptics.Alpha(color, 0).ToArgb()], [0f, .45f, 1f], Shader.TileMode.Clamp!);
+    }
+
+    private void ApplyDrift(Rect bounds)
+    {
+        float angle = phase * MathF.Tau;
+        float dx = MathF.Sin(angle) * bounds.Width(), dy = MathF.Sin(angle * 2) * bounds.Height();
+        Shift(mainGlow, dx * .035f, dy * .018f);
+        Shift(sideGlow, -dx * .045f, dy * .021f);
+        Shift(dockGlow, dx * .025f, -dy * .009f);
+
+        void Shift(Shader? shader, float x, float y)
+        {
+            drift.SetTranslate(x, y);
+            shader?.SetLocalMatrix(drift);
+        }
+    }
+
+    public override void Draw(Canvas canvas)
+    {
+        var bounds = Bounds;
+        if (baseShader is null || bounds.IsEmpty) return;
+        paint.Alpha = opacity;
+        DrawLayer(baseShader);
+        DrawLayer(mainGlow);
+        DrawLayer(sideGlow);
+        DrawLayer(dockGlow);
+        DrawLayer(vignette);
+        paint.SetShader(null);
+
+        void DrawLayer(Shader? shader)
+        {
+            if (shader is null) return;
+            paint.SetShader(shader);
+            canvas.DrawRect(bounds, paint);
+        }
+    }
+
+    public override void SetAlpha(int alpha)
+    {
+        opacity = alpha;
+        InvalidateSelf();
+    }
+
+    public override void SetColorFilter(ColorFilter? filter)
+    {
+        paint.SetColorFilter(filter);
+        InvalidateSelf();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            paint.Dispose();
+            drift.Dispose();
+            baseShader?.Dispose();
+            mainGlow?.Dispose();
+            sideGlow?.Dispose();
+            dockGlow?.Dispose();
+            vignette?.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
+internal class LiquidGlassSurfaceDrawable : Drawable
+{
+    private static readonly Color Ice = Color.Rgb(203, 234, 255);
+    private static readonly Color Cold = Color.Rgb(136, 201, 232);
+    private readonly Paint paint = new(PaintFlags.AntiAlias);
+    private readonly RectF box = new();
+    private readonly RectF inset = new();
+    private readonly Path outline = new();
+    private readonly float radius, density, alphaScale;
+    private readonly LiquidGlassVariant variant;
+    private readonly Color tint, accent, glow;
+    private readonly bool backdropActive, focused, border;
+    private readonly float? overlayIntensity;
+    private Shader? body, grazingSheen, meniscus, rim, bevel;
+    private float rimWidth;
+    private int opacity = 255, intrinsicWidth = -1, intrinsicHeight = -1, horizontalPadding;
+    private bool frameOnly;
+
+    public LiquidGlassSurfaceDrawable(float cornerRadiusPx, LiquidGlassVariant variant, Color tintColor,
+        Color accentColor, Color glowColor, float density, bool backdropActive = false,
+        float alphaScale = 1f, bool focused = false)
+        : this(cornerRadiusPx, variant, tintColor, accentColor, glowColor, density, backdropActive,
+            alphaScale, focused, null, true) { }
+
+    protected LiquidGlassSurfaceDrawable(float cornerRadiusPx, LiquidGlassVariant variant, Color tintColor,
+        Color accentColor, Color glowColor, float density, bool backdropActive, float alphaScale,
+        bool focused, float? overlayIntensity, bool border)
+    {
+        radius = cornerRadiusPx;
+        this.variant = variant;
+        tint = tintColor;
+        accent = accentColor;
+        glow = glowColor;
+        this.density = density;
+        this.backdropActive = backdropActive;
+        this.alphaScale = alphaScale;
+        this.focused = focused;
+        this.overlayIntensity = overlayIntensity;
+        this.border = border;
+    }
+
+    public override int Opacity => (int)Format.Translucent;
+    public override int IntrinsicWidth => intrinsicWidth;
+    public override int IntrinsicHeight => intrinsicHeight;
+
+    public override ConstantState GetConstantState() => new SurfaceConstantState(radius, variant, tint, accent, glow,
+        density, backdropActive, alphaScale, focused, (intrinsicWidth, intrinsicHeight, horizontalPadding), frameOnly);
+
+    internal sealed class SurfaceConstantState(float radius, LiquidGlassVariant variant, Color tint, Color accent,
+        Color glow, float density, bool backdropActive, float alphaScale, bool focused,
+        (int Width, int Height, int Padding) size, bool frameOnly) : ConstantState
+    {
+        public override ConfigChanges ChangingConfigurations => 0;
+
+        public override Drawable NewDrawable() =>
+            new LiquidGlassSurfaceDrawable(radius, variant, tint, accent, glow, density, backdropActive, alphaScale, focused)
+            {
+                intrinsicWidth = size.Width,
+                intrinsicHeight = size.Height,
+                horizontalPadding = size.Padding,
+                frameOnly = frameOnly
+            };
+    }
+
+    public LiquidGlassSurfaceDrawable WithSize(int width, int height, int padding = 0)
+    {
+        (intrinsicWidth, intrinsicHeight, horizontalPadding) = (width, height, padding);
+        return this;
+    }
+
+    public LiquidGlassSurfaceDrawable AsFrame()
+    {
+        frameOnly = true;
+        return this;
+    }
+
+    public override bool GetPadding(Rect padding)
+    {
+        padding.Set(horizontalPadding, 0, horizontalPadding, 0);
+        return horizontalPadding != 0;
+    }
+
+    protected virtual float ResolveRadius(Rect bounds) => Math.Min(radius, Math.Min(bounds.Width(), bounds.Height()) / 2f);
+
+    public override void GetOutline(Outline target)
+    {
+        if (!Bounds.IsEmpty) target.SetRoundRect(Bounds, ResolveRadius(Bounds));
+        target.Alpha = 1f;
+    }
+
+    protected override void OnBoundsChange(Rect bounds)
+    {
+        base.OnBoundsChange(bounds);
+        if (bounds.IsEmpty) return;
+        ClearShaders();
+        box.Set(bounds);
+        float w = box.Width(), h = box.Height();
+        outline.Reset();
+        float r = ResolveRadius(bounds);
+        outline.AddRoundRect(box, r, r, Path.Direction.Cw!);
+        float x = box.Left, y = box.Top;
+        bool recessed = variant is LiquidGlassVariant.RecessedWell or LiquidGlassVariant.Badge;
+        bool selected = focused && variant is LiquidGlassVariant.ButtonNeutral or LiquidGlassVariant.ButtonTonal
+            or LiquidGlassVariant.SegmentActive;
+        var (top, bottom, topAlpha, bottomAlpha) = variant switch
+        {
+            _ when selected => (LiquidOptics.Mix(tint, accent, .26f), tint, .66f, .58f),
+            LiquidGlassVariant.Dock when backdropActive => (glow, tint, .22f, .32f),
+            LiquidGlassVariant.FloatingIsland when backdropActive => (glow, tint, .30f, .40f),
+            LiquidGlassVariant.Dock or LiquidGlassVariant.FloatingIsland => (LiquidOptics.Mix(tint, glow, .20f), tint, .76f, .81f),
+            LiquidGlassVariant.Card => (LiquidOptics.Mix(tint, glow, .15f), tint, .56f, .64f),
+            LiquidGlassVariant.RaisedCard => (LiquidOptics.Mix(tint, glow, .22f), tint, .64f, .72f),
+            LiquidGlassVariant.Dialog => (LiquidOptics.Mix(tint, glow, .15f), tint, .82f, .87f),
+            LiquidGlassVariant.DockPill => (LiquidOptics.Mix(glow, accent, .46f), tint, .40f, .50f),
+            LiquidGlassVariant.RecessedWell or LiquidGlassVariant.Badge =>
+                (LiquidOptics.Mix(tint, Color.Black, .58f), tint, .44f, .34f),
+            LiquidGlassVariant.ButtonPrimary =>
+                (LiquidOptics.Mix(accent, Color.White, .30f), LiquidOptics.Mix(accent, glow, .08f), 1f, .98f),
+            LiquidGlassVariant.ButtonTonal => (LiquidOptics.Mix(tint, glow, .12f), tint, .67f, .57f),
+            LiquidGlassVariant.ThemeSwatch => (tint, LiquidOptics.Mix(tint, glow, .65f), .98f, .98f),
+            _ => (LiquidOptics.Mix(tint, glow, .17f), tint, .56f, .64f)
+        };
+        float opticalStrength = 1f;
+        if (overlayIntensity is { } intensity)
+        {
+            opticalStrength = Math.Clamp(intensity, 0f, 1f);
+            top = LiquidOptics.Mix(tint, accent, .26f * opticalStrength);
+            bottom = tint;
+            topAlpha = bottomAlpha = 1f;
+        }
+        body = Gradient(x, y, x + w * (variant == LiquidGlassVariant.ThemeSwatch ? .84f : .16f), y + h,
+            [LiquidOptics.Alpha(top, topAlpha), LiquidOptics.Alpha(bottom, bottomAlpha)]);
+
+        var (sheen, rimTop, rimSide, rimBottom, width, bevelStrength) = variant switch
+        {
+            _ when overlayIntensity is not null => (.18f, .68f, .068f, .238f, 1.04f, .30f),
+            _ when selected => (.075f, .76f, .18f, .34f, 1.05f, 0f),
+            LiquidGlassVariant.Dock or LiquidGlassVariant.FloatingIsland or LiquidGlassVariant.Dialog =>
+                (.13f, .82f, .07f, .36f, 1.05f, .26f),
+            LiquidGlassVariant.DockPill => (.12f, .76f, .10f, .32f, 1.05f, .26f),
+            LiquidGlassVariant.ButtonPrimary => (.14f, .82f, .07f, .36f, 1.05f, .26f),
+            LiquidGlassVariant.Card => (.035f, .34f, .05f, .13f, .88f, 0f),
+            LiquidGlassVariant.RaisedCard => (.055f, .40f, .05f, .13f, .88f, .10f),
+            LiquidGlassVariant.ThemeSwatch => (.12f, .68f, .07f, .24f, 1.04f, 0f),
+            _ => (recessed ? 0f : .02f, .22f, .04f, .08f, .88f, 0f)
+        };
+        rimWidth = width;
+        var ice = overlayIntensity is null ? Ice : LiquidOptics.Mix(Color.White, accent, .30f);
+        if (sheen > 0 && opticalStrength > 0)
+            grazingSheen = Gradient(x, y, x, y + MathF.Min(h * .36f, 18f * density),
+                [LiquidOptics.Alpha(ice, sheen * opticalStrength), LiquidOptics.Alpha(ice, 0)]);
+        if (variant is LiquidGlassVariant.Card or LiquidGlassVariant.RaisedCard or LiquidGlassVariant.Dialog
+            or LiquidGlassVariant.Dock or LiquidGlassVariant.DockPill or LiquidGlassVariant.FloatingIsland)
+        {
+            var shadow = LiquidOptics.Mix(tint, Color.Black, .81f);
+            meniscus = Gradient(x, y + h * .66f, x, y + h - density * 1.5f,
+                [LiquidOptics.Alpha(shadow, 0), LiquidOptics.Alpha(shadow, .38f * opticalStrength)]);
+        }
+        if (border || overlayIntensity is null)
+        {
+            var secondary = overlayIntensity is null ? Cold : accent;
+            float diagonal = (w + h) * .5f;
+            rim = Gradient(x, y, x + diagonal, y + diagonal,
+                [LiquidOptics.Alpha(focused ? accent : Color.White, rimTop),
+                    LiquidOptics.Alpha(focused ? accent : ice, rimTop * .625f),
+                    LiquidOptics.Alpha(focused ? accent : Color.White, rimSide),
+                    LiquidOptics.Alpha(focused ? accent : secondary, rimBottom)], [0f, .19f, .61f, 1f]);
+        }
+        if (bevelStrength > 0 && opticalStrength > 0)
+            bevel = Gradient(x, y, x, y + h * .62f,
+                [LiquidOptics.Alpha(ice, bevelStrength * opticalStrength), LiquidOptics.Alpha(ice, 0)]);
+    }
+
+    private static LinearGradient Gradient(float x0, float y0, float x1, float y1, Color[] colors, float[]? stops = null) =>
+        new(x0, y0, x1, y1, Array.ConvertAll(colors, color => color.ToArgb()), stops, Shader.TileMode.Clamp!);
+
+    public override void Draw(Canvas canvas)
+    {
+        if (body is null || Bounds.IsEmpty || alphaScale <= 0) return;
+        float r = ResolveRadius(Bounds);
+        paint.Alpha = (int)MathF.Round(opacity * alphaScale);
+        if (!frameOnly)
+        {
+            paint.SetStyle(Paint.Style.Fill);
+            paint.SetShader(body);
+            canvas.DrawPath(outline, paint);
+            if (grazingSheen is not null)
+            {
+                paint.SetShader(grazingSheen);
+                canvas.DrawPath(outline, paint);
+            }
+        }
+
+        paint.SetStyle(Paint.Style.Stroke);
+        Stroke(meniscus, 1.5f, 1.25f);
+        if (variant == LiquidGlassVariant.ThemeSwatch && focused)
+        {
+            paint.SetShader(null);
+            paint.Color = LiquidOptics.Alpha(accent, .28f * opacity / 255f);
+            paint.StrokeWidth = 2.6f * density;
+            canvas.DrawPath(outline, paint);
+            paint.Alpha = (int)MathF.Round(opacity * alphaScale);
+        }
+        Stroke(rim, rimWidth * .5f, rimWidth);
+        Stroke(bevel, 1.25f, .75f);
+        paint.SetShader(null);
+
+        void Stroke(Shader? shader, float offsetDp, float widthDp)
+        {
+            if (shader is null) return;
+            float offset = offsetDp * density;
+            if (box.Width() <= 2 * offset || box.Height() <= 2 * offset) return;
+            inset.Set(box);
+            inset.Inset(offset, offset);
+            paint.StrokeWidth = widthDp * density;
+            paint.SetShader(shader);
+            float corner = Math.Max(0, r - offset);
+            canvas.DrawRoundRect(inset, corner, corner, paint);
+        }
+    }
+
+    public override void SetAlpha(int alpha)
+    {
+        opacity = alpha;
+        InvalidateSelf();
+    }
+
+    public override void SetColorFilter(ColorFilter? filter)
+    {
+        paint.SetColorFilter(filter);
+        InvalidateSelf();
+    }
+
+    private void ClearShaders()
+    {
+        body?.Dispose();
+        grazingSheen?.Dispose();
+        meniscus?.Dispose();
+        rim?.Dispose();
+        bevel?.Dispose();
+        body = grazingSheen = meniscus = rim = bevel = null;
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            ClearShaders();
+            paint.Dispose();
+            box.Dispose();
+            inset.Dispose();
+            outline.Dispose();
+        }
+        base.Dispose(disposing);
+    }
+}
+
+internal sealed class LiquidOverlayGlassDrawable : LiquidGlassSurfaceDrawable
+{
+    private readonly OverlayAppearance appearance;
+    private readonly Color tint, accent;
+    private readonly float density, opacity;
+
+    public LiquidOverlayGlassDrawable(OverlayAppearance appearance, Color tint, Color accent, float density, float opacity)
+        : base(0, LiquidGlassVariant.FloatingIsland, tint, accent, accent, density, backdropActive: false,
+            alphaScale: opacity, focused: false, overlayIntensity: (float)appearance.GlassIntensity, border: appearance.Border)
+    {
+        this.appearance = appearance;
+        this.tint = tint;
+        this.accent = accent;
+        this.density = density;
+        this.opacity = opacity;
+    }
+
+    protected override float ResolveRadius(Rect bounds) =>
+        (float)appearance.ResolveCornerRadius(bounds.Width(), bounds.Height());
+
+    public override ConstantState GetConstantState() => new OverlayConstantState(appearance, tint, accent, density, opacity);
+
+    private sealed class OverlayConstantState(OverlayAppearance appearance, Color tint, Color accent,
+        float density, float opacity) : ConstantState
+    {
+        public override ConfigChanges ChangingConfigurations => 0;
+
+        public override Drawable NewDrawable() => new LiquidOverlayGlassDrawable(appearance, tint, accent, density, opacity);
+    }
+}
+
+internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(context)
+{
+    private const long CaptureIntervalMs = 48L;
+    private readonly List<LiquidGlassLensView> lenses = [];
+    private RenderNode? backdropNode;
+    private Java.Lang.Runnable? lensNotify, cooldownRefresh;
+    private bool captureEnabled, isCapturing, captureFailed, lensNotifyQueued;
+    private bool backdropDirty = true, captureCooldownQueued;
+    private long lastCaptureUptimeMs;
+    private (int Left, int Top, int Right, int Bottom) capturedBounds;
+    public LiquidAtmosphereDrawable? Atmosphere { get; set; }
+    public bool HasBackdrop { get; private set; }
+    public long BackdropGeneration { get; private set; }
+
+    public bool CaptureEnabled
+    {
+        get => captureEnabled;
+        set
+        {
+            if (captureEnabled == value) return;
+            captureEnabled = value;
+            if (!value && OperatingSystem.IsAndroidVersionAtLeast(31)) ReleaseBackdrop();
+            NotifyBackdropChanged();
+        }
+    }
+
+    internal void Register(LiquidGlassLensView lens)
+    {
+        if (!lenses.Contains(lens)) lenses.Add(lens);
+        NotifyBackdropChanged();
+    }
+
+    internal void Unregister(LiquidGlassLensView lens) => lenses.Remove(lens);
+
+    public void NotifyBackdropChanged(bool atmosphereChanged = false)
+    {
+        backdropDirty = true;
+        if (atmosphereChanged) InvalidateAtmosphereOnly();
+        if (!captureEnabled || captureFailed || !IsAttachedToWindow || !OperatingSystem.IsAndroidVersionAtLeast(31)
+            || !lenses.Exists(static lens => lens.WantsBackdrop))
+            return;
+
+        long elapsed = global::Android.OS.SystemClock.UptimeMillis() - lastCaptureUptimeMs;
+        if (elapsed >= CaptureIntervalMs)
+        {
+            if (!atmosphereChanged) Invalidate();
+        }
+        else QueueCaptureCooldown(CaptureIntervalMs - elapsed);
+    }
+
+    public void InvalidateAtmosphereOnly() => Invalidate();
+
+    private void QueueCaptureCooldown(long delay)
+    {
+        if (captureCooldownQueued) return;
+        captureCooldownQueued = true;
+        cooldownRefresh ??= new Java.Lang.Runnable(() =>
+        {
+            captureCooldownQueued = false;
+            if (backdropDirty && IsAttachedToWindow) Invalidate();
+        });
+        PostDelayed(cooldownRefresh, delay);
+    }
+
+    private void QueueLensRefresh()
+    {
+        if (!captureEnabled || captureFailed || lensNotifyQueued || lenses.Count == 0 || !IsAttachedToWindow) return;
+        lensNotifyQueued = true;
+        lensNotify ??= new Java.Lang.Runnable(() =>
+        {
+            lensNotifyQueued = false;
+            if (!captureEnabled || !HasBackdrop) return;
+            foreach (var lens in lenses)
+                if (lens.WantsBackdrop) lens.Invalidate();
+        });
+        PostOnAnimation(lensNotify);
+    }
+
+    protected override void DispatchDraw(Canvas canvas)
+    {
+        DrawAtmosphere(canvas);
+        base.DispatchDraw(canvas);
+
+        if (isCapturing || !backdropDirty || !captureEnabled || captureFailed || Width <= 0 || Height <= 0
+            || !canvas.IsHardwareAccelerated || !OperatingSystem.IsAndroidVersionAtLeast(31)
+            || !lenses.Exists(static lens => lens.WantsBackdrop))
+            return;
+
+        // Other draws can arrive before the cooldown callback, including atmosphere-only updates.
+        long now = global::Android.OS.SystemClock.UptimeMillis();
+        long elapsed = now - lastCaptureUptimeMs;
+        if (elapsed < CaptureIntervalMs)
+        {
+            QueueCaptureCooldown(CaptureIntervalMs - elapsed);
+            return;
+        }
+        backdropDirty = false;
+        lastCaptureUptimeMs = now;
+
+        using var captureRect = new Rect();
+        foreach (var lens in lenses)
+        {
+            if (!lens.WantsBackdrop) continue;
+            var (x, y) = lens.SceneOffset();
+            captureRect.Union((int)MathF.Floor(-x), (int)MathF.Floor(-y),
+                (int)MathF.Ceiling(lens.Width - x), (int)MathF.Ceiling(lens.Height - y));
+        }
+        if (captureRect.IsEmpty) return;
+        int margin = (int)MathF.Ceiling(24f * Resources!.DisplayMetrics!.Density);
+        captureRect.Inset(-margin, -margin);
+        if (captureRect.Intersect(0, 0, Width, Height)) CaptureBackdrop(captureRect);
+    }
+
+    internal bool CoversLens(float left, float top, int width, int height) =>
+        HasBackdrop && left >= capturedBounds.Left && top >= capturedBounds.Top
+        && left + width <= capturedBounds.Right && top + height <= capturedBounds.Bottom;
+
+    private void DrawAtmosphere(Canvas canvas)
+    {
+        Atmosphere?.SetBounds(0, 0, Width, Height);
+        Atmosphere?.Draw(canvas);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void CaptureBackdrop(Rect captureRect)
+    {
+        isCapturing = true;
+        try
+        {
+            var node = backdropNode ??= new RenderNode("Luma liquid scene");
+            node.SetPosition(0, 0, Width, Height);
+            var recording = node.BeginRecording(Width, Height);
+            try
+            {
+                recording.ClipRect(captureRect);
+                DrawAtmosphere(recording);
+                base.DispatchDraw(recording);
+            }
+            finally { node.EndRecording(); }
+            capturedBounds = (captureRect.Left, captureRect.Top, captureRect.Right, captureRect.Bottom);
+            BackdropGeneration++;
+            HasBackdrop = true;
+            QueueLensRefresh();
+        }
+        catch (Java.Lang.RuntimeException error)
+        {
+            global::Android.Util.Log.Warn("LumaLiquidGlass", $"Scene capture unavailable: {error.Message}");
+            captureFailed = true;
+            ReleaseBackdrop();
+        }
+        finally { isCapturing = false; }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    internal bool DrawBackdropNode(Canvas canvas)
+    {
+        if (!HasBackdrop || !canvas.IsHardwareAccelerated || backdropNode is not { } node || !node.HasDisplayList)
+            return false;
+        canvas.DrawRenderNode(node);
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void ReleaseBackdrop()
+    {
+        HasBackdrop = false;
+        backdropDirty = true;
+        foreach (var lens in lenses) lens.OnBackdropReleased();
+        backdropNode?.DiscardDisplayList();
+        backdropNode?.Dispose();
+        backdropNode = null;
+    }
+
+    protected override void OnDetachedFromWindow()
+    {
+        if (cooldownRefresh is { } cooldown)
+        {
+            RemoveCallbacks(cooldown);
+            cooldown.Dispose();
+            cooldownRefresh = null;
+        }
+        captureCooldownQueued = false;
+        if (lensNotify is { } callback)
+        {
+            RemoveCallbacks(callback);
+            callback.Dispose();
+            lensNotify = null;
+        }
+        lensNotifyQueued = false;
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) ReleaseBackdrop();
+        lenses.Clear();
+        base.OnDetachedFromWindow();
+    }
+}
+
+internal class LiquidGlassLayerView : View
+{
+    public LiquidGlassLayerView(Context context) : base(context)
+    {
+        Clickable = false;
+        Focusable = false;
+        ImportantForAccessibility = ImportantForAccessibility.No;
+    }
+
+    protected override void OnMeasure(int widthMeasureSpec, int heightMeasureSpec)
+    {
+        // In wrap-content containers, only the controls determine the optical layers' size.
+        SetMeasuredDimension(MeasureSpec.GetMode(widthMeasureSpec) == MeasureSpecMode.Exactly
+            ? MeasureSpec.GetSize(widthMeasureSpec) : 0,
+            MeasureSpec.GetMode(heightMeasureSpec) == MeasureSpecMode.Exactly
+            ? MeasureSpec.GetSize(heightMeasureSpec) : 0);
+    }
+}
+
+internal sealed class LiquidGlassLensView : LiquidGlassLayerView
+{
+    private readonly LiquidBackdropHostLayout host;
+    private readonly float radius, density;
+    private RenderNode? lensNode;
+    private int effectWidth, effectHeight;
+    private float recordedX, recordedY;
+    private long recordedGeneration;
+    private bool effectFailed, refractionFailed;
+    private bool active;
+
+    public LiquidGlassLensView(Context context, LiquidBackdropHostLayout host, float cornerRadiusPx) : base(context)
+    {
+        this.host = host;
+        radius = cornerRadiusPx;
+        density = context.Resources!.DisplayMetrics!.Density;
+        ClipToOutline = true;
+        OutlineProvider = new LensOutline(cornerRadiusPx);
+        if (!OperatingSystem.IsAndroidVersionAtLeast(31)) Visibility = ViewStates.Gone;
+    }
+
+    public bool IsRealBackdropActive => active;
+    public event Action? BackdropActivityChanged;
+    internal bool WantsBackdrop => IsAttachedToWindow && IsHardwareAccelerated && IsShown && !effectFailed
+        && Width > 0 && Height > 0;
+
+    protected override void OnAttachedToWindow()
+    {
+        base.OnAttachedToWindow();
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) host.Register(this);
+    }
+
+    protected override void OnDetachedFromWindow()
+    {
+        host.Unregister(this);
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) ReleaseLens();
+        SetActive(false);
+        base.OnDetachedFromWindow();
+    }
+
+    internal void OnBackdropReleased()
+    {
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) ReleaseLens();
+        SetActive(false);
+        Invalidate();
+    }
+
+    protected override void OnDraw(Canvas canvas)
+    {
+        base.OnDraw(canvas);
+        SetActive(OperatingSystem.IsAndroidVersionAtLeast(31) && canvas.IsHardwareAccelerated && WantsBackdrop
+            && host.HasBackdrop && Width > 0 && Height > 0 && DrawLens(canvas));
+    }
+
+    private void SetActive(bool value)
+    {
+        if (active == value) return;
+        active = value;
+        BackdropActivityChanged?.Invoke();
+    }
+
+    internal (float X, float Y) SceneOffset()
+    {
+        // The scene and overlays share an ancestor, so its insets and entrance transforms cancel.
+        var commonParent = host.Parent;
+        float x = host.GetX() - GetX(), y = host.GetY() - GetY();
+        for (var parent = Parent; parent is View ancestor && parent != commonParent; parent = ancestor.Parent)
+        {
+            x += ancestor.ScrollX - ancestor.GetX();
+            y += ancestor.ScrollY - ancestor.GetY();
+        }
+        return (x, y);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private bool DrawLens(Canvas canvas)
+    {
+        try
+        {
+            var (x, y) = SceneOffset();
+            if (!host.CoversLens(-x, -y, Width, Height)) return false;
+            var node = lensNode ??= new RenderNode("Luma liquid lens");
+            bool resized = effectWidth != Width || effectHeight != Height;
+            if (resized)
+            {
+                node.SetPosition(0, 0, Width, Height);
+                ApplyEffect(node);
+                effectWidth = Width;
+                effectHeight = Height;
+            }
+            long generation = host.BackdropGeneration;
+            if (resized || !node.HasDisplayList || x != recordedX || y != recordedY || generation != recordedGeneration)
+            {
+                var recording = node.BeginRecording(Width, Height);
+                bool drawn;
+                try
+                {
+                    recording.Translate(x, y);
+                    drawn = host.DrawBackdropNode(recording);
+                }
+                finally { node.EndRecording(); }
+                if (!drawn)
+                {
+                    node.DiscardDisplayList();
+                    return false;
+                }
+                recordedX = x;
+                recordedY = y;
+                recordedGeneration = generation;
+            }
+            canvas.DrawRenderNode(node);
+            return true;
+        }
+        catch (Java.Lang.RuntimeException error)
+        {
+            global::Android.Util.Log.Warn("LumaLiquidGlass", $"Lens unavailable: {error.Message}");
+            effectFailed = true;
+            ReleaseLens();
+            return false;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void ApplyEffect(RenderNode node)
+    {
+        float blurRadius = 11.5f * density;
+        using var blur = RenderEffect.CreateBlurEffect(blurRadius, blurRadius, Shader.TileMode.Clamp!);
+        if (OperatingSystem.IsAndroidVersionAtLeast(33) && !refractionFailed)
+        {
+            try
+            {
+                ApplyRefraction(node, blur);
+                return;
+            }
+            catch (Java.Lang.RuntimeException error)
+            {
+                global::Android.Util.Log.Warn("LumaLiquidGlass", $"Refraction unavailable, using blur: {error.Message}");
+                refractionFailed = true;
+            }
+        }
+        node.SetRenderEffect(blur);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android33.0")]
+    private void ApplyRefraction(RenderNode node, RenderEffect blur)
+    {
+        using var shader = new RuntimeShader(RefractionShader);
+        shader.SetFloatUniform("resolution", Width, Height);
+        shader.SetFloatUniform("cornerRadius", Math.Min(radius, Math.Min(Width, Height) * .5f));
+        shader.SetFloatUniform("refractionPx", 11f * density);
+        shader.SetFloatUniform("dispersionPx", 2.2f);
+        using var refraction = RenderEffect.CreateRuntimeShaderEffect(shader, "content");
+        using var chain = RenderEffect.CreateChainEffect(refraction, blur);
+        node.SetRenderEffect(chain);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void ReleaseLens()
+    {
+        lensNode?.DiscardDisplayList();
+        lensNode?.Dispose();
+        lensNode = null;
+        effectWidth = effectHeight = 0;
+    }
+
+    private sealed class LensOutline(float radius) : ViewOutlineProvider
+    {
+        public override void GetOutline(View? view, Outline? outline)
+        {
+            if (view is null || outline is null) return;
+            outline.SetRoundRect(0, 0, view.Width, view.Height, radius);
+        }
+    }
+
+    private const string RefractionShader = """
+        uniform shader content;
+        uniform float2 resolution;
+        uniform float cornerRadius;
+        uniform float refractionPx;
+        uniform float dispersionPx;
+
+        float sdRoundRect(float2 p, float2 b, float r) {
+            float2 q = abs(p) - b + float2(r);
+            return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
+        }
+
+        half4 main(float2 fragCoord) {
+            float2 b = resolution * 0.5;
+            float2 p = fragCoord - b;
+            float dist = sdRoundRect(p, b, cornerRadius);
+            float bevel = min(min(resolution.x, resolution.y) * 0.42, max(cornerRadius * 1.15, 16.0));
+            float t = clamp(1.0 + dist / bevel, 0.0, 1.0);
+            float2 gradient = float2(
+                sdRoundRect(p + float2(0.5, 0.0), b, cornerRadius) -
+                sdRoundRect(p - float2(0.5, 0.0), b, cornerRadius),
+                sdRoundRect(p + float2(0.0, 0.5), b, cornerRadius) -
+                sdRoundRect(p - float2(0.0, 0.5), b, cornerRadius));
+            float2 n = gradient / max(length(gradient), 0.001);
+            float refract = pow(t, 2.6) * refractionPx;
+            float dispersion = pow(t, 2.6) * dispersionPx;
+            float2 center = fragCoord - n * refract;
+            float2 low = float2(0.5), high = resolution - low;
+            half g = content.eval(clamp(center, low, high)).g;
+            half r = content.eval(clamp(center - n * dispersion, low, high)).r;
+            half bChannel = content.eval(clamp(center + n * dispersion, low, high)).b;
+            half3 rgb = half3(r, g, bChannel);
+            half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
+            rgb = clamp(mix(half3(luma), rgb, 1.14), half3(0.0), half3(1.0));
+            return half4(rgb, 1.0);
+        }
+        """;
+}

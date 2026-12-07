@@ -15,6 +15,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 {
     private sealed record LyricRow(LinearLayout Container, TextView Original, TextView Translation,
         Typeface OriginalFace, Typeface TranslationFace);
+    private sealed record HudIsland(FrameLayout Frame, View Surface, LiquidGlassLensView? Lens);
 
     private readonly AndroidAppRuntime runtime;
     private readonly Action<string> control;
@@ -22,7 +23,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     private readonly Java.Lang.Runnable hideHud, resumeAutoScroll;
     private readonly PreDrawListener preDraw;
     private readonly View vignette;
-    private readonly LinearLayout stage, topHud, bottomHud, quietHeader;
+    private readonly LinearLayout stage, topHud, bottomHud, quietHeader, timeline;
     private readonly TextView hudTitle, quietTitle, quietClock, elapsed, duration;
     private readonly Button exitButton, splitButton, centeredButton, translationButton, scriptButton, smallerButton,
         largerButton, shiftEarlier, resetOffset, shiftLater;
@@ -49,8 +50,13 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     private bool? artworkPlaying;
     private float downX, downY;
     private readonly int touchSlop;
-    private ValueAnimator? scrollAnimator, hudProgressAnimator, stageProgressAnimator, backgroundAnimator;
+    private ValueAnimator? scrollAnimator, hudProgressAnimator, stageProgressAnimator, backgroundAnimator, atmosphereDrift;
     private int[]? backgroundColors;
+    private LiquidAtmosphereDrawable? atmosphere;
+    private LiquidBackdropHostLayout? backdropHost;
+    private HudIsland? topIsland, bottomIsland;
+    private View TopHudView => topIsland?.Frame ?? (View)topHud;
+    private View BottomHudView => bottomIsland?.Frame ?? (View)bottomHud;
 
     public AndroidImmersiveLyricsView(Context context, AndroidAppRuntime runtime, Action exit, Action<string> control)
         : base(context)
@@ -100,7 +106,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         AddView(topHud, new LayoutParams(-1, -2, GravityFlags.Top));
 
         bottomHud = Vertical();
-        var timeline = AddRow(bottomHud);
+        timeline = AddRow(bottomHud);
         elapsed = NewText(timeline, 12, singleLine: true);
         hudProgress = NewProgress();
         timeline.AddView(hudProgress, new LinearLayout.LayoutParams(0, Dp(4), 1) { LeftMargin = Dp(8), RightMargin = Dp(8) });
@@ -114,6 +120,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         play = AddTransportButton(transport, () => this.control(runtime.Media.Latest?.Status == PlayState.Playing ? "pause" : "play"));
         next = AddTransportButton(transport, () => this.control("next"));
         AddView(bottomHud, new LayoutParams(-1, -2, GravityFlags.Bottom));
+        ConfigureLiquidScene();
         ApplyInsets(null);
     }
 
@@ -129,7 +136,13 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         var newArtwork = runtime.Media.CurrentArtwork;
         var appTheme = AppThemes.Find(settings.UiTheme);
         bool changeTheme = theme.Theme.Id != appTheme.Id;
-        if (changeTheme) theme = new(Context!, appTheme);
+        if (changeTheme)
+        {
+            bool changesScene = theme.IsLiquid != (appTheme.Id == "liquid");
+            theme = new(Context!, appTheme);
+            ConfigureLiquidScene();
+            if (changesScene) layout = null;
+        }
         bool changeArt = !ReferenceEquals(artwork, newArtwork);
         bool newTrack = track != frame.CurrentTrack;
         if (newTrack)
@@ -151,6 +164,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             theme.SetArtwork(artwork);
             ApplyTheme();
         }
+        UpdateAtmosphereDrift();
         if (cover is not null && (changeLayout || changeArt || resetMotion))
         {
             artPlaceholder!.Visibility = artwork is null ? ViewStates.Visible : ViewStates.Invisible;
@@ -339,11 +353,16 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         lyricsColumn.SetPadding(Dp(16), 0, Dp(16), 0);
         viewport.AddView(lyricsColumn, new ScrollView.LayoutParams(-1, -2));
         stage.AddView(viewport, new LinearLayout.LayoutParams(0, -1, layout == "split" ? .64f : 1));
+        if (theme.IsLiquid)
+            viewport.ScrollChange += (_, _) => backdropHost?.NotifyBackdropChanged();
         viewport.LayoutChange += (_, e) =>
         {
             if (viewport == lyricsScroll && (e.Right - e.Left != e.OldRight - e.OldLeft ||
                 e.Bottom - e.Top != e.OldBottom - e.OldTop))
+            {
                 QueueScroll(snap: true);
+                backdropHost?.NotifyBackdropChanged();
+            }
         };
     }
 
@@ -491,7 +510,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             case MotionEventActions.Down:
                 downX = e.GetX();
                 downY = e.GetY();
-                stageTouch = !hudVisible || (!Hit(topHud) && !Hit(bottomHud));
+                stageTouch = !hudVisible || (!Hit(TopHudView) && !Hit(BottomHudView));
                 tapMoved = false;
                 if (hudVisible) RestartHudTimeout();
                 if (stageTouch)
@@ -540,8 +559,9 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 
     private void ApplyHudVisibility(bool animate)
     {
-        FadeHud(topHud, hudVisible, -Dp(10), 220, animate);
-        FadeHud(bottomHud, hudVisible, Dp(12), 220, animate);
+        FadeHud(TopHudView, hudVisible, theme.IsLiquid ? 0 : -Dp(10), 220, animate);
+        FadeHud(BottomHudView, hudVisible, theme.IsLiquid ? 0 : Dp(12), 220, animate);
+        if (hudVisible) backdropHost?.NotifyBackdropChanged();
         UpdateQuietHeader(animate, force: true);
     }
 
@@ -587,6 +607,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         if (detached) return;
         ViewTreeObserver?.AddOnPreDrawListener(preDraw);
         RestartHudTimeout();
+        UpdateAtmosphereDrift();
     }
 
     protected override void OnDetachedFromWindow()
@@ -606,6 +627,8 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         AndroidMotion.Cancel(ref hudProgressAnimator);
         AndroidMotion.Cancel(ref stageProgressAnimator);
         AndroidMotion.Cancel(ref backgroundAnimator);
+        AndroidMotion.Cancel(ref atmosphereDrift);
+        if (backdropHost is { } scene) scene.CaptureEnabled = false;
         ClearRows();
         AndroidMotion.ResetPressScales(this);
         Animate()?.Cancel();
@@ -613,8 +636,8 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         artFrame?.Animate()?.Cancel();
         quietHeader.Animate()?.Cancel();
         play.Icon.Animate()?.Cancel();
-        topHud.Animate()?.Cancel();
-        bottomHud.Animate()?.Cancel();
+        TopHudView.Animate()?.Cancel();
+        BottomHudView.Animate()?.Cancel();
         artworkFade?.Dispose();
         artworkFade = null;
         previous.Icon.SetImageDrawable(null);
@@ -638,10 +661,114 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         int left = cutout?.SafeInsetLeft ?? 0, right = cutout?.SafeInsetRight ?? 0;
         int top = cutout?.SafeInsetTop ?? 0, bottom = cutout?.SafeInsetBottom ?? 0;
         stage.SetPadding(left + Dp(12), top, right + Dp(12), bottom);
-        topHud.SetPadding(left + Dp(10), top + Dp(4), right + Dp(10), Dp(4));
-        bottomHud.SetPadding(left + Dp(10), Dp(6), right + Dp(10), bottom + Dp(4));
+        if (topIsland is { } topGlass && bottomIsland is { } bottomGlass)
+        {
+            ApplyIslandMargins(topGlass.Frame, left + Dp(12), top + Dp(8), right + Dp(12), Dp(8));
+            ApplyIslandMargins(bottomGlass.Frame, left + Dp(12), Dp(8), right + Dp(12), bottom + Dp(8));
+            topHud.SetPadding(Dp(14), Dp(8), Dp(14), Dp(8));
+            bottomHud.SetPadding(Dp(16), Dp(8), Dp(16), Dp(8));
+            timeline.SetPadding(Dp(4), 0, Dp(4), 0);
+            backdropHost?.NotifyBackdropChanged();
+        }
+        else
+        {
+            topHud.SetPadding(left + Dp(10), top + Dp(4), right + Dp(10), Dp(4));
+            bottomHud.SetPadding(left + Dp(10), Dp(6), right + Dp(10), bottom + Dp(4));
+            if (timeline.PaddingLeft != 0) timeline.SetPadding(0, 0, 0, 0);
+        }
         quietHeader.SetPadding(left + Dp(14), top + Dp(8), right + Dp(14), Dp(8));
     }
+
+    private static void ApplyIslandMargins(FrameLayout frame, int left, int top, int right, int bottom)
+    {
+        var size = (LayoutParams)frame.LayoutParameters!;
+        if (size.LeftMargin == left && size.TopMargin == top && size.RightMargin == right && size.BottomMargin == bottom) return;
+        size.SetMargins(left, top, right, bottom);
+        frame.LayoutParameters = size;
+    }
+
+    private void ConfigureLiquidScene()
+    {
+        if ((topIsland is not null) == theme.IsLiquid) return;
+        if (theme.IsLiquid)
+        {
+            if (OperatingSystem.IsAndroidVersionAtLeast(31))
+            {
+                int index = IndexOfChild(stage);
+                RemoveView(stage);
+                backdropHost = new LiquidBackdropHostLayout(Context!) { CaptureEnabled = true };
+                backdropHost.AddView(stage, -1, -1);
+                AddView(backdropHost, index, new LayoutParams(-1, -1));
+            }
+            topIsland = AddIsland(topHud, GravityFlags.Top);
+            bottomIsland = AddIsland(bottomHud, GravityFlags.Bottom);
+        }
+        else
+        {
+            var top = topIsland!;
+            var bottom = bottomIsland!;
+            topIsland = bottomIsland = null;
+            RemoveIsland(top, topHud, GravityFlags.Top);
+            RemoveIsland(bottom, bottomHud, GravityFlags.Bottom);
+            if (backdropHost is { } scene)
+            {
+                int index = IndexOfChild(scene);
+                scene.CaptureEnabled = false;
+                scene.RemoveView(stage);
+                RemoveView(scene);
+                backdropHost = null;
+                AddView(stage, index, new LayoutParams(-1, -1));
+            }
+            AndroidMotion.Cancel(ref atmosphereDrift);
+            atmosphere = null;
+        }
+        ApplyInsets(RootWindowInsets?.DisplayCutout);
+        ApplyHudVisibility(animate: false);
+
+        HudIsland AddIsland(LinearLayout hud, GravityFlags gravity)
+        {
+            int index = IndexOfChild(hud);
+            hud.Animate()?.Cancel();
+            RemoveView(hud);
+            var frame = new FrameLayout(Context!);
+            LiquidGlassLensView? lens = null;
+            View surface = frame;
+            if (backdropHost is { } scene)
+            {
+                lens = new LiquidGlassLensView(Context!, scene, Dp(20));
+                frame.AddView(lens, new LayoutParams(-1, -1));
+                frame.LayoutChange += (_, _) =>
+                {
+                    lens.Invalidate();
+                    scene.NotifyBackdropChanged();
+                };
+                surface = new LiquidGlassLayerView(Context!);
+                frame.AddView(surface, new LayoutParams(-1, -1));
+            }
+            hud.Background = null;
+            hud.Visibility = ViewStates.Visible;
+            hud.ImportantForAccessibility = ImportantForAccessibility.Auto;
+            hud.Alpha = 1f;
+            hud.TranslationY = 0;
+            frame.AddView(hud, new LayoutParams(-1, -2));
+            AddView(frame, index, new LayoutParams(-1, -2, gravity));
+            var island = new HudIsland(frame, surface, lens);
+            if (lens is not null) lens.BackdropActivityChanged += () => StyleIsland(island);
+            return island;
+        }
+
+        void RemoveIsland(HudIsland island, LinearLayout hud, GravityFlags gravity)
+        {
+            int index = IndexOfChild(island.Frame);
+            island.Frame.Animate()?.Cancel();
+            island.Frame.RemoveView(hud);
+            RemoveView(island.Frame);
+            AddView(hud, index, new LayoutParams(-1, -2, gravity));
+        }
+    }
+
+    private void StyleIsland(HudIsland island) =>
+        island.Surface.Background = theme.FloatingIslandSurface(island.Lens?.IsRealBackdropActive == true);
 
     protected override void OnSizeChanged(int w, int h, int oldw, int oldh)
     {
@@ -651,6 +778,11 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 
     private void ApplyVignette()
     {
+        if (theme.IsLiquid)
+        {
+            vignette.Background = null;
+            return;
+        }
         var shade = new GradientDrawable(GradientDrawable.Orientation.TopBottom,
             [Color.Transparent.ToArgb(), Color.Transparent.ToArgb(), (theme.Theme.IsDark ? 0x38000000 : 0x17000000)]);
         shade.SetGradientType(GradientType.RadialGradient);
@@ -662,8 +794,16 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     {
         ApplyBackground();
         ApplyVignette();
-        topHud.Background = theme.Card(raised: true);
-        bottomHud.Background = theme.Card(raised: true);
+        if (topIsland is { } top && bottomIsland is { } bottom)
+        {
+            StyleIsland(top);
+            StyleIsland(bottom);
+        }
+        else
+        {
+            topHud.Background = theme.Card(raised: true);
+            bottomHud.Background = theme.Card(raised: true);
+        }
         foreach (var label in new[] { hudTitle, quietTitle, quietClock, elapsed, duration, stageTitle, stageArtist, stageClock, stageTimes })
             label?.SetTextColor(theme.Text);
         stageArtist?.SetTextColor(theme.Muted);
@@ -675,7 +815,16 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         if (rows.Count == 0 && lyricsColumn?.GetChildAt(0) is TextView status) status.SetTextColor(theme.Muted);
         if (artFrame is not null)
         {
-            artFrame.Background = theme.Shape(theme.DetailSurface, theme.ImmersiveArtCorner, theme.QuietBorder, Dp(1));
+            if (theme.IsLiquid)
+            {
+                artFrame.Background = theme.DetailSurfaceBackground();
+                artFrame.Foreground = theme.ArtworkFrameForeground();
+            }
+            else
+            {
+                artFrame.Background = theme.Shape(theme.DetailSurface, theme.ImmersiveArtCorner, theme.QuietBorder, Dp(1));
+                artFrame.Foreground = null;
+            }
             artPlaceholder?.SetTextColor(theme.Accent);
         }
         hudProgress.ProgressDrawable = theme.ProgressTrack();
@@ -690,6 +839,11 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 
     private void ApplyBackground()
     {
+        if (theme.IsLiquid)
+        {
+            ApplyLiquidAtmosphere();
+            return;
+        }
         var target = theme.BackgroundColors();
         if (!MotionEnabled || Background is not GradientDrawable drawable || backgroundColors is not { } current)
         {
@@ -717,6 +871,65 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             backgroundColors = frame;
         };
         AndroidMotion.Start(motion, ended => { if (ReferenceEquals(backgroundAnimator, ended)) backgroundAnimator = null; });
+    }
+
+    private void ApplyLiquidAtmosphere()
+    {
+        var target = theme.AtmosphereColors();
+        AndroidMotion.Cancel(ref backgroundAnimator);
+        if (atmosphere is null)
+        {
+            var created = atmosphere = new LiquidAtmosphereDrawable(target);
+            if (backdropHost is { } scene)
+            {
+                Background = null;
+                scene.Atmosphere = created;
+                scene.NotifyBackdropChanged(atmosphereChanged: true);
+            }
+            else Background = created;
+            return;
+        }
+        var drawable = atmosphere;
+        var start = drawable.Colors;
+        if (!MotionEnabled || start == target)
+        {
+            drawable.UpdateColors(target);
+            backdropHost?.NotifyBackdropChanged(atmosphereChanged: start != target);
+            return;
+        }
+        var motion = backgroundAnimator = ValueAnimator.OfFloat(0f, 1f)!;
+        motion.SetDuration(420);
+        motion.SetInterpolator(AndroidMotion.EmphasizedDecelerate);
+        motion.Update += (_, _) =>
+        {
+            drawable.UpdateColors(start.BlendTo(target, motion.AnimatedFraction));
+            backdropHost?.NotifyBackdropChanged(atmosphereChanged: true);
+        };
+        AndroidMotion.Start(motion, ended => { if (ReferenceEquals(backgroundAnimator, ended)) backgroundAnimator = null; });
+    }
+
+    private void UpdateAtmosphereDrift()
+    {
+        if (atmosphere is not { } drawable || !IsAttachedToWindow || !MotionEnabled || detached)
+        {
+            AndroidMotion.Cancel(ref atmosphereDrift);
+            return;
+        }
+        if (atmosphereDrift is not null) return;
+        int phaseStep = -1;
+        var motion = atmosphereDrift = ValueAnimator.OfFloat(0f, 1f)!;
+        motion.SetDuration(18_000);
+        motion.RepeatCount = ValueAnimator.Infinite;
+        motion.SetInterpolator(AndroidMotion.Linear);
+        motion.Update += (_, _) =>
+        {
+            int step = (int)(motion.AnimatedFraction * 540);
+            if (step == phaseStep) return;
+            phaseStep = step;
+            drawable.SetPhase(step / 540f);
+            backdropHost?.InvalidateAtmosphereOnly();
+        };
+        AndroidMotion.Start(motion, ended => { if (ReferenceEquals(atmosphereDrift, ended)) atmosphereDrift = null; });
     }
 
     private static int BlendArgb(int start, int end, float fraction)
@@ -763,10 +976,10 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         button.SetPadding(Dp(3), 0, Dp(3), 0);
     }
 
-    private static void Enable(Button button, bool enabled)
+    private void Enable(Button button, bool enabled)
     {
         if (button.Enabled != enabled) button.Enabled = enabled;
-        float alpha = enabled ? 1 : .5f;
+        float alpha = enabled ? 1 : theme.DisabledButtonAlpha;
         if (button.Alpha != alpha) button.Alpha = alpha;
     }
 

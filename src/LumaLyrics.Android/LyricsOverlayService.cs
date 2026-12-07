@@ -9,6 +9,8 @@ using Android.OS;
 using Android.Runtime;
 using Android.Views;
 using Android.Widget;
+using System.Runtime.CompilerServices;
+using System.Runtime.Versioning;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
 using ColorStateList = Android.Content.Res.ColorStateList;
@@ -63,6 +65,7 @@ public sealed class LyricsOverlayService : Service
     private int touchSlop;
     private AndroidAppRuntime runtime = null!;
     private IWindowManager window = null!;
+    private BlurAvailabilityListener? blurListener;
     private NotificationManager notifications = null!;
     private WindowManagerLayoutParams? layout;
     private FrameLayout? card;
@@ -94,6 +97,7 @@ public sealed class LyricsOverlayService : Service
         menuTimeout = new Java.Lang.Runnable(CloseMenu);
         menuPlacement = new Java.Lang.Runnable(PlaceMenu);
         window = GetSystemService(WindowService)!.JavaCast<IWindowManager>();
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) WatchWindowBlur();
         notifications = (NotificationManager)GetSystemService(NotificationService)!;
         using var channel = new NotificationChannel(ChannelId, "悬浮歌词", NotificationImportance.Low)
         {
@@ -629,7 +633,57 @@ public sealed class LyricsOverlayService : Service
             MoveCardTo(targetX, targetY, viewport);
         }
         var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) ConfigureWindowBlur(layout, appearance);
         content.Apply(appearance, runtime.DataRoot, layout.Alpha, settings.ChineseScript);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private bool ConfigureWindowBlur(WindowManagerLayoutParams position, OverlayAppearance appearance)
+    {
+        bool allowed = !appearance.Transparent && appearance.Opacity > .01
+            && appearance.Material is "liquid" or "frost" && window.IsCrossWindowBlurEnabled;
+        int maxRadius = appearance.Material == "liquid" ? 28 : 34;
+        int radius = allowed ? (int)Math.Round(maxRadius * Math.Clamp(
+            appearance.GlassIntensity * appearance.BackgroundEffectOpacity(), 0d, 1d)) : 0;
+        var flags = radius > 0 ? position.Flags | WindowManagerFlags.BlurBehind :
+            position.Flags & ~WindowManagerFlags.BlurBehind;
+        if (position.BlurBehindRadius == radius && position.Flags == flags) return false;
+        position.BlurBehindRadius = radius;
+        position.Flags = flags;
+        return true;
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void WatchWindowBlur()
+    {
+        blurListener = new BlurAvailabilityListener(UpdateWindowBlur);
+        window.AddCrossWindowBlurEnabledListener(blurListener);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void StopWatchingWindowBlur()
+    {
+        if (blurListener is not { } listener) return;
+        window.RemoveCrossWindowBlurEnabledListener(listener);
+        blurListener = null;
+        listener.Dispose();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void UpdateWindowBlur()
+    {
+        if (destroying || !attached || applied is not { } settings || card is null || layout is null) return;
+        var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
+        if (ConfigureWindowBlur(layout, appearance)) window.UpdateViewLayout(card, layout);
+    }
+
+    private sealed class BlurAvailabilityListener(Action update) : Java.Lang.Object, Java.Util.Functions.IConsumer
+    {
+        public void Accept(Java.Lang.Object? value) => update();
     }
 
     private void ClampPosition(DisplayViewport viewport, bool center = true)
@@ -847,7 +901,7 @@ public sealed class LyricsOverlayService : Service
             CornerRatio = Math.Min(menuAppearance.CornerRatio ?? .4, .26)
         };
         menuScroll!.Background = AndroidOverlayCard.Surface(appearance,
-            Math.Max(0, menuLayout!.Width), Math.Max(0, menuLayout.Height), Dp(1));
+            Math.Max(0, menuLayout!.Width), Math.Max(0, menuLayout.Height), Dp(1), Resources!.DisplayMetrics!.Density);
     }
 
     private void LocateMenu()
@@ -1074,6 +1128,7 @@ public sealed class LyricsOverlayService : Service
     public override void OnDestroy()
     {
         destroying = true;
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) StopWatchingWindowBlur();
         lifetime.Cancel();
         lifetime.Dispose();
         runtime.Changed -= Refresh;

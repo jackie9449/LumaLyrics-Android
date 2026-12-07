@@ -47,6 +47,9 @@ public sealed class MainActivity : Activity
     private long nextLogStatsReadAt;
     private bool cacheReadRunning;
     private Bitmap? palette;
+    private LiquidAtmosphereDrawable? atmosphere;
+    private LiquidBackdropHostLayout? backdropHost;
+    private ValueAnimator? atmosphereAnimator;
     private AndroidSettings? lastSettings;
     private int page, source, libraryFilter;
     private int? previousPage;
@@ -198,6 +201,7 @@ public sealed class MainActivity : Activity
     {
         base.OnResume();
         resumed = true;
+        if (backdropHost is { } scene) scene.CaptureEnabled = true;
         if (immersiveMode)
         {
             MountImmersiveView();
@@ -218,6 +222,9 @@ public sealed class MainActivity : Activity
     protected override void OnPause()
     {
         resumed = false;
+        if (backdropHost is { } scene) scene.CaptureEnabled = false;
+        AndroidMotion.Cancel(ref atmosphereAnimator);
+        atmosphere?.UpdateColors(theme.AtmosphereColors());
         handler.RemoveCallbacks(Tick);
         CancelLibraryReads();
         pendingCacheRead = null;
@@ -238,6 +245,7 @@ public sealed class MainActivity : Activity
     protected override void OnDestroy()
     {
         CancelMotion();
+        ReleaseLiquidScene();
         pageMotionCleanup.Clear();
         ReleaseImmersiveView();
         UnregisterImmersiveBack();
@@ -261,6 +269,7 @@ public sealed class MainActivity : Activity
             fontPickerDialog?.Dismiss();
             DismissLogDialogs();
             CancelMotion();
+            ReleaseLiquidScene();
             pageMotionCleanup.Clear();
             immersiveMode = true;
         }
@@ -403,12 +412,21 @@ public sealed class MainActivity : Activity
         }
     }
 
+    private void ReleaseLiquidScene()
+    {
+        AndroidMotion.Cancel(ref atmosphereAnimator);
+        if (backdropHost is { } scene) scene.CaptureEnabled = false;
+        backdropHost = null;
+        atmosphere = null;
+    }
+
     private void Render(bool animate, bool themeChange = false)
     {
         CancelLibraryReads();
         cacheLogs = null;
         pendingCacheRead = reloadCache = null;
         CancelMotion();
+        ReleaseLiquidScene();
         pageMotionCleanup.Clear();
         int fromPage = previousPage ?? page;
         previousPage = null;
@@ -422,9 +440,19 @@ public sealed class MainActivity : Activity
         palette = runtime.Media.CurrentArtwork;
         theme.SetArtwork(palette);
         var stage = new FrameLayout(this);
-        Style(() => stage.Background = theme.Background());
         var contentRoot = root = Column();
-        stage.AddView(contentRoot, ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.MatchParent);
+        if (theme.IsLiquid)
+        {
+            atmosphere = (LiquidAtmosphereDrawable)theme.Background();
+            backdropHost = new LiquidBackdropHostLayout(this) { Atmosphere = atmosphere, CaptureEnabled = resumed };
+            backdropHost.AddView(contentRoot, -1, -1);
+            stage.AddView(backdropHost, -1, -1);
+        }
+        else
+        {
+            Style(() => stage.Background = theme.Background());
+            stage.AddView(contentRoot, -1, -1);
+        }
         if (OperatingSystem.IsAndroidVersionAtLeast(30))
         {
             if (!OperatingSystem.IsAndroidVersionAtLeast(35))
@@ -474,6 +502,11 @@ public sealed class MainActivity : Activity
         if (landscape) body.SetPadding(Dp(12), Dp(6), Dp(12), Dp(8));
         else body.SetPadding(Dp(14), Dp(4), Dp(14), Dp(10));
         scroll.AddView(body, -1, -2);
+        if (backdropHost is { } scene)
+        {
+            contentScroll.ScrollChange += (_, _) => scene.NotifyBackdropChanged();
+            body.LayoutChange += (_, _) => scene.NotifyBackdropChanged();
+        }
         View? scrim = null;
         FrameLayout? dock = null;
         bool? dockShown = null;
@@ -542,6 +575,12 @@ public sealed class MainActivity : Activity
                 AndroidMotion.Enter(body, .45f, 1f, Math.Sign(page - fromPage) * Dp(14), 0f, 200);
             else
                 AndroidMotion.Enter(body, themeChange ? .78f : .65f, 1f, 0f, Dp(6), themeChange ? 180 : 150);
+            if (backdropHost is { } animatedScene)
+                body.PostDelayed(() =>
+                {
+                    if (resumed && ReferenceEquals(backdropHost, animatedScene))
+                        animatedScene.NotifyBackdropChanged();
+                }, 230);
         }
 
         void ApplyLastInsets() => ApplyDockLayout(lastInsets.Left, lastInsets.Top, lastInsets.Right,
@@ -572,6 +611,7 @@ public sealed class MainActivity : Activity
                 dockShown = metrics.ShowDock;
                 SetFadedVisibility(dock, metrics.ShowDock, 160, fade);
                 SetFadedVisibility(scrim, metrics.ShowDock, 160, fade);
+                if (metrics.ShowDock) backdropHost?.NotifyBackdropChanged();
             }
             if (!metrics.ShowDock) return;
 
@@ -618,13 +658,38 @@ public sealed class MainActivity : Activity
         strip.SetGravity(GravityFlags.CenterVertical);
         var indicator = new View(this) { ImportantForAccessibility = ImportantForAccessibility.No, Alpha = 0f };
         var indicatorBounds = new FrameLayout.LayoutParams(0, 0, GravityFlags.Top | GravityFlags.Left);
-        dock.AddView(indicator, indicatorBounds);
-        dock.AddView(strip, new FrameLayout.LayoutParams(-1, -2));
+        var controls = dock;
+        var surface = (View)dock;
+        if (theme.IsLiquid && backdropHost is { } scene && OperatingSystem.IsAndroidVersionAtLeast(31))
+        {
+            // The lens, the glass finish and the controls share the full dock outline.
+            dock.Background = theme.Shape(Color.Transparent, theme.DockCorner);
+            var lens = new LiquidGlassLensView(this, scene, Dp(theme.DockCorner));
+            dock.AddView(lens, new FrameLayout.LayoutParams(-1, -1));
+            surface = new LiquidGlassLayerView(this);
+            dock.AddView(surface, new FrameLayout.LayoutParams(-1, -1));
+            var dockTheme = theme;
+            dockTheme.LiquidBackdropActive = lens.IsRealBackdropActive;
+            lens.BackdropActivityChanged += () =>
+            {
+                dockTheme.LiquidBackdropActive = lens.IsRealBackdropActive;
+                surface.Background = dockTheme.DockSurface();
+            };
+            dock.LayoutChange += (_, _) =>
+            {
+                lens.Invalidate();
+                scene.NotifyBackdropChanged();
+            };
+            controls = new FrameLayout(this);
+            dock.AddView(controls, new FrameLayout.LayoutParams(-1, -2));
+        }
+        controls.AddView(indicator, indicatorBounds);
+        controls.AddView(strip, new FrameLayout.LayoutParams(-1, -2));
         Style(() =>
         {
-            dock.Background = theme.DockSurface();
+            surface.Background = theme.DockSurface();
             indicator.Background = theme.DockIndicator();
-            dock.SetPadding(Dp(5), Dp(5), Dp(5), Dp(5));
+            controls.SetPadding(Dp(5), Dp(5), Dp(5), Dp(5));
         });
 
         var items = new View[Pages.Length];
@@ -670,6 +735,7 @@ public sealed class MainActivity : Activity
         }
 
         int? selectedX = null;
+        ValueAnimator? stretching = null;
         strip.LayoutChange += (_, _) =>
         {
             var active = items[selected];
@@ -689,13 +755,31 @@ public sealed class MainActivity : Activity
                 indicator.TranslationX = items[fromPage].Left;
                 indicator.Animate()!.TranslationX(active.Left)!.SetDuration(220)!
                     .SetInterpolator(AndroidMotion.EmphasizedDecelerate)!.Start();
+                if (theme.IsLiquid)
+                {
+                    var animation = stretching = ValueAnimator.OfFloat(0f, 1f, 0f)!;
+                    animation.SetDuration(220);
+                    animation.SetInterpolator(AndroidMotion.StandardEase);
+                    animation.Update += (_, _) =>
+                    {
+                        float bend = ((Java.Lang.Float)animation.AnimatedValue!).FloatValue();
+                        indicator.ScaleX = 1f + .07f * bend;
+                        indicator.ScaleY = 1f - .04f * bend;
+                    };
+                    AndroidMotion.Start(animation, ended =>
+                    {
+                        if (ReferenceEquals(stretching, ended)) stretching = null;
+                    });
+                }
             }
             else indicator.TranslationX = active.Left;
             selectedX = active.Left;
         };
         pageMotionCleanup.Add(() =>
         {
+            AndroidMotion.Cancel(ref stretching);
             indicator.Animate()?.Cancel();
+            indicator.ScaleX = indicator.ScaleY = 1f;
             if (selectedX is int x) indicator.TranslationX = x;
         });
         return dock;
@@ -728,12 +812,40 @@ public sealed class MainActivity : Activity
         {
             palette = runtime.Media.CurrentArtwork;
             theme.SetArtwork(palette);
+            RefreshLiquidAtmosphere();
             foreach (var apply in styles) apply();
+            backdropHost?.NotifyBackdropChanged();
         }
         refreshHeader?.Invoke();
         refresh?.Invoke();
         tick?.Invoke();
         lastSettings = runtime.Settings;
+    }
+
+    private void RefreshLiquidAtmosphere()
+    {
+        if (atmosphere is not { } drawable || backdropHost is not { } scene) return;
+        var target = theme.AtmosphereColors();
+        var start = drawable.Colors;
+        AndroidMotion.Cancel(ref atmosphereAnimator);
+        if (!AndroidMotion.SystemEnabled || start == target)
+        {
+            drawable.UpdateColors(target);
+            if (start != target) scene.NotifyBackdropChanged(atmosphereChanged: true);
+            return;
+        }
+        var animation = atmosphereAnimator = ValueAnimator.OfFloat(0f, 1f)!;
+        animation.SetDuration(420);
+        animation.SetInterpolator(AndroidMotion.EmphasizedDecelerate);
+        animation.Update += (_, _) =>
+        {
+            drawable.UpdateColors(start.BlendTo(target, animation.AnimatedFraction));
+            scene.NotifyBackdropChanged(atmosphereChanged: true);
+        };
+        AndroidMotion.Start(animation, ended =>
+        {
+            if (ReferenceEquals(atmosphereAnimator, ended)) atmosphereAnimator = null;
+        });
     }
 
     private void Tick()
@@ -764,7 +876,7 @@ public sealed class MainActivity : Activity
         Style(() =>
         {
             artBox.Background = theme.Shape(theme.Accent, theme.MediaCorner);
-            artBox.Foreground = theme.Shape(Color.Transparent, theme.MediaCorner, theme.QuietBorder, Dp(1));
+            artBox.Foreground = theme.ArtworkFrameForeground();
         });
         int artSize = Dp(landscape ? 84 : 82);
         metadata.AddView(artBox, artSize, artSize);
@@ -2853,7 +2965,7 @@ public sealed class MainActivity : Activity
     private LinearLayout DetailFrame(LinearLayout parent)
     {
         var card = Column();
-        card.Background = theme.Shape(theme.DetailSurface, theme.InputCorner);
+        card.Background = theme.DetailSurfaceBackground();
         card.SetPadding(Dp(10), Dp(8), Dp(10), Dp(8));
         parent.AddView(card, new LinearLayout.LayoutParams(-1, -2) { BottomMargin = Dp(6) });
         return card;
@@ -2910,7 +3022,7 @@ public sealed class MainActivity : Activity
     {
         var label = new TextView(this) { TextSize = 11, Gravity = GravityFlags.Center };
         label.SetTextColor(theme.Muted);
-        Style(() => label.Background = theme.Shape(theme.SubtleSurface, theme.InputCorner));
+        Style(() => label.Background = theme.BadgeBackground());
         label.SetPadding(Dp(5), Dp(3), Dp(5), Dp(3));
         if (parent.Orientation == Orientation.Horizontal) Weight(parent, label);
         else parent.AddView(label, -2, -2);
@@ -2937,7 +3049,7 @@ public sealed class MainActivity : Activity
     {
         var tile = Column();
         Weight(row, tile);
-        Style(() => tile.Background = theme.Shape(theme.DetailSurface, theme.InputCorner));
+        Style(() => tile.Background = theme.DetailSurfaceBackground());
         tile.SetPadding(Dp(3), Dp(4), Dp(3), Dp(4));
         var count = Label(tile, "0", 20);
         count.FontFeatureSettings = "tnum";
@@ -3002,7 +3114,11 @@ public sealed class MainActivity : Activity
     private View Divider(LinearLayout parent, int margin = 8)
     {
         var line = new View(this) { ImportantForAccessibility = ImportantForAccessibility.No };
-        Style(() => line.SetBackgroundColor(theme.QuietBorder));
+        Style(() =>
+        {
+            if (theme.IsLiquid) line.Background = theme.DividerDrawable();
+            else line.SetBackgroundColor(theme.QuietBorder);
+        });
         parent.AddView(line, new LinearLayout.LayoutParams(-1, Dp(1)) { TopMargin = Dp(margin), BottomMargin = Dp(margin) });
         return line;
     }
@@ -3223,10 +3339,10 @@ public sealed class MainActivity : Activity
         if (button.Selected != selected) theme.StyleButton(button, tone, selected);
     }
 
-    private static void Enable(Button button, bool enabled)
+    private void Enable(Button button, bool enabled)
     {
         button.Enabled = enabled;
-        button.Alpha = enabled ? 1 : .5f;
+        button.Alpha = enabled ? 1 : theme.DisabledButtonAlpha;
     }
 
     private static void Show(View view, bool show)

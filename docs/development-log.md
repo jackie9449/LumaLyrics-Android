@@ -2,6 +2,23 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-07 · Android v1.3.18 (19)：对标 Apple Liquid Glass 的液态玻璃主题重塑
+
+- **核心光学引擎与实景折射管线（`AndroidLiquidGlass.cs`）**：
+  - 新增 `LiquidAtmosphereDrawable`（三段深海冷调基底 + 3 枚大半径柔和 `RadialGradient` 环境光团 + 边缘暗角，支持切歌 420ms 原地颜色插值与沉浸模式 18s 缓动漂移）与五通道 `LiquidGlassSurfaceDrawable`（按角色分级的通透渐变玻璃体、贴顶宽幅光学反光带、内弯月面暗折射边、315°→135° 定向双高光镜面外描边及内倒角细环），并补充 `ConstantState` 克隆支持消除 `RippleDrawable.mutate()` 触发的 `LayerDrawable` 警告。
+  - 新增 `LiquidBackdropHostLayout` 与版本隔离的 `LiquidGlassLensView`：主画面保持单次原生绘制；仅在 `backdropDirty` 且满足硬件加速/可见透镜条件时，以 48ms 节流与透镜区域 `ClipRect` 离屏捕获底层场景（静止时按 `BackdropGeneration` 复用录制）；API 33+ 构建 `RenderEffect.CreateBlurEffect(11.5dp)` + 自定义 AGSL `RuntimeShader`（圆角矩形 SDF 凸面边缘 `11dp` 透镜折射、`2.2px` 三通道边缘色散与色彩提鲜）链式效果，API 31–32 使用实景模糊，API 29–30 或驱动不支持时平滑回退半透光学材质。
+- **全端液态玻璃材质分级与封面取色升级（`AndroidThemeRenderer.cs`、`MainActivity.cs`、`AndroidImmersiveLyricsView.cs`）**：
+  - 将 `liquid` 主题封面取色升级为 12×12 网格采样接入共享 `ArtworkPalette.Extract()` 与 `ArtworkPalette.ApplyTo()`，保留 `EnsureContrast ≥ 4.6` 校验与 `frost` 既有配色逻辑；其余 5 套主题（`frost`/`material`/`paper`/`studio`/`bauhaus`）造型与材质保持不变。
+  - 按 Apple HIG 三档视觉层级区分悬浮层（底部 Dock、水滴胶囊指示器、弹窗、主按钮）、舞台卡片层（静谧半透玻璃板）与卡内次级控件层（内凹玻璃槽、清晰选中态、洁白微光 Switch 滑块与提亮幽灵/禁用态可读性）；Dock 切页加入水滴拉伸弹性，横屏沉浸 HUD 升级为 20dp 圆角悬浮控制岛与匹配边距及玻璃封面框。
+- **桌面悬浮歌词「液态玻璃」预设同步提质（`AndroidOverlayCard.cs`、`LyricsOverlayService.cs`）**：
+  - 严守应用主题与悬浮外观完全隔离，仅在 `OverlayAppearance.Material == "liquid"` 时启用 `LiquidOverlayGlassDrawable`（连续响应 `BackgroundEffectOpacity()` 衰减），并在 API 31+ 且系统开启跨窗口模糊时为 `liquid`/`frost` 悬浮窗配置受限幅的 `WindowManagerFlags.BlurBehind` 与 `BlurBehindRadius`。
+- **版本与验证结果**：
+  - Android 版本号升至 `1.3.18`（`versionCode=19`），同步更新 `README.md`。
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528** + Infrastructure **1,080/1,080** = **1,608 项全部通过**（0 失败/跳过）。
+  - Android `android-x64` Release 清理重编（0 警告、0 错误，JNI 符号校验通过）并在 `emulator-5554`（API 37）装包完成全场景截图与日志核验：播放页、词库页（切页无冻帧、Primary 按钮与 Switch 清晰、Dock 实景模糊折射与双高光边正常）、设置页（含悬浮「液态玻璃」预览隔离与滑块/滚动折射）、横屏沉浸 20dp HUD 悬浮岛（无圆角压边）及「雾白」主题对照均正常渲染，`logcat` 零 ANR、零 `LayerDrawable` 警告、零 `LumaLyrics`/`AndroidRuntime`/`LumaLiquidGlass` 异常。
+  - Android `android-arm64` Release 清理重编（0 警告、0 错误），`lib/arm64-v8a/libxamarin-app.so` JNI 符号校验通过，输出 `artifacts/LumaLyrics-android-arm64-v1.3.18-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`（**32,489,149 字节**）。
+- **待确认范围**：真机装包并在实际播放歌曲与封面切换下核验 12×12 动态取色流光、API 29–32 低版本回退以及桌面跨窗口模糊效果。
+
 ## 2026-12-07 · Android v1.3.17 (18)：沉浸歌词与全端动画升级
 
 - **沉浸歌词与布局过渡（`AndroidImmersiveLyricsView.cs`、`AndroidMotion.cs`）**：
