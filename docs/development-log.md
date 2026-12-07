@@ -2,6 +2,12 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-07 · 复核 Android API 37 模拟器启动
+
+- 指定 SDK 目录的 `system-images/android-37.0/google_apis/x86_64/kernel-ranchu` 当前存在（23,749,632 字节），`Moment_API_37` 指向该镜像。Android Emulator 37.2.13 的启动日志确认 QEMU 使用了这份内核。
+- 使用 `-no-snapshot-load` 冷启动现有 AVD，ADB 确认 `emulator-5554` 在线、`sys.boot_completed=1`、SDK API 为 `37`。保留模拟器运行，未重装镜像或清除 AVD 数据。
+- 历史缺文件报错本次未复现，快速启动和应用视觉效果未在本次排查中验证。
+
 ## 2026-12-07 · Android v1.3.20 (21)：提升主界面与悬浮歌词液态玻璃通透度
 
 - **主界面液态玻璃通透度与光学层级调优（`AndroidLiquidGlass.cs`、`AndroidThemeRenderer.cs`）**：
