@@ -395,7 +395,7 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
     public Color DockTabForeground(bool selected) => selected ? Accent : Muted;
 
     public Drawable DockBackdropScrim() => new GradientDrawable(GradientDrawable.Orientation.TopBottom,
-        [Color.Transparent.ToArgb(), WithAlpha(palette.End, IsLiquid ? .38f : .84f).ToArgb()]);
+        [Color.Transparent.ToArgb(), WithAlpha(palette.End, IsLiquid ? .18f : .84f).ToArgb()]);
 
     public Drawable DockIcon(int index, Color color, bool selected) => new DockGlyph(index, color, selected ? 2f : 1.7f, Dp(20));
 

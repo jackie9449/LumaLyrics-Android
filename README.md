@@ -27,7 +27,7 @@
 
 ## 版本说明
 
-当前源码版本为 `1.3.19`（`versionCode 20`），可在应用内「设置」页脚查看。桌面与抽屉启动图标派生自 `src/LumaLyrics.App/Assets/luma.ico`。完整变更记录与验证说明见 [docs/development-log.md](docs/development-log.md)。
+当前源码版本为 `1.3.20`（`versionCode 21`），可在应用内「设置」页脚查看。桌面与抽屉启动图标派生自 `src/LumaLyrics.App/Assets/luma.ico`。完整变更记录与验证说明见 [docs/development-log.md](docs/development-log.md)。
 
 ## 从源码构建与验证
 

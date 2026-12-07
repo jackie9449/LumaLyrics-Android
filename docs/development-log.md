@@ -2,6 +2,20 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-07 · Android v1.3.20 (21)：提升主界面与悬浮歌词液态玻璃通透度
+
+- **主界面液态玻璃通透度与光学层级调优（`AndroidLiquidGlass.cs`、`AndroidThemeRenderer.cs`）**：
+  - `LiquidAtmosphereDrawable.RebuildColors` 适度提高背景流光可见度（`mainGlow` `.48f`→`.58f`、`sideGlow` `.38f`→`.46f`、`dockGlow` `.15f`→`.24f`），避免透明玻璃下底层色彩过暗。
+  - `LiquidGlassSurfaceDrawable.OnBoundsChange` 整体降低各档玻璃体渐变不透明度（`Card` `.24/.34`、`RaisedCard` `.30/.40`、`ButtonNeutral`/列表行 `.22/.30`、`ButtonTonal` `.34/.26`、`Selected` `.42/.34`、`Dock(backdrop)` `.08/.15`、`FloatingIsland(backdrop)` `.11/.19`、`DockPill` `.22/.30`、`RecessedWell/Badge` `.26/.18`、`Dialog` `.54/.64`、`ButtonPrimary` `.86/.78`、`ThemeSwatch` `.92/.86`），减轻 `meniscus` 底边暗影（`.38f`→`.24f`），并同步适度提亮顶部高光、内倒角与双向边缘镜面描边以保持清晰轮廓；其他 5 套应用主题（`frost`/`material`/`paper`/`studio`/`bauhaus`）造型与材质保持不变。
+  - `LiquidGlassLensView` 将实景模糊半径由 `11.5dp` 降至 `7.5dp`，凸面边缘折射由 `11dp` 微调至 `12dp`；`AndroidThemeRenderer.DockBackdropScrim` 将液态玻璃底栏背景遮罩由 `.38f` 降至 `.18f`。
+- **悬浮歌词液态玻璃材质去闷增透（`AndroidLiquidGlass.cs`）**：
+  - `LiquidGlassSurfaceDrawable` 针对 `overlayIntensity` 分支将玻璃体渐变不透明度降至 `topAlpha=.48f`、`bottomAlpha=.62f`；在 `Draw` 中将底色/底影（线性 `opacity * alphaScale`）与顶部光泽/边缘高光/倒角（`alphaScale^0.55`）分层控制，确保在低默认不透明度（`0.16`）下保留清透玻璃轮廓，且在 `alphaScale <= 0` 时连续归零（不引入 `FLAG_BLUR_BEHIND`）。
+- **版本与验证结果**：
+  - Android 版本号升至 `1.3.20`（`versionCode=21`），同步更新 `README.md`。
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528** + Infrastructure **1,080/1,080** = **1,608 项全部通过**（0 失败/跳过）。
+  - Android `android-x64` Release 构建（0 警告、0 错误，`lib/x86_64/libxamarin-app.so` JNI 符号校验通过）与 `android-arm64` Release 清理重编（0 警告、0 错误，`lib/arm64-v8a/libxamarin-app.so` JNI 符号校验通过）均已通过，输出 `artifacts/LumaLyrics-android-arm64-v1.3.20-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`（**32,489,149 字节**）。
+- **待确认范围**：本机 `Moment_API_37` 模拟器因 `system-images/android-37.0/google_apis/x86_64/` 缺少 `kernel-ranchu` 无法启动且无已连接真机，本次未做模拟器截图与现场视觉实测；需待真机安装 `v1.3.20` 核验各页面通透度、字距可读性及悬浮歌词效果。
+
 ## 2026-12-07 · Android v1.3.19 (20)：修复悬浮歌词全屏模糊、液态选项卡圆角隔离及沉浸模式暂隐悬浮窗
 
 - **移除悬浮歌词窗口全屏模糊（`LyricsOverlayService.cs`）**：
