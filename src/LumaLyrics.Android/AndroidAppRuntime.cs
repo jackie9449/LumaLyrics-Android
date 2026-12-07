@@ -329,19 +329,25 @@ public sealed class AndroidAppRuntime
 
     public async Task ImportFontFileAsync(string pathOrUri, string? languageTag = null)
     {
-        string font = await Task.Run(() => AndroidOverlayFonts.ImportAsync(context, DataRoot, pathOrUri)).ConfigureAwait(false);
+        await ImportFontFilesAsync([pathOrUri], languageTag).ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<string>> ImportFontFilesAsync(IReadOnlyList<string> pathsOrUris, string? languageTag = null)
+    {
+        var imported = await Task.Run(() => AndroidOverlayFonts.ImportBatchAsync(context, DataRoot, pathsOrUris)).ConfigureAwait(false);
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         main.Post(() =>
         {
             try
             {
                 AndroidOverlayFonts.InvalidateCache();
-                SetFontForLanguage(languageTag ?? EffectiveOverlayAppearance.FontLanguage, font);
+                SetFontForLanguage(languageTag ?? EffectiveOverlayAppearance.FontLanguage, imported[0]);
                 completion.SetResult();
             }
             catch (Exception e) { completion.SetException(e); }
         });
         await completion.Task.ConfigureAwait(false);
+        return imported;
     }
 
     public void UpdateSettings(Func<AndroidSettings, AndroidSettings> update, bool persist = true)

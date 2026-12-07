@@ -2,6 +2,24 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-07 · Android v1.3.15 (16)：深色模式通知/主题适配与对标桌面端字体库扩充
+
+- **深色模式适配修复（`Resources/`、`LyricsOverlayService.cs`、`MainActivity.cs`、`AndroidManifest.xml`）**：
+  - 将 `notification_overlay_compact.xml`、`notification_overlay_expanded.xml` 与 7 个 `ic_notif_*.xml` 图标中的 `?android:attr/textColorPrimary` / `textColorSecondary` 全部替换为明确的 `@color/notif_*` 浅/深双色资源（`values/colors.xml` + `values-night/colors.xml`）。
+  - 在 `LyricsOverlayService.BuildNotification()` 与 `OnConfigurationChanged()` 显式根据系统夜色模式应用 `SetTextColor`、`_light`/`_dark` 按钮背景资源与紧凑态 `setColorFilter`（含 `BindActivity` 直达按钮），避免 HyperOS/MIUI 等 OEM ROM 忽略夜间 `RemoteViews` 资源导致黑底深字。
+  - 新增 `LumaAppTheme`（`values` / `values-night` / `values-v29` / `values-night-v29`，声明 `android:forceDarkAllowed="false"`），并在 `MainActivity` 声明 `ConfigChanges.UiMode` 与重新同步系统栏外观，防止系统强行反色破坏应用 6 套内置主题；同步将字体包「清理缓存」弹窗替换为自定义主题对话框。
+- **对标桌面端扩充字体库与导入/搜索体验（`AndroidOverlayFontCatalog.cs`、`AndroidOverlayFonts.cs`、`AndroidAppRuntime.cs`、`MainActivity.cs`、`Assets/Fonts/`）**：
+  - 离线内置西文字体：新增 55 款 SIL OFL 1.1 `.ttf` 字体（约 8.53 MB 原始体积，含现代无衬线、经典/粗衬线、标题窄体、等宽代码与手写体五大类），经文件头与 `cmap` 校验全部覆盖英文样本（其中 25 款同时覆盖俄文），并补充 `OFL-Western-Notices.txt` 与 `sources.json`。
+  - 持久化可下载 CJK 风格扩展包：`DownloadableFontSpec` 支持 `owner/repo@ref`（`google/fonts@main`、`lxgw/LxgwWenKai-Lite@main`、`notofonts/noto-cjk@main`）与三镜像回退，目录扩充至 **85 款**经联网实测（HTTP 200 + TTF/OTF 魔数 + 字形覆盖）的可下载字体（按语言标签计：简体 17、繁体 48、日文 47、韩文 28）。
+  - 字体选择器新增实时搜索框（按名称、ID、风格过滤与数量统计，保留 `filterRevision` 防串行错刷）；支持多选批量导入 `.ttf`/`.otf`/`.ttc` 与 `.zip` 字体包（单包最多安全解压导入 64 款）；并将系统厂商字体前缀扫描放宽至每前缀 8 款、补齐常见中文/厂商前缀。
+  - 更新 `tests/LumaLyrics.Infrastructure.Tests/AndroidOverlayFontCatalogTests.cs`，覆盖唯一性、各语种数量门槛与多仓库镜像 URL 生成。
+- **版本与验证结果**：
+  - Android 版本号升至 `1.3.15`（`versionCode=16`）。
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528** + Infrastructure **1,080/1,080** = **1,608 项全部通过**（0 失败、0 跳过）。
+  - Android `android-x64` Release 在 `emulator-5554`（API 37）安装并截图核验：深色模式通知收起态 4 键与展开态 3×4 12 键文字/图标/激活胶囊均清晰可读；浅色模式收起/展开通知与内置浅色主题页面（开启系统深色时不被强制反色）均正常；字体选择器加载 `en` 86 款与 `zh-Hans` 下载项及 `Mono`/`ZCOOL` 实时搜索与自身字体预览正常，`logcat` 零异常（仅首次热替换覆盖安装 `LyricsNotificationListenerService` 期间因模拟器高负载发生一次启动超时 ANR，后续冷/热启动均正常运行）。
+  - Android `android-arm64` Release 清理重编（0 警告、0 错误），产出 `artifacts/LumaLyrics-android-arm64-v1.3.15-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`（**30.96 MiB / 32,460,477 字节**）；经 `aapt2`、`apksigner` 与 ZIP/ELF 校验确认 `versionName='1.3.15'`、`versionCode='16'`、证书 SHA-256 与 `v1.3.14` 一致、包内含 **104 个** `.ttf` 资产及 11 个 `arm64-v8a` 原生库，`lib/arm64-v8a/libxamarin-app.so`（1,059,296 B）导出 **23 个** `Java_com_lumalyrics_android_*` JNI 符号。
+- **待确认范围**：真机（HyperOS/MIUI 等定制系统）深色通知栏实际显示效果、ARM64 真机冷启动与字体多选/ZIP 沙箱文件选择器导入，以及扩展 CJK 字体包在真机网络下的端到端下载验证。
+
 ## 2026-12-07 · Android v1.3.14 (15)：修复增量 Release 构建丢失 JNI Marshal 符号导致的真机闪退
 
 - **根因定位**：对比 `v1.3.12` 与 `v1.3.13` ARM64 Release 安装包确认，`v1.3.13` 因 `obj/Release` 增量构建导致 `lib/arm64-v8a/libxamarin-app.so`（747,600 B）缺失全部 `Java_com_lumalyrics_android_*` JNI 导出符号（0 个，正常应为 23 个），真机启动调用 `MainActivity.n_onCreate` 即抛出 `UnsatisfiedLinkError`。

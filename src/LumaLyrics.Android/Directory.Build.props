@@ -3,6 +3,14 @@
   <PropertyGroup>
     <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
     <RestoreLockedMode>false</RestoreLockedMode>
+    <_BundledJdk21>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '..', '.tools', 'jdk-21', 'jdk-21.0.13.1+2'))</_BundledJdk21>
+    <JavaSdkDirectory Condition="'$(JavaSdkDirectory)' == '' And Exists('$(_BundledJdk21)bin/javac.exe')">$(_BundledJdk21)</JavaSdkDirectory>
+    <_CodexAndroidSdk>$(LOCALAPPDATA)/Packages/OpenAI.Codex_2p2nqsd0c76g0/LocalCache/Local/Android/Sdk</_CodexAndroidSdk>
+    <AndroidSdkDirectory Condition="'$(AndroidSdkDirectory)' == '' And '$(LOCALAPPDATA)' != ''
+        And !Exists('$(ANDROID_HOME)/platforms/android-36/android.jar')
+        And !Exists('$(ANDROID_SDK_ROOT)/platforms/android-36/android.jar')
+        And !Exists('$(LOCALAPPDATA)/Android/Sdk/platforms/android-36/android.jar')
+        And Exists('$(_CodexAndroidSdk)/platforms/android-36/android.jar')">$(_CodexAndroidSdk)</AndroidSdkDirectory>
     <AndroidRid Condition="'$(AndroidRid)' == ''">android-x64</AndroidRid>
     <RuntimeIdentifier>$(AndroidRid)</RuntimeIdentifier>
     <RuntimeIdentifiers>$(AndroidRid)</RuntimeIdentifiers>

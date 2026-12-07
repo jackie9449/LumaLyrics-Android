@@ -67,6 +67,7 @@ public sealed class LyricsOverlayService : Service
     private AndroidOverlayCard content = null!;
     private readonly CancellationTokenSource lifetime = new();
     private bool attached, foreground, dragging;
+    private bool? nightModeOverride;
     private float startX, startY;
     private long? blankSinceTick;
     private Track? lastTrack;
@@ -241,16 +242,31 @@ public sealed class LyricsOverlayService : Service
     public override void OnConfigurationChanged(global::Android.Content.Res.Configuration? newConfig)
     {
         base.OnConfigurationChanged(newConfig);
+        if (newConfig is not null)
+            nightModeOverride = (newConfig.UiMode & global::Android.Content.Res.UiMode.NightMask) ==
+                global::Android.Content.Res.UiMode.NightYes;
         CloseMenu();
         dragging = false;
         applied = null;
         lastViewport = default;
         Refresh();
+        if (foreground && !runtime.OverlayRunning) UpdateNotification();
         handler.PostDelayed(Refresh, 80);
     }
 
+    private bool IsSystemNightMode() =>
+        nightModeOverride ?? (((Resources?.Configuration?.UiMode ?? global::Android.Content.Res.UiMode.NightNo) &
+            global::Android.Content.Res.UiMode.NightMask) == global::Android.Content.Res.UiMode.NightYes);
+
     private Notification BuildNotification()
     {
+        bool isNight = IsSystemNightMode();
+        Color primaryTextColor = Color.ParseColor(isNight ? "#F4F6FA" : "#181C24");
+        Color secondaryTextColor = Color.ParseColor(isNight ? "#B8C0CF" : "#5A6270");
+        Color iconTintColor = Color.ParseColor(isNight ? "#F0F3F8" : "#1C222D");
+        Color activeTextColor = Color.ParseColor(isNight ? "#FFFFFF" : "#1D4ED8");
+        int buttonBackground = isNight ? Resource.Drawable.bg_notif_btn_dark : Resource.Drawable.bg_notif_btn_light;
+        int activeButtonBackground = isNight ? Resource.Drawable.bg_notif_btn_active_dark : Resource.Drawable.bg_notif_btn_active_light;
         var settings = runtime.Settings;
         var progress = runtime.Batch.Progress;
         bool batchRunning = runtime.Batch.IsRunning;
@@ -267,7 +283,7 @@ public sealed class LyricsOverlayService : Service
         using var style = new Notification.DecoratedCustomViewStyle();
         using var builder = new Notification.Builder(this, ChannelId)
             .SetSmallIcon(Resource.Drawable.ic_stat_luma)!
-            .SetColor(Color.ParseColor("#111622").ToArgb())!
+            .SetColor(Color.ParseColor(isNight ? "#7EB6FF" : "#2563EB").ToArgb())!
             .SetStyle(style)!
             .SetContentTitle(title)!
             .SetContentText(status)!
@@ -298,13 +314,17 @@ public sealed class LyricsOverlayService : Service
         string playback = playing ? "暂停" : "播放";
         string offsetStatus = $"偏移 {AndroidAppRuntime.FormatCompactOffsetSeconds(runtime.SongOffsetMs)} · {(settings.ShowChineseTranslation ? "译文开" : "译文关")}";
         compact.SetTextViewText(Resource.Id.notif_compact_title, title);
+        compact.SetTextColor(Resource.Id.notif_compact_title, primaryTextColor);
         compact.SetTextViewText(Resource.Id.notif_compact_subtitle, line.Length > 0 ? line : status);
+        compact.SetTextColor(Resource.Id.notif_compact_subtitle, secondaryTextColor);
         compact.SetOnClickPendingIntent(Resource.Id.notif_compact_title, content);
         compact.SetOnClickPendingIntent(Resource.Id.notif_compact_subtitle, content);
         expanded.SetTextViewText(Resource.Id.notif_expanded_title, title);
+        expanded.SetTextColor(Resource.Id.notif_expanded_title, primaryTextColor);
         expanded.SetOnClickPendingIntent(Resource.Id.notif_expanded_title, content);
         expanded.SetTextViewText(Resource.Id.notif_subtitle, batchRunning ? progress.Message :
             line.Length > 0 ? line : runtime.OverlayIssue ?? offsetStatus);
+        expanded.SetTextColor(Resource.Id.notif_subtitle, secondaryTextColor);
 
         BindExpanded(Resource.Id.btn_notif_visible, 1, VisibleAction, visibility, settings.OverlayVisible);
         BindExpanded(Resource.Id.btn_notif_lock, 2, LockAction, locking, settings.OverlayLocked);
@@ -334,6 +354,7 @@ public sealed class LyricsOverlayService : Service
         void BindExpanded(int id, int requestCode, string command, string label, bool active = false, int? deltaMs = null)
         {
             expanded.SetTextViewText(id, label);
+            expanded.SetTextColor(id, active ? activeTextColor : primaryTextColor);
             BindService(expanded, id, requestCode, command, active, deltaMs);
         }
 
@@ -341,6 +362,7 @@ public sealed class LyricsOverlayService : Service
         {
             compact.SetContentDescription(id, label);
             compact.SetImageViewResource(id, icon);
+            compact.SetInt(id, "setColorFilter", (active ? activeTextColor : iconTintColor).ToArgb());
             BindService(compact, id, requestCode, command, active);
         }
 
@@ -350,7 +372,7 @@ public sealed class LyricsOverlayService : Service
             if (deltaMs is int delta) intent.PutExtra("scope", "song").PutExtra("deltaMs", delta);
             using var action = PendingIntent.GetService(this, requestCode, intent, intentFlags);
             views.SetOnClickPendingIntent(id, action);
-            views.SetInt(id, "setBackgroundResource", active ? Resource.Drawable.bg_notif_btn_active : Resource.Drawable.bg_notif_btn);
+            views.SetInt(id, "setBackgroundResource", active ? activeButtonBackground : buttonBackground);
         }
 
         void BindActivity(int id, int requestCode, Action<Intent> configure)
@@ -360,6 +382,8 @@ public sealed class LyricsOverlayService : Service
             configure(intent);
             using var action = PendingIntent.GetActivity(this, requestCode, intent, intentFlags);
             expanded.SetOnClickPendingIntent(id, action);
+            expanded.SetTextColor(id, primaryTextColor);
+            expanded.SetInt(id, "setBackgroundResource", buttonBackground);
         }
     }
 

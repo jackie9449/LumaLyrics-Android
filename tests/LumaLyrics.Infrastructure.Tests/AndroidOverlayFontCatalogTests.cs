@@ -12,7 +12,8 @@ public sealed class AndroidOverlayFontCatalogTests
         {
             var options = AndroidOverlayFontCatalog.FilterForLanguage(language.Tag, [], []);
             Assert.Equal("", options[0].Id);
-            Assert.True(options.Count(font => font.Id.Length > 0) >= 10, language.Tag);
+            int minimum = language.Tag switch { "en" => 50, "ru" => 25, _ => 10 };
+            Assert.True(options.Count(font => font.Id.Length > 0) >= minimum, language.Tag);
         }
     }
 
@@ -60,7 +61,7 @@ public sealed class AndroidOverlayFontCatalogTests
     {
         var options = AndroidOverlayFontCatalog.FilterForLanguage(tag, [], []);
         string script = LyricFontLanguages.Get(tag).Script;
-        Assert.All(options.Skip(1), font => Assert.Contains(script, font.Scripts));
+        Assert.All(options.Skip(1), font => Assert.True(font.Scripts.Contains(script) || font.Languages.Contains(tag), font.Id));
         Assert.Contains(options, font => font.Id == "Noto Sans");
         Assert.Equal(latin, options.Any(font => font.Id == "cursive"));
     }
@@ -105,40 +106,52 @@ public sealed class AndroidOverlayFontCatalogTests
     [Fact]
     public void DownloadableCatalogContainsOnlyUniqueCjkPacks()
     {
+        var builtInIds = AndroidOverlayFontCatalog.BuiltIn.Select(font => font.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        Assert.Equal(AndroidOverlayFontCatalog.BuiltIn.Count, builtInIds.Count);
         var fonts = AndroidOverlayFontCatalog.Downloadable;
-        Assert.Equal(21, fonts.Count);
-        Assert.Equal(21, fonts.Select(font => font.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count());
-        Assert.Equal(21, fonts.Select(font => font.FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count());
-        Assert.Equal(6, AndroidOverlayFontCatalog.GetDownloadableForLanguage("zh-CN").Count);
-        Assert.Equal(3, AndroidOverlayFontCatalog.GetDownloadableForLanguage("zh-TW").Count);
-        Assert.Equal(6, AndroidOverlayFontCatalog.GetDownloadableForLanguage("ja-JP").Count);
-        Assert.Equal(6, AndroidOverlayFontCatalog.GetDownloadableForLanguage("ko-KR").Count);
-        Assert.Equal(21, AndroidOverlayFontCatalog.GetDownloadableForLanguage(null).Count);
+        Assert.True(fonts.Count >= 66);
+        Assert.Equal(fonts.Count, fonts.Select(font => font.Id).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.Equal(fonts.Count, fonts.Select(font => font.FileName).Distinct(StringComparer.OrdinalIgnoreCase).Count());
+        Assert.True(AndroidOverlayFontCatalog.GetDownloadableForLanguage("zh-CN").Count >= 15);
+        Assert.True(AndroidOverlayFontCatalog.GetDownloadableForLanguage("zh-TW").Count >= 12);
+        Assert.True(AndroidOverlayFontCatalog.GetDownloadableForLanguage("ja-JP").Count >= 18);
+        Assert.True(AndroidOverlayFontCatalog.GetDownloadableForLanguage("ko-KR").Count >= 18);
+        Assert.Equal(fonts.Count, AndroidOverlayFontCatalog.GetDownloadableForLanguage(null).Count);
         Assert.Empty(AndroidOverlayFontCatalog.GetDownloadableForLanguage("en"));
+        string[] tags = ["zh-Hans", "zh-Hant", "ja", "ko"];
         Assert.All(fonts, font =>
         {
-            Assert.Single(font.Languages);
+            Assert.NotEmpty(font.Languages);
+            Assert.All(font.Languages, tag => Assert.Contains(tag, tags));
+            Assert.Equal(font.Languages.Count, font.Languages.Distinct().Count());
+            Assert.DoesNotContain(font.Id, builtInIds);
             Assert.NotEmpty(font.StyleTag);
             Assert.NotEmpty(font.Name);
-            Assert.StartsWith("ofl/", font.RepoPath);
-            Assert.EndsWith("/" + font.FileName, font.RepoPath);
-            Assert.EndsWith(".ttf", font.FileName);
-            Assert.True(font.ApproxBytes >= 16 * 1024);
+            Assert.Equal(Path.GetExtension(font.RepoPath), Path.GetExtension(font.FileName));
+            Assert.Contains(Path.GetExtension(font.FileName), new[] { ".ttf", ".otf" });
+            Assert.InRange(font.ApproxBytes, 16 * 1024L, 20 * 1024 * 1024L);
             Assert.NotNull(AndroidOverlayFontCatalog.FindDownloadable(font.Id.ToLowerInvariant()));
-            Assert.Null(AndroidOverlayFontCatalog.FindBuiltIn(font.Id));
         });
     }
 
-    [Fact]
-    public void DownloadMirrorsFollowTheConfiguredFallbackOrder()
+    [Theory]
+    [InlineData("ZCOOL KuaiLe", "google/fonts", "ofl/zcoolkuaile/ZCOOLKuaiLe-Regular.ttf")]
+    [InlineData("LXGW WenKai Lite", "lxgw/LxgwWenKai-Lite", "fonts/TTF/LXGWWenKaiLite-Regular.ttf")]
+    [InlineData("Noto Sans SC", "notofonts/noto-cjk", "Sans/SubsetOTF/SC/NotoSansSC-Regular.otf")]
+    [InlineData("Hahmlet", "google/fonts", "ofl/hahmlet/Hahmlet%5Bwght%5D.ttf")]
+    public void DownloadMirrorsFollowTheConfiguredFallbackOrder(string id, string repository, string path)
     {
-        var font = AndroidOverlayFontCatalog.FindDownloadable("ZCOOL KuaiLe")!;
-        Assert.Equal(
+        var font = AndroidOverlayFontCatalog.FindDownloadable(id)!;
+        string[] expected =
         [
-            "https://fastly.jsdelivr.net/gh/google/fonts@main/ofl/zcoolkuaile/ZCOOLKuaiLe-Regular.ttf",
-            "https://cdn.jsdelivr.net/gh/google/fonts@main/ofl/zcoolkuaile/ZCOOLKuaiLe-Regular.ttf",
-            "https://raw.githubusercontent.com/google/fonts/main/ofl/zcoolkuaile/ZCOOLKuaiLe-Regular.ttf"
-        ], AndroidOverlayFontCatalog.BuildMirrorUrls(font));
+            $"https://fastly.jsdelivr.net/gh/{repository}@main/{path}",
+            $"https://cdn.jsdelivr.net/gh/{repository}@main/{path}",
+            $"https://raw.githubusercontent.com/{repository}/main/{path}"
+        ];
+        var urls = AndroidOverlayFontCatalog.BuildMirrorUrls(font);
+        Assert.Equal(expected, urls);
+        Assert.All(urls, url => Assert.Equal(Uri.UriSchemeHttps, new Uri(url, UriKind.Absolute).Scheme));
+        Assert.Equal(expected, AndroidOverlayFontCatalog.BuildMirrorUrls(font with { Repo = repository }));
     }
 
     [Fact]

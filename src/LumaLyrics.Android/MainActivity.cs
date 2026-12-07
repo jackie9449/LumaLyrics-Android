@@ -18,7 +18,7 @@ namespace LumaLyrics.Android;
 
 [Activity(Name = "com.lumalyrics.android.MainActivity", Label = "Luma Lyrics", MainLauncher = true, Exported = true,
     LaunchMode = LaunchMode.SingleTop, EnableOnBackInvokedCallback = true,
-    ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.SmallestScreenSize | ConfigChanges.ScreenLayout)]
+    ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.SmallestScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.UiMode)]
 public sealed class MainActivity : Activity
 {
     private const int AudioRequest = 1, NotificationRequest = 2, BatchDocument = 3, DesktopDocument = 4, FontDocument = 5,
@@ -179,6 +179,7 @@ public sealed class MainActivity : Activity
             else if (resumed) ApplyImmersiveWindow();
             return;
         }
+        if (Window is { } window) theme.SetSystemBars(window);
         if (ShouldEnterLandscapeImmersive())
         {
             EnterImmersiveMode(forcedLandscape: false);
@@ -2116,10 +2117,21 @@ public sealed class MainActivity : Activity
         var language = Button(actions, "下载当前语言", () => runtime.FontPacks.StartDownloadLanguage(currentLanguage()));
         var clear = Button(actions, "清理缓存", () =>
         {
+            var content = Column();
+            content.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
+            Label(content, "清理缓存", 18, title: true).AccessibilityHeading = true;
+            Label(content, "删除已下载的扩展字体？以后可重新下载。", 14);
             using var builder = new AlertDialog.Builder(this);
-            using var confirm = builder.SetMessage("删除已下载的扩展字体？以后可重新下载。")!
-                .SetNegativeButton("取消", (_, _) => { })!
-                .SetPositiveButton("清理", (_, _) => runtime.FontPacks.ClearAll())!.Show();
+            var dialog = builder.SetView(content)!.Create()!;
+            var confirmationActions = Row(content);
+            Button(confirmationActions, "取消", dialog.Dismiss, trackTheme: false);
+            Button(confirmationActions, "清理", () =>
+            {
+                dialog.Dismiss();
+                runtime.FontPacks.ClearAll();
+            }, tone: ButtonTone.Tonal, trackTheme: false);
+            dialog.DismissEvent += (_, _) => dialog.Dispose();
+            ShowDialog(dialog);
         }, tone: ButtonTone.Ghost);
         FontPackDownloadProgress? lastState = null;
         string? lastLanguage = null;
@@ -2165,18 +2177,26 @@ public sealed class MainActivity : Activity
         var panel = Column();
         panel.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
         PickerLabel(panel, $"选择{language.Name}字体", 18).AccessibilityHeading = true;
+        var search = Input(panel, "搜索字体名或风格…", "", trackTheme: false);
+        var statistics = PickerLabel(panel, "", 12, muted: true);
         var scroller = new ScrollView(this);
         var rows = Column();
         scroller.AddView(rows, -1, -2);
-        panel.AddView(scroller, -1, Math.Min(Dp(420), (int)(Resources!.DisplayMetrics!.HeightPixels * .65)));
+        int listHeight = Math.Min(Dp(420), (int)(Resources!.DisplayMetrics!.HeightPixels * .65));
+        panel.AddView(scroller, new LinearLayout.LayoutParams(-1, listHeight, 1));
         var progressText = PickerLabel(panel, "", 12, muted: true);
         using var builder = new AlertDialog.Builder(this);
         var dialog = fontPickerDialog = builder.SetView(panel)!.Create()!;
         var lifetime = new CancellationTokenSource();
         var token = lifetime.Token;
         var downloadButtons = new List<Button>();
+        IReadOnlyList<AndroidOverlayFonts.Option> choices = [];
+        DownloadableFontSpec[] pending = [];
+        var installed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         bool wasDownloading = runtime.FontPacks.Progress.IsRunning;
-        int revision = 0;
+        int loadRevision = 0;
+        int renderRevision = 0;
+        search.TextChanged += (_, _) => RenderRows(resetScroll: true);
         fontPickerRefresh = state =>
         {
             Set(progressText, state.Message);
@@ -2196,42 +2216,58 @@ public sealed class MainActivity : Activity
             lifetime.Dispose();
             dialog.Dispose();
         };
-        ShowDialog(dialog);
+        panel.FocusableInTouchMode = true;
+        panel.RequestFocus();
+        ShowDialog(dialog, hasInput: true);
         fontPickerRefresh(runtime.FontPacks.Progress);
         _ = LoadRows();
 
         async Task LoadRows()
         {
-            int load = ++revision;
+            int load = ++loadRevision;
             string? selectedAtLoad = selected;
             try
             {
-                var (choices, installed) = await Task.Run(() =>
+                var (loadedChoices, loadedPacks) = await Task.Run(() =>
                 {
                     token.ThrowIfCancellationRequested();
-                    return (AndroidOverlayFonts.GetAvailableFontsForLanguage(dataRoot, language.Tag, selectedAtLoad),
-                        AndroidOverlayFonts.GetDownloadedPackIds(dataRoot).ToHashSet(StringComparer.OrdinalIgnoreCase));
+                    var ids = AndroidOverlayFonts.GetDownloadedPackIds(dataRoot);
+                    return (AndroidOverlayFonts.GetAvailableFontsForLanguage(dataRoot, language.Tag, selectedAtLoad, ids),
+                        ids.ToHashSet(StringComparer.OrdinalIgnoreCase));
                 }, token).ConfigureAwait(false);
                 handler.Post(() =>
                 {
-                    if (token.IsCancellationRequested || load != revision || !ReferenceEquals(fontPickerDialog, dialog)) return;
-                    RenderRows(choices, installed, load);
+                    if (token.IsCancellationRequested || load != loadRevision || !ReferenceEquals(fontPickerDialog, dialog)) return;
+                    installed = loadedPacks;
+                    choices = adding && selectedAtLoad is null
+                        ? loadedChoices.Where(option => option.Id.Length > 0).ToArray() : loadedChoices;
+                    pending = AndroidOverlayFontCatalog.GetDownloadableForLanguage(language.Tag)
+                        .Where(font => !installed.Contains(font.Id)).ToArray();
+                    RenderRows(resetScroll: false);
                 });
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         }
 
-        void RenderRows(IReadOnlyList<AndroidOverlayFonts.Option> choices, HashSet<string> installed, int load)
+        void RenderRows(bool resetScroll)
         {
+            if (token.IsCancellationRequested) return;
+            int render = ++renderRevision;
+            if (resetScroll) scroller.ScrollTo(0, 0);
             int scrollY = scroller.ScrollY;
+            string query = search.Text?.Trim() ?? "";
+            var filteredChoices = query.Length == 0 ? choices : choices.Where(option =>
+                Matches(option.Id, OptionName(option), AndroidOverlayFontCatalog.FindDownloadable(option.Id)?.StyleTag)).ToArray();
+            var filteredPending = query.Length == 0 ? pending : pending.Where(font => Matches(font.Id, font.Name, font.StyleTag)).ToArray();
+            Set(statistics, query.Length == 0 ? $"可用 {choices.Count} 款 · 可下载 {pending.Length} 款"
+                : $"匹配 {filteredChoices.Count}/{choices.Count} 款");
             rows.RemoveAllViews();
             downloadButtons.Clear();
             var uncached = new List<(string Id, TextView Name, TextView Sample)>();
-            foreach (var option in choices)
+            foreach (var option in filteredChoices)
             {
-                if (adding && selected is null && option.Id.Length == 0) continue;
                 bool checkedOption = StringComparer.OrdinalIgnoreCase.Equals(selected, option.Id);
-                string name = !isDefault && option.Id.Length == 0 ? "恢复语言默认字体" : option.Name;
+                string name = OptionName(option);
                 var row = Row(rows);
                 row.SetGravity(GravityFlags.CenterVertical);
                 row.SetPadding(Dp(10), Dp(7), Dp(8), Dp(7));
@@ -2268,14 +2304,12 @@ public sealed class MainActivity : Activity
                 row.ContentDescription = badge.Length == 0 ? name : $"{name} · {badge}";
             }
 
-            var pending = AndroidOverlayFontCatalog.GetDownloadableForLanguage(language.Tag)
-                .Where(font => !installed.Contains(font.Id)).ToArray();
-            if (pending.Length > 0)
+            if (filteredPending.Length > 0)
             {
                 PickerLabel(rows, "扩展风格字体（下载后永久保留，更新免重下）", 14).AccessibilityHeading = true;
                 downloadButtons.Add(Button(rows, "一键下载本语言",
                     () => runtime.FontPacks.StartDownloadLanguage(language.Tag), trackTheme: false));
-                foreach (var font in pending)
+                foreach (var font in filteredPending)
                 {
                     var row = Row(rows);
                     row.SetGravity(GravityFlags.CenterVertical);
@@ -2300,20 +2334,28 @@ public sealed class MainActivity : Activity
                 }
             }
             foreach (var button in downloadButtons) Enable(button, !runtime.FontPacks.Progress.IsRunning);
-            scroller.Post(() => { if (!token.IsCancellationRequested && load == revision) scroller.ScrollTo(0, scrollY); });
+            scroller.Post(() => { if (!token.IsCancellationRequested && render == renderRevision) scroller.ScrollTo(0, scrollY); });
             _ = Task.Run(() =>
             {
                 foreach (var (id, title, sample) in uncached)
                 {
-                    if (token.IsCancellationRequested || load != Volatile.Read(ref revision)) return;
+                    if (token.IsCancellationRequested || render != Volatile.Read(ref renderRevision)) return;
                     var face = AndroidOverlayFonts.ResolveTypeface(id, appearance.Weight, dataRoot);
                     handler.Post(() =>
                     {
-                        if (!token.IsCancellationRequested && load == revision) title.Typeface = sample.Typeface = face;
+                        if (!token.IsCancellationRequested && render == renderRevision) title.Typeface = sample.Typeface = face;
                     });
                 }
             }, token);
+
+            bool Matches(string id, string name, string? style) =>
+                name.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                id.Contains(query, StringComparison.OrdinalIgnoreCase) ||
+                style?.Contains(query, StringComparison.OrdinalIgnoreCase) == true;
         }
+
+        string OptionName(AndroidOverlayFonts.Option option) =>
+            !isDefault && option.Id.Length == 0 ? "恢复语言默认字体" : option.Name;
 
         TextView PickerLabel(LinearLayout parent, string value, float size, bool muted = false, bool singleLine = false)
         {
@@ -2433,6 +2475,7 @@ public sealed class MainActivity : Activity
         intent.AddCategory(Intent.CategoryOpenable);
         intent.SetType("*/*");
         intent.AddFlags(ActivityFlags.GrantReadUriPermission | ActivityFlags.GrantPersistableUriPermission);
+        if (request == FontDocument) intent.PutExtra(Intent.ExtraAllowMultiple, true);
         StartActivityForResult(intent, request);
     }
 
@@ -2443,8 +2486,19 @@ public sealed class MainActivity : Activity
         {
             string? language = pendingFontLanguage;
             pendingFontLanguage = null;
-            if (resultCode == Result.Ok && data?.Data is { } fontUri)
-                ImportOverlayFont(fontUri.ToString()!, language);
+            if (resultCode != Result.Ok || data is null) return;
+            var sources = new List<string>();
+            using var clip = data.ClipData;
+            if (clip is not null)
+            {
+                for (int i = 0; i < clip.ItemCount; i++)
+                {
+                    using var item = clip.GetItemAt(i);
+                    if (item?.Uri?.ToString() is { } source) sources.Add(source);
+                }
+            }
+            if (sources.Count == 0 && data.Data?.ToString() is { } single) sources.Add(single);
+            if (sources.Count > 0) ImportOverlayFonts(sources, language);
             return;
         }
         if (resultCode != Result.Ok || data?.Data is not { } uri) return;
@@ -2466,12 +2520,14 @@ public sealed class MainActivity : Activity
         Refresh();
     }
 
-    private async void ImportOverlayFont(string path, string? language)
+    private async void ImportOverlayFonts(IReadOnlyList<string> pathsOrUris, string? language)
     {
         try
         {
-            await runtime.ImportFontFileAsync(path, language);
-            Toast.MakeText(this, "已导入并选用字体", ToastLength.Short)?.Show();
+            var imported = await runtime.ImportFontFilesAsync(pathsOrUris, language);
+            string appliedDisplayName = AndroidOverlayFontCatalog.DisplayName(imported[0]);
+            string message = imported.Count == 1 ? "已导入并选用字体" : $"已导入 {imported.Count} 款字体，并选用 {appliedDisplayName}";
+            Toast.MakeText(this, message, ToastLength.Short)?.Show();
         }
         catch (Exception e)
         {

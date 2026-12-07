@@ -3,6 +3,7 @@ using Android.Graphics;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
 using System.Collections.Concurrent;
+using System.IO.Compression;
 using System.Text;
 using Path = System.IO.Path;
 
@@ -16,15 +17,20 @@ public static class AndroidOverlayFonts
         Array.AsReadOnly(AndroidOverlayFontCatalog.BuiltIn.Select(font => new Option(font.Id, font.Name)).ToArray());
 
     private static bool IsFontFile(string path) =>
-        Path.GetExtension(path).ToLowerInvariant() is ".ttf" or ".otf";
+        Path.GetExtension(path).ToLowerInvariant() is ".ttf" or ".otf" or ".ttc";
 
     private static readonly string[] SystemDirectories = ["/system/fonts", "/product/fonts", "/system_ext/fonts", "/vendor/fonts"];
     private static readonly string[] VendorPrefixes =
         ["MiSans", "MiLanPro", "HarmonyOS_Sans", "OPPOSans", "OneSans", "vivoSans", "PingFang", "FangSong", "KaiTi",
-         "STSong", "SourceHanSans", "SourceHanSerif", "SamsungOne", "Hiragino", "Motoya", "BIZUD", "Nanum"];
+         "STSong", "SourceHanSans", "SourceHanSerif", "SamsungOne", "Hiragino", "Motoya", "BIZUD", "Nanum",
+         "HarmonyOS", "OnePlus", "SourceHan", "NotoSerif", "Flyme", "ColorOS", "HonorSans"];
     private static readonly Lazy<IReadOnlyDictionary<string, string>> VendorFonts = new(ReadVendorFonts);
     private static readonly ConcurrentDictionary<(string Root, string FontId, string LanguageTag), bool> GlyphCoverage = new();
     private const int TypefaceCacheLimit = 256;
+    private const int MinimumFontBytes = 1024;
+    private const int MaximumFontBytes = 32 * 1024 * 1024;
+    private const int MaximumArchiveFonts = 64;
+    private const long MaximumArchiveBytes = MaximumArchiveFonts * (MaximumFontBytes + 64 * 1024L);
     private static readonly object CacheGate = new();
     private static readonly ConcurrentDictionary<(string DataRoot, string FontId, string Weight), Typeface> TypefaceCache = new();
     private static int cacheVersion;
@@ -35,11 +41,12 @@ public static class AndroidOverlayFonts
 
     public static IReadOnlyList<Option> GetAvailableFonts(string dataRoot) => GetAvailableFontsForLanguage(dataRoot, null);
 
-    public static IReadOnlyList<Option> GetAvailableFontsForLanguage(string dataRoot, string? languageTag, string? currentSelectedId = null)
+    public static IReadOnlyList<Option> GetAvailableFontsForLanguage(string dataRoot, string? languageTag, string? currentSelectedId = null,
+        IEnumerable<string>? downloadedIds = null)
     {
         var imported = FontFiles(Path.Combine(dataRoot, "fonts")).Select(path => Path.GetFileName(path)!);
         return AndroidOverlayFontCatalog.FilterForLanguage(languageTag, imported, VendorFonts.Value.Keys,
-            (id, tag) => CoversLanguage(id, tag, dataRoot), currentSelectedId, GetDownloadedPackIds(dataRoot))
+            (id, tag) => CoversLanguage(id, tag, dataRoot), currentSelectedId, downloadedIds ?? GetDownloadedPackIds(dataRoot))
             .Select(font => new Option(font.Id, font.Name)).ToArray();
     }
 
@@ -86,7 +93,7 @@ public static class AndroidOverlayFonts
             }
             catch (Java.Lang.RuntimeException) { }
         }
-        var files = paths.Distinct(StringComparer.Ordinal)
+        var files = paths.Distinct(StringComparer.Ordinal).Where(IsFontFile)
             .Select(path => (Path: path, Id: Path.GetFileNameWithoutExtension(path))).ToArray();
         foreach (string prefix in VendorPrefixes)
         {
@@ -104,7 +111,7 @@ public static class AndroidOverlayFonts
                     fonts.Add(id, path);
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException) { continue; }
-                if (++count == 2) break;
+                if (++count == 8) break;
             }
         }
         return fonts;
@@ -216,11 +223,11 @@ public static class AndroidOverlayFonts
         bool allowFamilyFallback)
     {
         string personal = Path.Combine(dataRoot, "fonts", Path.GetFileName(fontId));
-        if (IsFontFile(personal) && File.Exists(personal) && TryCreateFromFile(personal) is { } imported)
+        if (IsFontFile(personal) && File.Exists(personal) && TryCreateFromFile(personal, weight) is { } imported)
             return imported;
 
         if (AndroidOverlayFontCatalog.FindDownloadable(fontId) is { } pack && IsDownloadedPackAvailable(dataRoot, pack)
-            && TryCreateFromFile(Path.Combine(FontPacksDirectory(dataRoot), pack.FileName)) is { } downloaded)
+            && TryCreateFromFile(Path.Combine(FontPacksDirectory(dataRoot), pack.FileName), weight) is { } downloaded)
             return downloaded;
 
         string id = spec?.Id ?? fontId;
@@ -241,7 +248,7 @@ public static class AndroidOverlayFonts
                 }
                 catch (Java.Lang.RuntimeException) { }
             }
-            if (TryCreateFromFile(system) is { } fileFont) return fileFont;
+            if (TryCreateFromFile(system, weight) is { } fileFont) return fileFont;
         }
 
         if (spec?.AssetPath is { } assetPath)
@@ -303,7 +310,7 @@ public static class AndroidOverlayFonts
             weight >= 600 ? ["-Bold", "-Regular", "-VF", ""] : ["-Regular", "-VF", ""];
         foreach (string suffix in suffixes)
             foreach (string directory in SystemDirectories)
-                foreach (string extension in new[] { ".ttf", ".otf" })
+                foreach (string extension in new[] { ".ttf", ".otf", ".ttc" })
                 {
                     string path = Path.Combine(directory, stem + suffix + extension);
                     if (File.Exists(path)) return path;
@@ -311,67 +318,172 @@ public static class AndroidOverlayFonts
         return null;
     }
 
-    private static Typeface? TryCreateFromFile(string path)
+    private static Typeface? TryCreateFromFile(string path, int weight)
     {
+        bool variable = Path.GetFileNameWithoutExtension(path).EndsWith("-VF", StringComparison.OrdinalIgnoreCase);
+        bool collection = Path.GetExtension(path).Equals(".ttc", StringComparison.OrdinalIgnoreCase);
+        if (variable || collection)
+        {
+            try
+            {
+                using var builder = new Typeface.Builder(path);
+                if (variable) builder.SetFontVariationSettings($"'wght' {weight}");
+                if (collection) builder.SetTtcIndex(0);
+                if (builder.Build() is { } face) return face;
+            }
+            catch (Java.Lang.RuntimeException) { }
+        }
         try { return Typeface.CreateFromFile(path); }
         catch (Java.Lang.RuntimeException) { return null; }
     }
 
-    internal static async Task<string> ImportAsync(Context context, string dataRoot, string pathOrUri)
+    internal static async Task<string> ImportAsync(Context context, string dataRoot, string pathOrUri) =>
+        (await ImportBatchAsync(context, dataRoot, [pathOrUri]).ConfigureAwait(false))[0];
+
+    internal static async Task<IReadOnlyList<string>> ImportBatchAsync(Context context, string dataRoot, IReadOnlyList<string> pathsOrUris)
     {
-        const int maximumBytes = 32 * 1024 * 1024;
-        using var uri = pathOrUri.StartsWith("content://", StringComparison.OrdinalIgnoreCase)
-            ? global::Android.Net.Uri.Parse(pathOrUri) : null;
-        string name = Path.GetFileName(uri?.LastPathSegment ?? pathOrUri);
-        if (uri is not null)
-        {
-            using var cursor = context.ContentResolver!.Query(uri, ["_display_name"], null, null, null);
-            if (cursor?.MoveToFirst() == true)
-                name = Path.GetFileName(cursor.GetString(0) ?? name);
-        }
-
-        using var input = (uri is null ? File.OpenRead(pathOrUri) : context.ContentResolver!.OpenInputStream(uri))
-            ?? throw new IOException("无法打开字体文件。");
-        byte[] header = new byte[4];
-        if (await input.ReadAtLeastAsync(header, header.Length, false) != header.Length)
-            throw new InvalidDataException("字体文件不完整。");
-        bool openType = header.AsSpan().SequenceEqual("OTTO"u8);
-        if (!openType && !header.AsSpan().SequenceEqual(new byte[] { 0, 1, 0, 0 }) &&
-            !header.AsSpan().SequenceEqual("true"u8) && !header.AsSpan().SequenceEqual("ttcf"u8))
-            throw new InvalidDataException("请选择有效的 TrueType 或 OpenType 字体。");
-
         string directory = Path.Combine(dataRoot, "fonts");
         Directory.CreateDirectory(directory);
+        var imported = new List<string>();
+        Exception? lastFailure = null;
+        foreach (string source in pathsOrUris.Distinct(StringComparer.Ordinal))
+        {
+            try
+            {
+                var (stream, name) = OpenImportSource(context, source);
+                using var input = stream;
+                byte[] header = await ReadImportHeaderAsync(input).ConfigureAwait(false);
+                bool archive = Path.GetExtension(name).Equals(".zip", StringComparison.OrdinalIgnoreCase) ||
+                    header.AsSpan().SequenceEqual("PK\x03\x04"u8);
+                if (archive)
+                    await ImportArchiveAsync(input, header, directory, imported).ConfigureAwait(false);
+                else
+                    imported.Add(await SaveImportedFontAsync(input, header, name, directory).ConfigureAwait(false));
+            }
+            catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or
+                ArgumentException or Java.Lang.SecurityException or Java.IO.IOException)
+            {
+                lastFailure = e;
+            }
+        }
+        if (imported.Count == 0)
+            throw new InvalidDataException("未能导入字体。请选择 1 KiB 至 32 MiB 的有效 TTF、OTF、TTC 文件或包含字体的 ZIP。", lastFailure);
+        return imported.AsReadOnly();
+    }
+
+    private static (Stream Stream, string Name) OpenImportSource(Context context, string pathOrUri)
+    {
+        bool isContent = pathOrUri.StartsWith("content://", StringComparison.OrdinalIgnoreCase);
+        if (!isContent && !pathOrUri.StartsWith("file://", StringComparison.OrdinalIgnoreCase))
+            return (File.OpenRead(pathOrUri), Path.GetFileName(pathOrUri));
+
+        using var uri = global::Android.Net.Uri.Parse(pathOrUri) ?? throw new IOException("无效的字体文件地址。");
+        string name = uri.LastPathSegment ?? "";
+        var resolver = context.ContentResolver!;
+        if (isContent)
+        {
+            using var cursor = resolver.Query(uri, ["_display_name"], null, null, null);
+            if (cursor?.MoveToFirst() == true) name = cursor.GetString(0) ?? name;
+        }
+        var input = resolver.OpenInputStream(uri) ?? throw new IOException("无法打开字体文件。");
+        return (input, Path.GetFileName(name));
+    }
+
+    private static async Task<byte[]> ReadImportHeaderAsync(Stream input)
+    {
+        byte[] header = new byte[4];
+        if (await input.ReadAtLeastAsync(header, header.Length, false).ConfigureAwait(false) != header.Length)
+            throw new InvalidDataException("字体文件不完整。");
+        return header;
+    }
+
+    private static async Task ImportArchiveAsync(Stream input, byte[] header, string directory, List<string> imported)
+    {
+        if (input.CanSeek)
+        {
+            input.Position = 0;
+            await ExtractFontsAsync(input).ConfigureAwait(false);
+            return;
+        }
+
+        // A document provider can return a pipe. Stage it on disk so ZipArchive can seek.
+        string temporary = Path.Combine(directory, $".{Guid.NewGuid():N}.tmp");
+        await using var archiveFile = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
+            81920, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
+        await CopyImportStreamAsync(input, archiveFile, header, MaximumArchiveBytes).ConfigureAwait(false);
+        archiveFile.Position = 0;
+        await ExtractFontsAsync(archiveFile).ConfigureAwait(false);
+
+        async Task ExtractFontsAsync(Stream archiveStream)
+        {
+            using var archive = new ZipArchive(archiveStream, ZipArchiveMode.Read, leaveOpen: true);
+            int importedBeforeArchive = imported.Count;
+            foreach (var entry in archive.Entries)
+            {
+                string path = entry.FullName.Replace('\\', '/');
+                if (path.StartsWith('/') || path.Split('/').Contains("..") || path.Contains(':')) continue;
+                string name = Path.GetFileName(path);
+                if (!IsFontFile(name) || entry.Length is < MinimumFontBytes or > MaximumFontBytes) continue;
+                try
+                {
+                    using var stream = entry.Open();
+                    byte[] fontHeader = await ReadImportHeaderAsync(stream).ConfigureAwait(false);
+                    imported.Add(await SaveImportedFontAsync(stream, fontHeader, name, directory).ConfigureAwait(false));
+                }
+                catch (InvalidDataException) { continue; }
+                if (imported.Count - importedBeforeArchive == MaximumArchiveFonts) break;
+            }
+        }
+    }
+
+    private static async Task<string> SaveImportedFontAsync(Stream input, byte[] header, string name, string directory)
+    {
+        string extension = ImportedFontExtension(header);
         string stem = Path.GetFileNameWithoutExtension(name);
-        if (string.IsNullOrWhiteSpace(stem)) stem = "字体";
         stem = new string(stem.Where(c => !char.IsControl(c) && !Path.GetInvalidFileNameChars().Contains(c) &&
-            c is not ('/' or '\\' or ':' or '#' or ',')).Take(60).ToArray()).Trim();
+            c is not ('/' or '\\' or ':' or '#' or ',')).Take(60).ToArray()).Trim(' ', '.');
         if (stem.Length == 0) stem = "字体";
-        string extension = openType ? ".otf" : ".ttf";
         string temporary = Path.Combine(directory, $".{Guid.NewGuid():N}.tmp");
         try
         {
             await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                await output.WriteAsync(header);
-                byte[] buffer = new byte[81920];
-                int count;
-                while ((count = await input.ReadAsync(buffer)) > 0)
-                {
-                    if (output.Length + count > maximumBytes)
-                        throw new InvalidDataException("字体文件不能超过 32 MiB。");
-                    await output.WriteAsync(buffer.AsMemory(0, count));
-                }
+                await CopyImportStreamAsync(input, output, header, MaximumFontBytes).ConfigureAwait(false);
+                if (output.Length < MinimumFontBytes) throw new InvalidDataException("字体文件不能小于 1 KiB。");
             }
+            using var face = TryCreateFromFile(temporary, 400) ?? throw new InvalidDataException("无法读取字体内容。");
 
             for (int suffix = 1; ; suffix++)
             {
-                string id = suffix == 1 ? stem + extension : $"{stem} ({suffix}){extension}";
+                string id = stem + extension;
+                if (suffix > 1)
+                    id = stem.EndsWith("-VF", StringComparison.OrdinalIgnoreCase)
+                        ? $"{stem[..^3]} ({suffix}){stem[^3..]}{extension}" : $"{stem} ({suffix}){extension}";
                 string target = Path.Combine(directory, id);
                 try { File.Move(temporary, target); return id; }
                 catch (IOException) when (File.Exists(target)) { }
             }
         }
         finally { File.Delete(temporary); }
+    }
+
+    private static string ImportedFontExtension(ReadOnlySpan<byte> header)
+    {
+        if (header.SequenceEqual("OTTO"u8)) return ".otf";
+        if (header.SequenceEqual("ttcf"u8)) return ".ttc";
+        if (header.SequenceEqual("\0\u0001\0\0"u8) || header.SequenceEqual("true"u8)) return ".ttf";
+        throw new InvalidDataException("请选择有效的 TrueType、OpenType 或字体集合文件。");
+    }
+
+    private static async Task CopyImportStreamAsync(Stream input, Stream output, byte[] header, long maximumBytes)
+    {
+        await output.WriteAsync(header).ConfigureAwait(false);
+        byte[] buffer = new byte[81920];
+        int count;
+        while ((count = await input.ReadAsync(buffer).ConfigureAwait(false)) > 0)
+        {
+            if (output.Length + count > maximumBytes) throw new InvalidDataException("导入文件超过大小上限。");
+            await output.WriteAsync(buffer.AsMemory(0, count)).ConfigureAwait(false);
+        }
     }
 }

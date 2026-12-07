@@ -334,5 +334,390 @@
     "bytes": 403648,
     "sha256": "0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988",
     "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Barlow-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/barlow/Barlow-Regular.ttf",
+    "bytes": 104068,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Cabin-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/cabin/Cabin%5Bwdth%2Cwght%5D.ttf",
+    "bytes": 165468,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "DMSans-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/dmsans/DMSans%5Bopsz%2Cwght%5D.ttf",
+    "bytes": 240164,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Exo2-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/exo2/Exo2%5Bwght%5D.ttf",
+    "bytes": 303940,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "GolosText-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/golostext/GolosText%5Bwght%5D.ttf",
+    "bytes": 180364,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "JosefinSans-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/josefinsans/JosefinSans%5Bwght%5D.ttf",
+    "bytes": 118588,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Karla-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/karla/Karla%5Bwght%5D.ttf",
+    "bytes": 94016,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Lexend-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/lexend/Lexend%5Bwght%5D.ttf",
+    "bytes": 175756,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Manrope-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/manrope/Manrope%5Bwght%5D.ttf",
+    "bytes": 164700,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Mulish-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/mulish/Mulish%5Bwght%5D.ttf",
+    "bytes": 211988,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Nunito-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/nunito/Nunito%5Bwght%5D.ttf",
+    "bytes": 276932,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Outfit-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/outfit/Outfit%5Bwght%5D.ttf",
+    "bytes": 110884,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "PlusJakartaSans-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/plusjakartasans/PlusJakartaSans%5Bwght%5D.ttf",
+    "bytes": 176288,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Poppins-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/poppins/Poppins-Regular.ttf",
+    "bytes": 160316,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Quicksand-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/quicksand/Quicksand%5Bwght%5D.ttf",
+    "bytes": 124824,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Raleway-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/raleway/Raleway%5Bwght%5D.ttf",
+    "bytes": 312352,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "SpaceGrotesk-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/spacegrotesk/SpaceGrotesk%5Bwght%5D.ttf",
+    "bytes": 136676,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Syne-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/syne/Syne%5Bwght%5D.ttf",
+    "bytes": 146980,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "TitilliumWeb-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/titilliumweb/TitilliumWeb-Regular.ttf",
+    "bytes": 63660,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "VarelaRound-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/varelaround/VarelaRound-Regular.ttf",
+    "bytes": 132748,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "AbrilFatface-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/abrilfatface/AbrilFatface-Regular.ttf",
+    "bytes": 67364,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "AlfaSlabOne-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/alfaslabone/AlfaSlabOne-Regular.ttf",
+    "bytes": 97376,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Anton-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/anton/Anton-Regular.ttf",
+    "bytes": 170812,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "ArchivoBlack-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/archivoblack/ArchivoBlack-Regular.ttf",
+    "bytes": 90988,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "BebasNeue-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/bebasneue/BebasNeue-Regular.ttf",
+    "bytes": 61400,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "BlackOpsOne-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/blackopsone/BlackOpsOne-Regular.ttf",
+    "bytes": 166532,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "CinzelDecorative-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/cinzeldecorative/CinzelDecorative-Regular.ttf",
+    "bytes": 60408,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Righteous-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/righteous/Righteous-Regular.ttf",
+    "bytes": 43104,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "RuslanDisplay-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/ruslandisplay/RuslanDisplay-Regular.ttf",
+    "bytes": 55048,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "RussoOne-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/russoone/RussoOne-Regular.ttf",
+    "bytes": 39124,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "StalinistOne-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/stalinistone/StalinistOne-Regular.ttf",
+    "bytes": 48808,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Tektur-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/tektur/Tektur%5Bwdth%2Cwght%5D.ttf",
+    "bytes": 163160,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Arvo-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/arvo/Arvo-Regular.ttf",
+    "bytes": 38780,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Bitter-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/bitter/Bitter%5Bwght%5D.ttf",
+    "bytes": 328636,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "BodoniModa-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/bodonimoda/BodoniModa%5Bopsz%2Cwght%5D.ttf",
+    "bytes": 162104,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Brygada1918-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/brygada1918/Brygada1918%5Bwght%5D.ttf",
+    "bytes": 242256,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Cinzel-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/cinzel/Cinzel%5Bwght%5D.ttf",
+    "bytes": 125468,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "CrimsonPro-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/crimsonpro/CrimsonPro%5Bwght%5D.ttf",
+    "bytes": 246324,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "LibreBaskerville-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/librebaskerville/LibreBaskerville%5Bwght%5D.ttf",
+    "bytes": 171900,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Prata-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/prata/Prata-Regular.ttf",
+    "bytes": 101284,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Spectral-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/spectral/Spectral-Regular.ttf",
+    "bytes": 261088,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "AnonymousPro-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/anonymouspro/AnonymousPro-Regular.ttf",
+    "bytes": 158100,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Cousine-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/cousine/Cousine-Regular.ttf",
+    "bytes": 296856,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "FiraCode-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/firacode/FiraCode%5Bwght%5D.ttf",
+    "bytes": 260364,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "IBMPlexMono-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/ibmplexmono/IBMPlexMono-Regular.ttf",
+    "bytes": 135580,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Orbitron-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/orbitron/Orbitron%5Bwght%5D.ttf",
+    "bytes": 38576,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "PressStart2P-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/pressstart2p/PressStart2P-Regular.ttf",
+    "bytes": 118204,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "RobotoMono-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/robotomono/RobotoMono%5Bwght%5D.ttf",
+    "bytes": 183700,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "SourceCodePro-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/sourcecodepro/SourceCodePro%5Bwght%5D.ttf",
+    "bytes": 212340,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "SpaceMono-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/spacemono/SpaceMono-Regular.ttf",
+    "bytes": 99356,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "AmaticSC-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/amaticsc/AmaticSC-Regular.ttf",
+    "bytes": 151624,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "BadScript-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/badscript/BadScript-Regular.ttf",
+    "bytes": 184216,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "DancingScript-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/dancingscript/DancingScript%5Bwght%5D.ttf",
+    "bytes": 133636,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "MarckScript-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/marckscript/MarckScript-Regular.ttf",
+    "bytes": 83664,
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Pacifico-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/pacifico/Pacifico-Regular.ttf",
+    "bytes": 329380,
+    "license": "SIL OFL 1.1"
   }
 ]
