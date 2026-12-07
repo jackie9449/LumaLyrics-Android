@@ -2,6 +2,11 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-07 · 重写 Android 独立仓库 README
+
+- 将根目录 `README.md` 重写为面向 [jackie9449/LumaLyrics-Android](https://github.com/jackie9449/LumaLyrics-Android) 的专用说明文档，对齐当前 `v1.3.16 (17)` 实际功能（悬浮歌词、6 套应用主题与几何造型统一、横屏沉浸歌词、104 个离线字体 + 85 款可下载 CJK 扩展字体与统一的多语言字体导入入口、专辑/批量预取、桌面备份导入、同步偏移与诊断日志）及 Release 下载/构建说明，并保留前往 Windows 桌面端主仓库的互链。
+- 仅修改文档，无源码与安装包改动。
+
 ## 2026-12-07 · Android v1.3.16 (17)：多语言字体归并管理与全主题方/圆角造型统一
 
 - **移除专用中文译文字体行（`MainActivity.cs`、`AndroidImmersiveLyricsView.cs`）**：
