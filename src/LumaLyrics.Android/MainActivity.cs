@@ -289,6 +289,7 @@ public sealed class MainActivity : Activity
         if (immersiveView is not null) return;
         immersiveView = new AndroidImmersiveLyricsView(this, runtime, () => ExitImmersiveMode(manual: true), Control);
         SetContentView(immersiveView);
+        runtime.SetImmersiveActive(true);
         immersiveView.Refresh();
         if (AndroidMotion.SystemEnabled) AndroidMotion.Enter(immersiveView, 0f, .97f, 0f, 0f, 240);
     }
@@ -297,6 +298,7 @@ public sealed class MainActivity : Activity
     {
         immersiveView?.Detach();
         immersiveView = null;
+        runtime.SetImmersiveActive(false);
     }
 
     private void ApplyImmersiveWindow()
@@ -327,9 +329,9 @@ public sealed class MainActivity : Activity
     {
         if (!immersiveMode) return;
         immersiveManualDismissedLandscape = manual && (IsLandscape || immersiveForcedLandscape);
-        immersiveMode = immersiveForcedLandscape = false;
         UnregisterImmersiveBack();
         ReleaseImmersiveView();
+        immersiveMode = immersiveForcedLandscape = false;
         if (Window is { } window)
         {
             window.ClearFlags(WindowManagerFlags.KeepScreenOn);

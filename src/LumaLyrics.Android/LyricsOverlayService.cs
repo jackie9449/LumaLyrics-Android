@@ -9,8 +9,6 @@ using Android.OS;
 using Android.Runtime;
 using Android.Views;
 using Android.Widget;
-using System.Runtime.CompilerServices;
-using System.Runtime.Versioning;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
 using ColorStateList = Android.Content.Res.ColorStateList;
@@ -65,7 +63,6 @@ public sealed class LyricsOverlayService : Service
     private int touchSlop;
     private AndroidAppRuntime runtime = null!;
     private IWindowManager window = null!;
-    private BlurAvailabilityListener? blurListener;
     private NotificationManager notifications = null!;
     private WindowManagerLayoutParams? layout;
     private FrameLayout? card;
@@ -97,7 +94,6 @@ public sealed class LyricsOverlayService : Service
         menuTimeout = new Java.Lang.Runnable(CloseMenu);
         menuPlacement = new Java.Lang.Runnable(PlaceMenu);
         window = GetSystemService(WindowService)!.JavaCast<IWindowManager>();
-        if (OperatingSystem.IsAndroidVersionAtLeast(31)) WatchWindowBlur();
         notifications = (NotificationManager)GetSystemService(NotificationService)!;
         using var channel = new NotificationChannel(ChannelId, "悬浮歌词", NotificationImportance.Low)
         {
@@ -278,11 +274,14 @@ public sealed class LyricsOverlayService : Service
         var settings = runtime.Settings;
         var progress = runtime.Batch.Progress;
         bool batchRunning = runtime.Batch.IsRunning;
+        bool immersiveHidden = !batchRunning && runtime.OverlayIssue is null
+            && settings.OverlayVisible && runtime.ImmersiveActive;
         var media = runtime.Media.Latest;
         var track = media?.Track;
         var title = track is null ? "Luma Lyrics"
             : string.IsNullOrEmpty(track.Artist) ? track.Title : $"{track.Title} · {track.Artist}";
         var status = batchRunning ? $"批量获取中 · 动态 {progress.Synced}/{progress.Total} · 待处理 {progress.Pending}"
+            : immersiveHidden ? "沉浸歌词中 · 悬浮已暂隐"
             : runtime.OverlayIssue ?? (!settings.OverlayVisible ? "悬浮歌词已隐藏"
                 : settings.OverlayLocked ? "悬浮歌词已启用 · 锁定穿透" : "悬浮歌词已启用 · 可拖动");
         using var open = new Intent(this, typeof(MainActivity));
@@ -323,7 +322,7 @@ public sealed class LyricsOverlayService : Service
         string offsetStatus = $"偏移 {AndroidAppRuntime.FormatCompactOffsetSeconds(runtime.SongOffsetMs)} · {(settings.ShowChineseTranslation ? "译文开" : "译文关")}";
         compact.SetTextViewText(Resource.Id.notif_compact_title, title);
         compact.SetTextColor(Resource.Id.notif_compact_title, primaryTextColor);
-        compact.SetTextViewText(Resource.Id.notif_compact_subtitle, line.Length > 0 ? line : status);
+        compact.SetTextViewText(Resource.Id.notif_compact_subtitle, !immersiveHidden && line.Length > 0 ? line : status);
         compact.SetTextColor(Resource.Id.notif_compact_subtitle, secondaryTextColor);
         compact.SetOnClickPendingIntent(Resource.Id.notif_compact_title, content);
         compact.SetOnClickPendingIntent(Resource.Id.notif_compact_subtitle, content);
@@ -331,7 +330,7 @@ public sealed class LyricsOverlayService : Service
         expanded.SetTextColor(Resource.Id.notif_expanded_title, primaryTextColor);
         expanded.SetOnClickPendingIntent(Resource.Id.notif_expanded_title, content);
         expanded.SetTextViewText(Resource.Id.notif_subtitle, batchRunning ? progress.Message :
-            line.Length > 0 ? line : runtime.OverlayIssue ?? offsetStatus);
+            immersiveHidden ? status : line.Length > 0 ? line : runtime.OverlayIssue ?? offsetStatus);
         expanded.SetTextColor(Resource.Id.notif_subtitle, secondaryTextColor);
 
         BindExpanded(Resource.Id.btn_notif_visible, 1, VisibleAction, visibility, settings.OverlayVisible);
@@ -456,7 +455,7 @@ public sealed class LyricsOverlayService : Service
             blankSinceTick = null;
             lastPrimary = lastTranslation = lastNext = "";
         }
-        if (!settings.OverlayVisible || frame.Instrumental || frame.CurrentTrack is null)
+        if (!settings.OverlayVisible || runtime.ImmersiveActive || frame.Instrumental || frame.CurrentTrack is null)
         {
             Detach();
             if (playing && frame.CurrentTrack is not null && !frame.Instrumental) handler.PostDelayed(PollNotificationLine, 250);
@@ -633,57 +632,7 @@ public sealed class LyricsOverlayService : Service
             MoveCardTo(targetX, targetY, viewport);
         }
         var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
-        if (OperatingSystem.IsAndroidVersionAtLeast(31)) ConfigureWindowBlur(layout, appearance);
         content.Apply(appearance, runtime.DataRoot, layout.Alpha, settings.ChineseScript);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    [SupportedOSPlatform("android31.0")]
-    private bool ConfigureWindowBlur(WindowManagerLayoutParams position, OverlayAppearance appearance)
-    {
-        bool allowed = !appearance.Transparent && appearance.Opacity > .01
-            && appearance.Material is "liquid" or "frost" && window.IsCrossWindowBlurEnabled;
-        int maxRadius = appearance.Material == "liquid" ? 28 : 34;
-        int radius = allowed ? (int)Math.Round(maxRadius * Math.Clamp(
-            appearance.GlassIntensity * appearance.BackgroundEffectOpacity(), 0d, 1d)) : 0;
-        var flags = radius > 0 ? position.Flags | WindowManagerFlags.BlurBehind :
-            position.Flags & ~WindowManagerFlags.BlurBehind;
-        if (position.BlurBehindRadius == radius && position.Flags == flags) return false;
-        position.BlurBehindRadius = radius;
-        position.Flags = flags;
-        return true;
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    [SupportedOSPlatform("android31.0")]
-    private void WatchWindowBlur()
-    {
-        blurListener = new BlurAvailabilityListener(UpdateWindowBlur);
-        window.AddCrossWindowBlurEnabledListener(blurListener);
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    [SupportedOSPlatform("android31.0")]
-    private void StopWatchingWindowBlur()
-    {
-        if (blurListener is not { } listener) return;
-        window.RemoveCrossWindowBlurEnabledListener(listener);
-        blurListener = null;
-        listener.Dispose();
-    }
-
-    [MethodImpl(MethodImplOptions.NoInlining)]
-    [SupportedOSPlatform("android31.0")]
-    private void UpdateWindowBlur()
-    {
-        if (destroying || !attached || applied is not { } settings || card is null || layout is null) return;
-        var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
-        if (ConfigureWindowBlur(layout, appearance)) window.UpdateViewLayout(card, layout);
-    }
-
-    private sealed class BlurAvailabilityListener(Action update) : Java.Lang.Object, Java.Util.Functions.IConsumer
-    {
-        public void Accept(Java.Lang.Object? value) => update();
     }
 
     private void ClampPosition(DisplayViewport viewport, bool center = true)
@@ -1128,7 +1077,6 @@ public sealed class LyricsOverlayService : Service
     public override void OnDestroy()
     {
         destroying = true;
-        if (OperatingSystem.IsAndroidVersionAtLeast(31)) StopWatchingWindowBlur();
         lifetime.Cancel();
         lifetime.Dispose();
         runtime.Changed -= Refresh;

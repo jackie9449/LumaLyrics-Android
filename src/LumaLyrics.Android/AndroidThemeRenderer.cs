@@ -133,9 +133,9 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
     }
 
     public Drawable Swatch(AppTheme sample, bool selected) => sample.Id == "liquid" ? Ripple(
-        new LiquidGlassSurfaceDrawable(Dp(12), LiquidGlassVariant.ThemeSwatch, Color.ParseColor(sample.WindowStart),
+        new LiquidGlassSurfaceDrawable(Dp(InputCorner), LiquidGlassVariant.ThemeSwatch, Color.ParseColor(sample.WindowStart),
             Color.ParseColor(sample.Accent), Color.ParseColor(sample.Glow), Density, focused: selected),
-        Color.ParseColor(sample.Text), Shape(Color.White, 12)) : Ripple(
+        Color.ParseColor(sample.Text), Shape(Color.White, InputCorner)) : Ripple(
             Shape(Color.ParseColor(sample.WindowStart), InputCorner, selected ? Accent :
                 WithAlpha(Color.ParseColor(sample.Border), .60f), Dp(selected ? 2 : 1)), Color.ParseColor(sample.Text));
 

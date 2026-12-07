@@ -2,6 +2,23 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-07 · Android v1.3.19 (20)：修复悬浮歌词全屏模糊、液态选项卡圆角隔离及沉浸模式暂隐悬浮窗
+
+- **移除悬浮歌词窗口全屏模糊（`LyricsOverlayService.cs`）**：
+  - 在 `emulator-5554` 挂载测试媒体会话复现了 `v1.3.18` 开启「液态玻璃」悬浮歌词后窗口携带 `FLAG_BLUR_BEHIND` 与 `blurBehindRadius=21` 导致整屏虚化且无法点击的问题。
+  - 移除 `WindowManagerFlags.BlurBehind`、`BlurBehindRadius`、`ConfigureWindowBlur`、`WatchWindowBlur`、`StopWatchingWindowBlur`、`UpdateWindowBlur` 及 `BlurAvailabilityListener`，保留 `AndroidOverlayCard.cs` 中仅作用于卡片自身圆角范围的 `LiquidOverlayGlassDrawable`，底层界面清晰且触控畅通。
+- **液态玻璃选项卡随当前应用主题切换圆角（`AndroidThemeRenderer.cs`）**：
+  - 修复 `Swatch` 中 `sample.Id == "liquid"` 分支硬编码 `12dp` 圆角的问题，改为随当前激活主题的 `InputCorner`（纸间 `0dp`、构成 `2dp`、夜航 `4dp`、其余 `12dp`）同步调整卡片与选中框造型。
+- **进入横屏沉浸模式自动暂隐悬浮歌词并退出恢复（`AndroidAppRuntime.cs`、`MainActivity.cs`、`LyricsOverlayService.cs`）**：
+  - 在 `AndroidAppRuntime` 新增瞬态属性 `ImmersiveActive` 与 `SetImmersiveActive(bool)`（不改写用户持久化的 `OverlayVisible` 设置），由 `MainActivity.MountImmersiveView` / `ReleaseImmersiveView` 同步维护，覆盖手动进出、自动横屏、后台切换及销毁清理。
+  - `LyricsOverlayService.RenderFrame` 在 `runtime.ImmersiveActive` 为真时立即 `Detach()` 隐藏悬浮窗与菜单，退出沉浸页经 `runtime.Changed` 自动重新挂载；`BuildNotification` 在暂隐期间显示「沉浸歌词中 · 悬浮已暂隐」。
+- **版本与验证结果**：
+  - Android 版本号升至 `1.3.19`（`versionCode=20`），同步更新 `README.md`。
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528** + Infrastructure **1,080/1,080** = **1,608 项全部通过**（0 失败/跳过）。
+  - Android `android-x64` Release 在 `emulator-5554`（API 37）配合临时测试媒体会话 APK（`Coldplay - Yellow`，验证后已卸载）完成复现前后对比实测：确认「液态玻璃」悬浮歌词显示时 `dumpsys window windows` 已无 `BLUR_BEHIND` 且可正常点击切换页面；在「夜航」（4dp）与「纸间」（0dp）主题下「液态玻璃」选项卡边角与其余主题卡完全一致；进入横屏沉浸模式时悬浮窗口自动移除、退出返回播放页后自动恢复挂载，`logcat` 零异常。
+  - Android `android-arm64` Release 清理重编（0 警告、0 错误），`lib/arm64-v8a/libxamarin-app.so` JNI 符号校验通过，输出 `artifacts/LumaLyrics-android-arm64-v1.3.19-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`（**32,489,149 字节**）。
+- **待确认范围**：真机装包并在实际播放歌曲与切换专辑封面时复核 12×12 动态封面流光及真机日常使用下的悬浮窗交互体验。
+
 ## 2026-12-07 · Android v1.3.18 (19)：对标 Apple Liquid Glass 的液态玻璃主题重塑
 
 - **核心光学引擎与实景折射管线（`AndroidLiquidGlass.cs`）**：

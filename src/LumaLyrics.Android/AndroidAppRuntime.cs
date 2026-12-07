@@ -145,6 +145,7 @@ public sealed class AndroidAppRuntime
     public AndroidFontPackDownloader FontPacks { get; }
     public bool OverlayRunning { get; internal set; }
     public string? OverlayIssue { get; internal set; }
+    public bool ImmersiveActive { get; private set; }
     public string? MatchSource => binding?.DisplaySource;
     public bool CurrentTrackIsManual => binding?.Manual == true;
     public Track? CurrentTrack => media?.Track;
@@ -233,6 +234,13 @@ public sealed class AndroidAppRuntime
     }
 
     internal void Notify() => Changed?.Invoke();
+
+    public void SetImmersiveActive(bool active)
+    {
+        if (ImmersiveActive == active) return;
+        ImmersiveActive = active;
+        Notify();
+    }
 
     // Desktop normalization has different size minima and a desktop font fallback.
     internal static OverlayAppearance NormalizeOverlayAppearance(OverlayAppearance value) => value.Normalize() with
