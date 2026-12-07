@@ -28,6 +28,8 @@ public sealed class MainActivity : Activity
     private static readonly string[] LibraryFilterKeys = ["unavailable", "error", "synced", "instrumental", "all"];
     private readonly Handler handler = new(Looper.MainLooper!);
     private readonly List<Action> styles = [];
+    private readonly List<Action> pageMotionCleanup = [];
+    private readonly HashSet<View> dialogMotion = [];
     private readonly int[] positions = new int[3];
     private AndroidAppRuntime runtime = null!;
     private AndroidThemeRenderer theme = null!;
@@ -47,6 +49,7 @@ public sealed class MainActivity : Activity
     private Bitmap? palette;
     private AndroidSettings? lastSettings;
     private int page, source, libraryFilter;
+    private int? previousPage;
     private int overlayEditorTab, previewDesktop;
     private View? overlayEditor;
     private bool resumed, renderedLandscape;
@@ -144,7 +147,8 @@ public sealed class MainActivity : Activity
         void ScrollToEditor()
         {
             if (scroll != current || overlayEditor != editor) return;
-            current.ScrollTo(0, editor.Top);
+            if (AndroidMotion.SystemEnabled) current.SmoothScrollTo(0, editor.Top);
+            else current.ScrollTo(0, editor.Top);
         }
     }
 
@@ -223,12 +227,7 @@ public sealed class MainActivity : Activity
             ReleaseImmersiveView();
             UnregisterImmersiveBack();
         }
-        else if (body is not null)
-        {
-            body.Animate()?.Cancel();
-            body.Alpha = 1;
-            body.TranslationY = 0;
-        }
+        CancelMotion();
         runtime.Changed -= Refresh;
         runtime.Batch.Changed -= RefreshBatch;
         runtime.FontPacks.Changed -= RefreshFontPacks;
@@ -238,6 +237,8 @@ public sealed class MainActivity : Activity
 
     protected override void OnDestroy()
     {
+        CancelMotion();
+        pageMotionCleanup.Clear();
         ReleaseImmersiveView();
         UnregisterImmersiveBack();
         manualLyricsDialog?.Dismiss();
@@ -259,7 +260,8 @@ public sealed class MainActivity : Activity
             manualLyricsDialog?.Dismiss();
             fontPickerDialog?.Dismiss();
             DismissLogDialogs();
-            body?.Animate()?.Cancel();
+            CancelMotion();
+            pageMotionCleanup.Clear();
             immersiveMode = true;
         }
 
@@ -279,6 +281,7 @@ public sealed class MainActivity : Activity
         immersiveView = new AndroidImmersiveLyricsView(this, runtime, () => ExitImmersiveMode(manual: true), Control);
         SetContentView(immersiveView);
         immersiveView.Refresh();
+        if (AndroidMotion.SystemEnabled) AndroidMotion.Enter(immersiveView, 0f, .97f, 0f, 0f, 240);
     }
 
     private void ReleaseImmersiveView()
@@ -329,7 +332,7 @@ public sealed class MainActivity : Activity
         }
         savedSystemBarsBehavior = null;
         RequestedOrientation = ScreenOrientation.Unspecified;
-        Render(false);
+        Render(animate: true);
     }
 
     public override void OnWindowFocusChanged(bool hasFocus)
@@ -389,12 +392,27 @@ public sealed class MainActivity : Activity
         logViewerDialog?.Dismiss();
     }
 
-    private void Render(bool animate)
+    private void CancelMotion()
+    {
+        if (body is not null) AndroidMotion.Reset(body);
+        foreach (var reset in pageMotionCleanup) reset();
+        foreach (var view in dialogMotion)
+        {
+            AndroidMotion.Reset(view);
+            AndroidMotion.ResetPressScales(view);
+        }
+    }
+
+    private void Render(bool animate, bool themeChange = false)
     {
         CancelLibraryReads();
         cacheLogs = null;
         pendingCacheRead = reloadCache = null;
-        body?.Animate()?.Cancel();
+        CancelMotion();
+        pageMotionCleanup.Clear();
+        int fromPage = previousPage ?? page;
+        previousPage = null;
+        bool motion = animate && AndroidMotion.SystemEnabled;
         styles.Clear();
         refresh = refreshHeader = tick = batchRefresh = reloadTrackList = null;
         fontPackRefresh = null;
@@ -457,7 +475,8 @@ public sealed class MainActivity : Activity
         else body.SetPadding(Dp(14), Dp(4), Dp(14), Dp(10));
         scroll.AddView(body, -1, -2);
         View? scrim = null;
-        LinearLayout? dock = null;
+        FrameLayout? dock = null;
+        bool? dockShown = null;
         if (!landscape)
         {
             var backdrop = new View(this)
@@ -468,10 +487,18 @@ public sealed class MainActivity : Activity
             Style(() => backdrop.Background = theme.DockBackdropScrim());
             stage.AddView(backdrop, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(96), GravityFlags.Bottom));
 
-            dock = BuildDock();
+            dock = BuildDock(motion ? fromPage : page);
             stage.AddView(dock, new FrameLayout.LayoutParams(Dp(320), ViewGroup.LayoutParams.WrapContent,
                 GravityFlags.Bottom | GravityFlags.CenterHorizontal));
+            var currentDock = dock;
+            pageMotionCleanup.Add(() =>
+            {
+                SetFadedVisibility(currentDock, dockShown != false, 160, animate: false);
+                SetFadedVisibility(backdrop, dockShown != false, 160, animate: false);
+                AndroidMotion.ResetPressScales(currentDock);
+            });
         }
+        pageMotionCleanup.Add(() => AndroidMotion.ResetPressScales(contentRoot));
 
         var lastInsets = (Left: 0, Top: 0, Right: 0, NavBottom: 0, ImeBottom: 0, Corner: 0);
         if (OperatingSystem.IsAndroidVersionAtLeast(30))
@@ -496,7 +523,7 @@ public sealed class MainActivity : Activity
         {
             case 0: Playback(); break;
             case 1: Library(); break;
-            case 2: Preferences(); break;
+            case 2: Preferences(selectingTheme: motion && themeChange); break;
         }
         SetContentView(stage);
         theme.SetSystemBars(Window!);
@@ -509,11 +536,12 @@ public sealed class MainActivity : Activity
         var current = scroll;
         int offset = positions[page];
         if (offset != 0) current.Post(() => current.ScrollTo(0, offset));
-        if (animate && ValueAnimator.AreAnimatorsEnabled())
+        if (motion)
         {
-            body.Alpha = .65f;
-            body.TranslationY = Dp(6);
-            body.Animate()?.Alpha(1)?.TranslationY(0)?.SetDuration(150)?.Start();
+            if (fromPage != page)
+                AndroidMotion.Enter(body, .45f, 1f, Math.Sign(page - fromPage) * Dp(14), 0f, 200);
+            else
+                AndroidMotion.Enter(body, themeChange ? .78f : .65f, 1f, 0f, Dp(6), themeChange ? 180 : 150);
         }
 
         void ApplyLastInsets() => ApplyDockLayout(lastInsets.Left, lastInsets.Top, lastInsets.Right,
@@ -538,9 +566,14 @@ public sealed class MainActivity : Activity
                 contentScroll.SetPadding(0, 0, 0, metrics.ScrollBottomPaddingPx);
             if (dock is null || scrim is null) return;
 
-            var visibility = metrics.ShowDock ? ViewStates.Visible : ViewStates.Gone;
-            if (dock.Visibility != visibility) dock.Visibility = visibility;
-            if (scrim.Visibility != visibility) scrim.Visibility = visibility;
+            if (dockShown != metrics.ShowDock)
+            {
+                bool fade = dockShown.HasValue && resumed && AndroidMotion.SystemEnabled;
+                dockShown = metrics.ShowDock;
+                SetFadedVisibility(dock, metrics.ShowDock, 160, fade);
+                SetFadedVisibility(scrim, metrics.ShowDock, 160, fade);
+            }
+            if (!metrics.ShowDock) return;
 
             // Respect the actual viewport even in split screen where the nominal minimum width may not fit.
             int dockWidth = Math.Min(metrics.DockWidthPx, Math.Max(0, screenWidth - 2 * metrics.HorizontalMarginPx));
@@ -573,20 +606,28 @@ public sealed class MainActivity : Activity
         }
     }
 
-    private LinearLayout BuildDock()
+    private FrameLayout BuildDock(int fromPage)
     {
-        var dock = new LinearLayout(this)
+        int selected = page;
+        var dock = new FrameLayout(this)
         {
-            Orientation = Orientation.Horizontal, BaselineAligned = false, ClipToOutline = true,
+            ClipToOutline = true,
             OutlineProvider = ViewOutlineProvider.Background, Elevation = Dp(10)
         };
-        dock.SetGravity(GravityFlags.CenterVertical);
+        var strip = new LinearLayout(this) { Orientation = Orientation.Horizontal, BaselineAligned = false };
+        strip.SetGravity(GravityFlags.CenterVertical);
+        var indicator = new View(this) { ImportantForAccessibility = ImportantForAccessibility.No, Alpha = 0f };
+        var indicatorBounds = new FrameLayout.LayoutParams(0, 0, GravityFlags.Top | GravityFlags.Left);
+        dock.AddView(indicator, indicatorBounds);
+        dock.AddView(strip, new FrameLayout.LayoutParams(-1, -2));
         Style(() =>
         {
             dock.Background = theme.DockSurface();
+            indicator.Background = theme.DockIndicator();
             dock.SetPadding(Dp(5), Dp(5), Dp(5), Dp(5));
         });
 
+        var items = new View[Pages.Length];
         for (int i = 0; i < Pages.Length; i++)
         {
             int index = i;
@@ -612,29 +653,51 @@ public sealed class MainActivity : Activity
             {
                 bool active = page == index;
                 item.Selected = active;
-                item.Background = theme.DockTabBackground(active);
+                item.Background = theme.DockTabBackground();
                 item.SetPadding(Dp(4), Dp(5), Dp(4), Dp(5));
                 var foreground = theme.DockTabForeground(active);
                 icon.SetImageDrawable(theme.DockIcon(index, foreground, active));
                 label.SetTextColor(foreground);
                 label.SetTypeface(Typeface.Default, active ? TypefaceStyle.Bold : TypefaceStyle.Normal);
             });
-            item.Click += (_, _) => SelectPage(index);
-            item.Touch += (_, args) =>
+            item.Click += (_, _) =>
             {
-                if (args.Event is { ActionMasked: MotionEventActions.Down or MotionEventActions.Up or MotionEventActions.Cancel } touch)
-                {
-                    bool motion = ValueAnimator.AreAnimatorsEnabled();
-                    float scale = motion && touch.ActionMasked == MotionEventActions.Down ? .95f : 1f;
-                    var animator = item.Animate();
-                    animator?.Cancel();
-                    if (motion) animator?.ScaleX(scale)?.ScaleY(scale)?.SetDuration(100)?.Start();
-                    else item.ScaleX = item.ScaleY = 1f;
-                }
-                args.Handled = false;
+                if (dock.ImportantForAccessibility != ImportantForAccessibility.NoHideDescendants) SelectPage(index);
             };
-            dock.AddView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1));
+            AndroidMotion.AttachPressScale(item);
+            items[index] = item;
+            strip.AddView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1));
         }
+
+        int? selectedX = null;
+        strip.LayoutChange += (_, _) =>
+        {
+            var active = items[selected];
+            if (active.Width == 0 || active.Height == 0) return;
+            if (indicatorBounds.Width != active.Width || indicatorBounds.Height != active.Height)
+            {
+                indicatorBounds.Width = active.Width;
+                indicatorBounds.Height = active.Height;
+                indicator.LayoutParameters = indicatorBounds;
+            }
+            indicator.Alpha = 1f;
+            indicator.TranslationY = active.Top;
+            if (selectedX == active.Left) return;
+            indicator.Animate()?.Cancel();
+            if (selectedX is null && fromPage != selected && AndroidMotion.SystemEnabled)
+            {
+                indicator.TranslationX = items[fromPage].Left;
+                indicator.Animate()!.TranslationX(active.Left)!.SetDuration(220)!
+                    .SetInterpolator(AndroidMotion.EmphasizedDecelerate)!.Start();
+            }
+            else indicator.TranslationX = active.Left;
+            selectedX = active.Left;
+        };
+        pageMotionCleanup.Add(() =>
+        {
+            indicator.Animate()?.Cancel();
+            if (selectedX is int x) indicator.TranslationX = x;
+        });
         return dock;
     }
 
@@ -642,6 +705,7 @@ public sealed class MainActivity : Activity
     {
         if (page == index) return;
         positions[page] = scroll.ScrollY;
+        previousPage = page;
         page = index;
         Render(true);
     }
@@ -657,7 +721,7 @@ public sealed class MainActivity : Activity
         if (AppThemes.Find(runtime.Settings.UiTheme).Id != theme.Theme.Id)
         {
             positions[page] = scroll.ScrollY;
-            Render(false);
+            Render(animate: true, themeChange: true);
             return;
         }
         if (!ReferenceEquals(palette, runtime.Media.CurrentArtwork))
@@ -710,7 +774,13 @@ public sealed class MainActivity : Activity
         var artwork = new ImageView(this) { ContentDescription = "专辑封面" };
         artwork.SetScaleType(ImageView.ScaleType.CenterCrop);
         artBox.AddView(artwork, -1, -1);
+        var oldArtwork = new ImageView(this) { ImportantForAccessibility = ImportantForAccessibility.No };
+        oldArtwork.SetScaleType(ImageView.ScaleType.CenterCrop);
+        artBox.AddView(oldArtwork, -1, -1);
+        var artworkFade = new AndroidMotion.ArtworkFade(artwork, oldArtwork);
         Bitmap? displayed = null;
+        bool hasArtworkBinding = false;
+        bool? artworkPlaying = null;
         var details = Column();
         details.SetPadding(Dp(12), 0, 0, 0);
         metadata.AddView(details, new LinearLayout.LayoutParams(0, -2, 1));
@@ -718,6 +788,11 @@ public sealed class MainActivity : Activity
         var artist = Label(details, "", 13.5f, muted: true);
         var match = Badge(details);
         var progress = Progress(hero, 4);
+        ValueAnimator? progressAnimator = null, iconAnimator = null;
+        AndroidThemeRenderer.TransportGlyph? pulsingIcon = null;
+        Track? progressTrack = null;
+        int lastProgress = -1;
+        bool hasLyricsBinding = false;
         var times = Row(hero);
         var elapsed = Label(times, "", 12, muted: true);
         elapsed.FontFeatureSettings = "tnum";
@@ -766,6 +841,7 @@ public sealed class MainActivity : Activity
         var translated = Button(second, "中文译文", () => runtime.UpdateSettings(s => s with { ShowChineseTranslation = !s.ShowChineseTranslation }),
             selected: () => runtime.Settings.ShowChineseTranslation);
         var scripts = SegmentTrack(quick);
+        bool? showScripts = null;
         string[] ids = ["original", "simplified", "traditional"], names = ["原文", "简体", "繁體"];
         var scriptButtons = ids.Select((id, i) => SegmentButton(scripts, names[i], () => runtime.UpdateSettings(s => s with { ChineseScript = id }),
             selected: () => runtime.Settings.ChineseScript == id)).ToArray();
@@ -777,6 +853,21 @@ public sealed class MainActivity : Activity
             if (runtime.CurrentTrack is { } current) OpenManualLyricsDialog(current);
         });
         var prefetchAlbum = Button(manualRow, "预缓存本专辑", StartAlbumPrefetch);
+        pageMotionCleanup.Add(() =>
+        {
+            artworkFade.Dispose();
+            AndroidMotion.Reset(artBox);
+            AndroidMotion.Reset(line);
+            AndroidMotion.Reset(translation);
+            AndroidMotion.Reset(following);
+            SetFadedVisibility(scripts, showScripts == true, 180, animate: false);
+            ResetPulse();
+            AndroidMotion.Cancel(ref progressAnimator);
+            displayed = null;
+            hasArtworkBinding = hasLyricsBinding = false;
+            artworkPlaying = null;
+            lastProgress = -1;
+        });
         refresh = () =>
         {
             Show(access, !HasAllPermissions());
@@ -796,13 +887,26 @@ public sealed class MainActivity : Activity
             Set(title, track?.Title ?? "等待播放");
             Set(artist, track is null ? "" : string.Join(" · ", new[] { track.Artist, track.Album }.Where(value => value.Length != 0)));
             Set(match, runtime.MatchSource ?? runtime.Media.PackageName ?? "尚无媒体会话");
-            if (!ReferenceEquals(displayed, runtime.Media.CurrentArtwork))
+            bool motion = AndroidMotion.SystemEnabled;
+            if (!hasArtworkBinding || !ReferenceEquals(displayed, runtime.Media.CurrentArtwork))
             {
                 displayed = runtime.Media.CurrentArtwork;
-                artwork.SetImageBitmap(displayed);
+                artworkFade.Show(displayed, hasArtworkBinding && motion, 300);
+                hasArtworkBinding = true;
             }
-            Show(artwork, displayed is not null);
             Show(note, displayed is null);
+            bool playing = media?.Status == PlayState.Playing;
+            if (artworkPlaying != playing || !motion)
+            {
+                float scale = playing ? 1f : .95f;
+                if (artworkPlaying is not null && motion) AndroidMotion.AnimateScale(artBox, scale, 280);
+                else
+                {
+                    AndroidMotion.Reset(artBox);
+                    artBox.ScaleX = artBox.ScaleY = scale;
+                }
+                artworkPlaying = playing;
+            }
             Enable(previous, media?.CanPrevious == true);
             Enable(play, media?.Status == PlayState.Playing ? media.CanPause : media?.CanPlay == true);
             Enable(next, media?.CanNext == true);
@@ -812,8 +916,25 @@ public sealed class MainActivity : Activity
             if (play.ContentDescription != playLabel)
             {
                 play.ContentDescription = playLabel;
-                SetTransportIcon(play, PlaybackAction(), primary: true);
+                ResetPulse();
+                var icon = SetTransportIcon(play, PlaybackAction(), primary: true);
+                if (motion && hasLyricsBinding && play.Enabled)
+                {
+                    pulsingIcon = icon;
+                    icon.SetPulse(0f);
+                    var pulse = iconAnimator = ValueAnimator.OfFloat(0f, 1f)!;
+                    pulse.SetDuration(180);
+                    pulse.SetInterpolator(AndroidMotion.EmphasizedDecelerate);
+                    pulse.Update += (_, _) => icon.SetPulse(pulse.AnimatedFraction);
+                    AndroidMotion.Start(pulse, ended =>
+                    {
+                        if (!ReferenceEquals(iconAnimator, ended)) return;
+                        iconAnimator = null;
+                        pulsingIcon = null;
+                    });
+                }
             }
+            else if (!motion || !play.Enabled) ResetPulse();
             Set(service, runtime.OverlayRunning ? "停止悬浮" : "启动悬浮");
             Set(visible, s.OverlayVisible ? "隐藏悬浮" : "显示悬浮");
             Set(locked, s.OverlayLocked ? "解锁" : "锁定");
@@ -824,7 +945,13 @@ public sealed class MainActivity : Activity
             Select(translated, s.ShowChineseTranslation);
             center.ContentDescription = s.OverlayCenterMode ? "居中已开启" : "自由位置";
             translated.ContentDescription = s.ShowChineseTranslation ? "中文译文已开启" : "开启中文译文";
-            Show(scripts, runtime.HasChineseOriginal || s.ShowChineseTranslation);
+            bool chinese = runtime.HasChineseOriginal || s.ShowChineseTranslation;
+            if (showScripts != chinese || !motion)
+            {
+                SetFadedVisibility(scripts, chinese, 180, animate: motion && showScripts.HasValue);
+                showScripts = chinese;
+            }
+            foreach (var button in scriptButtons) button.Enabled = chinese;
             for (int i = 0; i < ids.Length; i++) Select(scriptButtons[i], s.ChineseScript == ids[i], ButtonTone.Segment);
         };
         batchRefresh = RefreshAlbumButton;
@@ -832,17 +959,37 @@ public sealed class MainActivity : Activity
         void RefreshAlbumButton() => Enable(prefetchAlbum,
             runtime.Media.Latest?.Track is { Album.Length: > 0 } && !runtime.Batch.IsRunning);
 
+        void ResetPulse()
+        {
+            AndroidMotion.Cancel(ref iconAnimator);
+            pulsingIcon?.SetPulse(1f);
+            pulsingIcon = null;
+        }
+
         tick = () =>
         {
             var frame = runtime.Frame();
             var duration = frame.CurrentTrack?.DurationMs;
-            progress.Progress = duration is > 0 && frame.PositionMs is double position
+            int target = duration is > 0 && frame.PositionMs is double position
                 ? (int)Math.Clamp(position * 1000 / duration.Value, 0, 1000) : 0;
+            bool newTrack = progressTrack != frame.CurrentTrack;
+            if (target != lastProgress || newTrack || (!AndroidMotion.SystemEnabled && progressAnimator is not null))
+            {
+                AndroidMotion.AnimateProgress(progress, target, snap: newTrack || lastProgress < 0 || target < lastProgress,
+                    ref progressAnimator, completed: ended =>
+                    {
+                        if (ReferenceEquals(progressAnimator, ended)) progressAnimator = null;
+                    });
+                lastProgress = target;
+                progressTrack = frame.CurrentTrack;
+            }
             Set(elapsed, Time(frame.PositionMs));
             Set(total, Time(duration));
-            Line(line, frame.Instrumental ? "" : frame.PrimaryLine.Length == 0 ? frame.StatusText : frame.PrimaryLine);
-            Line(translation, frame.TranslationLine);
-            Line(following, frame.NextLine);
+            bool motion = hasLyricsBinding && runtime.EffectiveOverlayAppearance.Animations && AndroidMotion.SystemEnabled;
+            Line(line, frame.Instrumental ? "" : frame.PrimaryLine.Length == 0 ? frame.StatusText : frame.PrimaryLine, motion, 240);
+            Line(translation, frame.TranslationLine, motion, 220);
+            Line(following, frame.NextLine, motion, 200);
+            hasLyricsBinding = true;
         };
     }
 
@@ -915,6 +1062,7 @@ public sealed class MainActivity : Activity
         Show(emptyState, false);
         var listScroll = new MaxHeightDetailScrollView(this, Dp(260));
         var listBody = Column();
+        pageMotionCleanup.Add(() => AndroidMotion.Reset(listBody));
         detailCard.AddView(listScroll, -1, -2);
         listScroll.AddView(listBody, -1, -2);
         var rowStyles = new List<Action>();
@@ -1023,6 +1171,7 @@ public sealed class MainActivity : Activity
                 await Task.Delay(120, token);
                 var (rows, total) = await runtime.Batch.LoadLibraryTracksAsync(filter, token);
                 if (!resumed || IsDestroyed || listCts != request) return;
+                AndroidMotion.Reset(listBody);
                 rowStyles.Clear();
                 listBody.RemoveAllViews();
                 bool hasRows = rows.Count > 0;
@@ -1037,6 +1186,7 @@ public sealed class MainActivity : Activity
                 {
                     Set(listSummary, total > rows.Count ? $"共 {total} 首，显示前 {rows.Count} 首" : $"共 {total} 首");
                     foreach (var row in rows) AddTrackRow(row);
+                    if (AndroidMotion.SystemEnabled) AndroidMotion.Enter(listBody, .78f, .995f, 0f, 0f, 150);
                 }
                 if (listScrollToTop) listScroll.ScrollTo(0, 0);
                 listScrollToTop = false;
@@ -1621,7 +1771,7 @@ public sealed class MainActivity : Activity
         _ => $"{bytes} B"
     };
 
-    private void Preferences()
+    private void Preferences(bool selectingTheme)
     {
         bool landscape = IsLandscape;
         int cols = landscape ? 6 : 3;
@@ -1672,6 +1822,8 @@ public sealed class MainActivity : Activity
             tile.ContentDescription = $"{option.Name} {option.EnglishName}";
             Style(() => tile.Background = theme.Swatch(option, tile.Selected));
             tile.Click += (_, _) => runtime.UpdateSettings(s => s with { UiTheme = option.Id });
+            AndroidMotion.AttachPressScale(tile);
+            if (selectingTheme && tile.Selected) AndroidMotion.BounceSelection(tile);
         }
 
         var refreshOverlay = BuildOverlayEditor();
@@ -1756,6 +1908,16 @@ public sealed class MainActivity : Activity
         var (leftPane, rightPane) = landscape ? SplitColumns(overlay, .92f, 1.08f) : (overlay, overlay);
         var typography = Column();
         var background = Column();
+        var panels = Column();
+        LayoutTransition? panelTransition = null;
+        bool panelsBound = false;
+        pageMotionCleanup.Add(() => panels.LayoutTransition = null);
+        panels.ViewDetachedFromWindow += (_, _) =>
+        {
+            panels.LayoutTransition = null;
+            panelTransition?.Dispose();
+            panelTransition = null;
+        };
         var updates = new List<Action>();
         var previewBox = new FrameLayout(this);
         previewBox.SetPadding(Dp(12), Dp(14), Dp(12), Dp(14));
@@ -1807,8 +1969,14 @@ public sealed class MainActivity : Activity
                 tile.Background = theme.Tile(tile.Selected);
             }
             Style(ApplyTile);
-            updates.Add(() => { if (tile.Selected != Selected()) ApplyTile(); });
+            updates.Add(() =>
+            {
+                if (tile.Selected == Selected()) return;
+                ApplyTile();
+                if (tile.Selected && resumed) AndroidMotion.BounceSelection(tile);
+            });
             tile.Click += (_, _) => runtime.SelectOverlayPreset(preset.Name);
+            AndroidMotion.AttachPressScale(tile);
         }
         var themeFooter = Row(leftPane);
         themeFooter.SetGravity(GravityFlags.End);
@@ -1817,8 +1985,9 @@ public sealed class MainActivity : Activity
         var tabs = SegmentTrack(rightPane);
         Choice(tabs, "文字与排版", () => { overlayEditorTab = 0; Update(); }, () => overlayEditorTab == 0);
         Choice(tabs, "背景与布局", () => { overlayEditorTab = 1; Update(); }, () => overlayEditorTab == 1);
-        rightPane.AddView(typography, -1, -2);
-        rightPane.AddView(background, -1, -2);
+        rightPane.AddView(panels, -1, -2);
+        panels.AddView(typography, -1, -2);
+        panels.AddView(background, -1, -2);
 
         var defaultLanguage = SettingRow(typography, "默认歌词语言", () => ChooseFontLanguage(
             "默认歌词语言", LyricFontLanguages.All, Current().FontLanguage, runtime.SetDefaultFontLanguage));
@@ -1924,11 +2093,29 @@ public sealed class MainActivity : Activity
 
         void Update()
         {
-            Show(typography, overlayEditorTab == 0);
-            Show(background, overlayEditorTab == 1);
+            bool showingTypography = overlayEditorTab == 0;
+            bool switchingPanel = showingTypography != (typography.Visibility == ViewStates.Visible);
+            if (!panelsBound || !resumed || !AndroidMotion.SystemEnabled)
+                panels.LayoutTransition = null;
+            else if (switchingPanel)
+                panels.LayoutTransition = panelTransition ??= CreatePanelTransition();
+            Show(typography, showingTypography);
+            Show(background, !showingTypography);
+            panelsBound = true;
             previewBox.Background = theme.PreviewBackdrop(Color.ParseColor(desktops[previewDesktop]));
             ConfigurePreview();
             foreach (var update in updates) update();
+        }
+
+        static LayoutTransition CreatePanelTransition()
+        {
+            var transition = new LayoutTransition();
+            transition.SetDuration(180);
+            transition.SetInterpolator(LayoutTransitionType.Appearing, AndroidMotion.EmphasizedDecelerate);
+            transition.SetInterpolator(LayoutTransitionType.Disappearing, AndroidMotion.StandardEase);
+            transition.DisableTransitionType(LayoutTransitionType.ChangeAppearing);
+            transition.DisableTransitionType(LayoutTransitionType.ChangeDisappearing);
+            return transition;
         }
 
         void Choice(LinearLayout parent, string title, Action click, Func<bool> selected)
@@ -1995,8 +2182,14 @@ public sealed class MainActivity : Activity
                     swatch.Background = new RippleDrawable(ColorStateList.ValueOf(theme.Accent), fill, null);
                 }
                 Style(ApplySwatch);
-                updates.Add(() => { if (swatch.Selected != (read(Current()) == color)) ApplySwatch(); });
+                updates.Add(() =>
+                {
+                    if (swatch.Selected == (read(Current()) == color)) return;
+                    ApplySwatch();
+                    if (swatch.Selected && resumed) AndroidMotion.BounceSelection(swatch);
+                });
                 swatch.Click += (_, _) => runtime.UpdateOverlayAppearance(a => write(a, color));
+                AndroidMotion.AttachPressScale(swatch);
             }
 
             string saved = read(Current());
@@ -2179,6 +2372,7 @@ public sealed class MainActivity : Activity
         var progressText = PickerLabel(panel, "", 12, muted: true);
         using var builder = new AlertDialog.Builder(this);
         var dialog = fontPickerDialog = builder.SetView(panel)!.Create()!;
+        dialogMotion.Add(rows);
         Button(panel, "导入本地字体", () =>
         {
             dialog.Dismiss();
@@ -2204,6 +2398,8 @@ public sealed class MainActivity : Activity
         };
         dialog.DismissEvent += (_, _) =>
         {
+            dialogMotion.Remove(rows);
+            AndroidMotion.Reset(rows);
             if (ReferenceEquals(fontPickerDialog, dialog))
             {
                 fontPickerDialog = null;
@@ -2331,6 +2527,8 @@ public sealed class MainActivity : Activity
                 }
             }
             foreach (var button in downloadButtons) Enable(button, !runtime.FontPacks.Progress.IsRunning);
+            if (rows.ChildCount > 0 && resumed && AndroidMotion.SystemEnabled) AndroidMotion.Enter(rows, .80f, .995f, 0f, 0f, 150);
+            else AndroidMotion.Reset(rows);
             scroller.Post(() => { if (!token.IsCancellationRequested && render == renderRevision) scroller.ScrollTo(0, scrollY); });
             _ = Task.Run(() =>
             {
@@ -2831,34 +3029,22 @@ public sealed class MainActivity : Activity
 
     private Button TransportButton(LinearLayout row, string description, Func<string> icon, Action click, bool primary = false)
     {
-        var button = Button(row, "", click, primary, weight: primary ? 1.35f : 1, tone: primary ? ButtonTone.Primary : ButtonTone.Ghost);
+        var button = Button(row, "", click, primary, weight: primary ? 1.35f : 1, tone: primary ? ButtonTone.Primary : ButtonTone.Ghost,
+            pressScale: .94f);
         button.ContentDescription = description;
         SetButtonHeight(button, 48);
         Style(() => SetTransportIcon(button, icon(), primary));
-        button.Touch += (_, args) =>
-        {
-            if (args.Event?.ActionMasked is MotionEventActions.Down or MotionEventActions.Up or MotionEventActions.Cancel)
-            {
-                var animator = button.Animate();
-                animator?.Cancel();
-                if (ValueAnimator.AreAnimatorsEnabled())
-                {
-                    float scale = args.Event.ActionMasked == MotionEventActions.Down ? .94f : 1f;
-                    animator?.ScaleX(scale)?.ScaleY(scale)?.SetDuration(100)?.Start();
-                }
-                else button.ScaleX = button.ScaleY = 1;
-            }
-            args.Handled = false;
-        };
         return button;
     }
 
-    private void SetTransportIcon(Button button, string icon, bool primary)
+    private AndroidThemeRenderer.TransportGlyph SetTransportIcon(Button button, string icon, bool primary)
     {
-        var foreground = new LayerDrawable([theme.TransportIcon(icon, primary ? theme.AccentText : theme.Text)]);
+        var glyph = theme.TransportIcon(icon, primary ? theme.AccentText : theme.Text);
+        var foreground = new LayerDrawable([glyph]);
         foreground.SetLayerSize(0, Dp(22), Dp(22));
         foreground.SetLayerGravity(0, GravityFlags.Center);
         button.Foreground = foreground;
+        return glyph;
     }
 
     private void ShowDialog(AlertDialog dialog, bool hasInput = false)
@@ -2866,6 +3052,16 @@ public sealed class MainActivity : Activity
         if (hasInput) dialog.Window?.SetSoftInputMode(SoftInput.StateAlwaysHidden | SoftInput.AdjustResize);
         dialog.Show();
         dialog.Window?.SetBackgroundDrawable(theme.DialogSurface());
+        if (dialog.Window?.FindViewById(global::Android.Resource.Id.Content) is { } content && AndroidMotion.SystemEnabled)
+        {
+            dialogMotion.Add(content);
+            dialog.DismissEvent += (_, _) =>
+            {
+                dialogMotion.Remove(content);
+                AndroidMotion.Reset(content);
+            };
+            AndroidMotion.Enter(content, .78f, .99f, 0f, Dp(3), 150);
+        }
     }
 
     private void Weight(LinearLayout parent, View view, float weight = 1f)
@@ -2877,7 +3073,7 @@ public sealed class MainActivity : Activity
     }
 
     private Button Button(LinearLayout parent, string text, Action? click, bool primary = false, Func<bool>? selected = null,
-        bool trackTheme = true, float weight = 1f, ButtonTone? tone = null, bool wrapInRow = false)
+        bool trackTheme = true, float weight = 1f, ButtonTone? tone = null, bool wrapInRow = false, float pressScale = .95f)
     {
         var button = new Button(this) { Text = text, TextSize = 13, Gravity = GravityFlags.Center };
         button.SetIncludeFontPadding(false);
@@ -2889,7 +3085,11 @@ public sealed class MainActivity : Activity
         if (trackTheme) Style(() => theme.StyleButton(button, buttonTone, selected?.Invoke()));
         else theme.StyleButton(button, buttonTone, selected?.Invoke());
         button.SetPadding(Dp(8), Dp(6), Dp(8), Dp(6));
-        if (click is not null) button.Click += (_, _) => click();
+        if (click is not null)
+        {
+            button.Click += (_, _) => click();
+            AndroidMotion.AttachPressScale(button, pressScale);
+        }
         if (parent.Orientation == Orientation.Horizontal && wrapInRow) parent.AddView(button, -2, -2);
         else if (parent.Orientation == Orientation.Horizontal) Weight(parent, button, weight);
         else parent.AddView(button, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(4) });
@@ -3035,10 +3235,38 @@ public sealed class MainActivity : Activity
         if (view.Visibility != visibility) view.Visibility = visibility;
     }
 
-    private static void Line(TextView view, string text)
+    private static void SetFadedVisibility(View view, bool visible, long duration, bool animate)
     {
+        var motion = view.Animate()!;
+        motion.Cancel();
+        view.ImportantForAccessibility = visible
+            ? view is ViewGroup ? ImportantForAccessibility.Auto : ImportantForAccessibility.No
+            : ImportantForAccessibility.NoHideDescendants;
+        if (view is ViewGroup group)
+        {
+            group.DescendantFocusability = visible ? DescendantFocusability.BeforeDescendants : DescendantFocusability.BlockDescendants;
+            if (!visible && group.HasFocus) group.ClearFocus();
+        }
+        if (!animate)
+        {
+            view.Alpha = visible ? 1f : 0f;
+            Show(view, visible);
+            return;
+        }
+        if (visible) Show(view, true);
+        motion.Alpha(visible ? 1f : 0f)!.SetDuration(duration)!.SetStartDelay(0)!
+            .SetInterpolator(AndroidMotion.EmphasizedDecelerate);
+        if (!visible) motion.WithEndAction(new Java.Lang.Runnable(() => Show(view, false)));
+        motion.Start();
+    }
+
+    private static void Line(TextView view, string text, bool animate, long duration)
+    {
+        bool changed = view.Text != text;
         Set(view, text);
         Show(view, text.Length != 0);
+        if (!animate || (changed && text.Length == 0)) AndroidMotion.Reset(view);
+        else if (changed) AndroidMotion.AnimateLyricTextIn(view, 4f, .45f, duration);
     }
 
     private static void Set(TextView target, string text)

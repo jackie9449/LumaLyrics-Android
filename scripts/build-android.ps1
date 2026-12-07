@@ -10,8 +10,10 @@ $androidSdk = @(
     $env:ANDROID_HOME
     "$env:LOCALAPPDATA/Android/Sdk"
     "$env:LOCALAPPDATA/Packages/OpenAI.Codex_2p2nqsd0c76g0/LocalCache/Local/Android/Sdk"
-) | Where-Object { $_ -and (Test-Path -LiteralPath (Join-Path $_ 'platforms') -PathType Container) } | Select-Object -First 1
-if (-not $androidSdk) { throw 'Android SDK not found. Set ANDROID_HOME to the SDK directory.' }
+) | Where-Object {
+    $_ -and (Test-Path -LiteralPath (Join-Path $_ 'platforms/android-36/android.jar') -PathType Leaf)
+} | Select-Object -First 1
+if (-not $androidSdk) { throw 'Android SDK Platform 36 not found. Set ANDROID_HOME to an SDK containing platforms/android-36/android.jar.' }
 
 $jdkRoot = Join-Path $projectRoot '.tools/jdk-21'
 $jdkCandidates = @(Get-ChildItem -Path "$jdkRoot/jdk-*" -Directory -ErrorAction SilentlyContinue |

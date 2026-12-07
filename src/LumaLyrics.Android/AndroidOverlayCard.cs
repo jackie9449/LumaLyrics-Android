@@ -1,4 +1,3 @@
-using Android.Animation;
 using Android.Content;
 using Android.Graphics;
 using Android.Graphics.Drawables;
@@ -63,7 +62,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
         float nextScale = (float)appearance.NextScale;
         Style(translation, Math.Max(11, size * Math.Clamp(nextScale + .1f, .55f, .95f)), appearance.Accent, 1);
         Style(next, size * nextScale, appearance.Color, (float)appearance.NextOpacity);
-        if (!appearance.Animations) ResetTransition();
+        if (!appearance.Animations || !AndroidMotion.SystemEnabled) ResetTransition();
         ApplySurface();
 
         void Style(TextView view, float font, string color, float alpha)
@@ -84,27 +83,29 @@ internal sealed class AndroidOverlayCard : LinearLayout
 
     public void ShowLines(string original, string translated, string following)
     {
-        bool changed = primary.Text != original;
-        SetLine(primary, original);
-        SetLine(translation, translated);
-        SetLine(next, appearance.TwoLines ? following : "");
+        bool primaryChanged = SetLine(primary, original);
+        bool translationChanged = SetLine(translation, translated);
+        string nextText = appearance.TwoLines ? following : "";
+        bool nextChanged = SetLine(next, nextText);
         string description = original.Length == 0 ? translated : translated.Length == 0 ? original : $"{original}\n{translated}";
         if (ContentDescription != description) ContentDescription = description;
-        if (!changed) return;
-        if (original.Length == 0 || !IsAttachedToWindow || !appearance.Animations || !ValueAnimator.AreAnimatorsEnabled())
+        if (!IsAttachedToWindow || !appearance.Animations || !AndroidMotion.SystemEnabled)
         {
             ResetTransition();
             return;
         }
-        primary.Animate()?.Cancel();
-        if (primary.Alpha >= 1) primary.Alpha = .65f;
-        primary.Animate()?.Alpha(1)?.SetDuration((long)appearance.TransitionMs)?.Start();
+        long duration = Math.Clamp((long)appearance.TransitionMs, 120, 600);
+        if (primaryChanged && original.Length != 0) AndroidMotion.AnimateLyricTextIn(primary, 7, .15f, duration);
+        if (translationChanged && translated.Length != 0)
+            AndroidMotion.AnimateLyricTextIn(translation, 5, .15f, duration, primaryChanged && original.Length != 0 ? 25 : 0);
+        if (nextChanged && nextText.Length != 0) AndroidMotion.AnimateLyricTextIn(next, 4, .25f, duration);
     }
 
-    private void SetLine(TextView view, string text)
+    private bool SetLine(TextView view, string text)
     {
-        if (renderedLines.TryGetValue(view, out var previous) && previous == text) return;
+        if (renderedLines.TryGetValue(view, out var previous) && previous == text) return false;
         renderedLines[view] = text;
+        bool changed = view.Text != text;
         if (text.Length > 0)
         {
             string language = view == translation
@@ -127,9 +128,11 @@ internal sealed class AndroidOverlayCard : LinearLayout
             view.TextDirection = LyricFontLanguages.Get(language).Script is "Arab" or "Hebr"
                 ? TextDirection.Rtl : TextDirection.FirstStrongLtr;
         }
-        if (view.Text != text) view.Text = text;
+        if (changed) view.Text = text;
         var visibility = text.Length == 0 ? ViewStates.Gone : ViewStates.Visible;
         if (view.Visibility != visibility) view.Visibility = visibility;
+        if (changed && text.Length == 0) AndroidMotion.Reset(view);
+        return changed;
     }
 
     protected override void OnSizeChanged(int w, int h, int oldw, int oldh)
@@ -146,8 +149,9 @@ internal sealed class AndroidOverlayCard : LinearLayout
 
     private void ResetTransition()
     {
-        primary.Animate()?.Cancel();
-        primary.Alpha = 1;
+        AndroidMotion.Reset(primary);
+        AndroidMotion.Reset(translation);
+        AndroidMotion.Reset(next);
     }
 
     private void ApplySurface()

@@ -2,7 +2,7 @@
 
 基于 .NET for Android 构建的 Android 悬浮歌词与沉浸歌词应用，复用 [LumaLyrics 桌面端](https://github.com/jackie9449/LumaLyrics) 的歌词匹配、中文译文与本地词库核心。
 
-[下载 v1.3.16](https://github.com/jackie9449/LumaLyrics-Android/releases/tag/v1.3.16) · [Windows 桌面版](https://github.com/jackie9449/LumaLyrics) · [开发记录](docs/development-log.md) · [问题反馈](https://github.com/jackie9449/LumaLyrics-Android/issues)
+[下载已发布版本](https://github.com/jackie9449/LumaLyrics-Android/releases) · [Windows 桌面版](https://github.com/jackie9449/LumaLyrics) · [开发记录](docs/development-log.md) · [问题反馈](https://github.com/jackie9449/LumaLyrics-Android/issues)
 
 ## 下载与安装
 
@@ -10,8 +10,8 @@
 
 | 文件 | 下载 | 说明 |
 | --- | --- | --- |
-| ARM64 安装包 | [LumaLyrics-android-arm64-v1.3.16-Signed.apk](https://github.com/jackie9449/LumaLyrics-Android/releases/download/v1.3.16/LumaLyrics-android-arm64-v1.3.16-Signed.apk) | 签名正式发布包（当前版本 `1.3.16` / `versionCode 17`）。 |
-| SHA-256 校验 | [SHA256SUMS.txt](https://github.com/jackie9449/LumaLyrics-Android/releases/download/v1.3.16/SHA256SUMS.txt) | 安装包完整性校验摘要。 |
+| ARM64 安装包 | [发布附件](https://github.com/jackie9449/LumaLyrics-Android/releases)中的 `LumaLyrics-android-arm64-*-Signed.apk` | 签名安装包。 |
+| SHA-256 校验 | 对应版本发布附件中的 `SHA256SUMS.txt` | 安装包完整性校验摘要。 |
 
 安装后打开应用，授予 **通知使用权** 与 **悬浮窗权限**（Android 13 及以上需同时授予 **通知权限**），即可启动悬浮歌词服务。常驻通知栏快捷中枢适配系统浅色与深色模式（含 OEM ROM 显式对比度配色兜底）：收起态提供显隐、锁定穿透、译文与播放/暂停 4 个快捷按键；展开态提供 3×4 共 12 个快捷操作，涵盖显隐、锁定、居中、译文、播控、直达横屏沉浸歌词、本曲偏移微调（`-0.5s` / `+0.5s`）、外观设置及暂停批量/停止服务。
 
@@ -27,7 +27,7 @@
 
 ## 版本说明
 
-当前发布版本为 `1.3.16`（`versionCode 17`），可在应用内「设置」页脚查看。桌面与抽屉启动图标派生自 `src/LumaLyrics.App/Assets/luma.ico`。完整变更记录与验证说明见 [docs/development-log.md](docs/development-log.md)。
+当前源码版本为 `1.3.17`（`versionCode 18`），可在应用内「设置」页脚查看。桌面与抽屉启动图标派生自 `src/LumaLyrics.App/Assets/luma.ico`。完整变更记录与验证说明见 [docs/development-log.md](docs/development-log.md)。
 
 ## 从源码构建与验证
 

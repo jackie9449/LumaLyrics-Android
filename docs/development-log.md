@@ -2,6 +2,25 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-07 · Android v1.3.17 (18)：沉浸歌词与全端动画升级
+
+- **沉浸歌词与布局过渡（`AndroidImmersiveLyricsView.cs`、`AndroidMotion.cs`）**：
+  - 统一以固定字号和字重布局同步歌词行，改为 GPU 缩放（`1.0f` ↔ `0.78f`）、分级透明度（`1.0` / `0.54` / `0.40` / `0.36` / `0.28` / `0.24`）及居中支点配合 `360ms` `EmphasizedDecelerate` 过渡与轻微错峰落位，消除换行重排抖动。
+  - 修复 `viewport.LayoutChange` 在非尺寸变更时误触发 `snap: true` 覆盖平滑滚动的问题；将行滚动升级为 `420ms` 可重定向平滑插值，并在用户手动拖动后暂停自动跟随 3.5 秒再回中。
+  - 补充 `split` ↔ `centered` 舞台切换、上下 HUD 与 `quietHeader` 协同显隐、封面安全快照交叉淡化、播放/暂停缩放、背景渐变色插值、进度条平滑推进及控制按键按压反馈。
+- **主界面、设置与悬浮窗动效（`MainActivity.cs`、`AndroidThemeRenderer.cs`、`AndroidOverlayCard.cs`、`LyricsOverlayService.cs`）**：
+  - 进出沉浸模式、`SelectPage` 方向性切页与 Dock 滑动选中指示器（沿用 6 套主题方/圆角造型）、IME 键盘显隐 Dock 淡入淡出、主播放页封面交叉淡化、三行歌词上浮淡入、进度条及播放/暂停图标脉冲。
+  - 设置页主题切换淡入、按钮/卡片/色块按压缩放与选中回弹、外观编辑器子容器局部 `LayoutTransition`、`FocusOverlayEditor` 平滑滚动及弹窗/列表轻量进场；悬浮歌词卡片 `ShowLines` 对原文/译文/下一句独立上浮淡入，悬浮窗与工具栏支持受保护入场/淡出关闭及拖动取消/居中吸附平滑回弹；均遵循系统动画开关与 `Detach`/`OnPause` 资源清理。
+- **配套构建与并发测试修复（`scripts/build-android.ps1`、`MusicPlaybackConfirmation.cs`、`MusicPlaybackConfirmationTests.cs`）**：
+  - 收紧 `build-android.ps1` SDK 探测条件，仅匹配包含 `platforms/android-36/android.jar` 的目录，避免命中缺少 Platform 36 的本地目录。
+  - 修复 `MusicPlaybackConfirmation.WaitAsync` 软超时后在异常处理前已完成探测被丢弃的竞态，并补充确定性测试覆盖。
+- **版本与验证结果**：
+  - Android 版本号升至 `1.3.17`（`versionCode=18`），同步更新 `README.md`。
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528** + Infrastructure **1,080/1,080** = **1,608 项全部通过**（0 失败/跳过）。
+  - Android `android-arm64` Release 清理重编（0 警告、0 错误），`lib/arm64-v8a/libxamarin-app.so` JNI 符号校验通过，产出 `artifacts/LumaLyrics-android-arm64-v1.3.17-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`（**32,468,669 字节**）。
+  - Android `android-x64` Release 清理重编（0 警告、0 错误）并在 `emulator-5554`（API 37）装包实测与截图核验：「雾白」播放页与圆角 Dock、「夜航」设置页与 4dp 方角 Dock 指示器、横屏沉浸模式 HUD 与分栏舞台均正常渲染，`logcat` 零 `LumaLyrics`/`AndroidRuntime` 异常。
+- **待确认范围**：真机装包并在实际播放媒体会话下核验逐行歌词滚动、手动拖动回中及桌面悬浮歌词切换动效。
+
 ## 2026-12-07 · 重写 Android 独立仓库 README
 
 - 将根目录 `README.md` 重写为面向 [jackie9449/LumaLyrics-Android](https://github.com/jackie9449/LumaLyrics-Android) 的专用说明文档，对齐当前 `v1.3.16 (17)` 实际功能（悬浮歌词、6 套应用主题与几何造型统一、横屏沉浸歌词、104 个离线字体 + 85 款可下载 CJK 扩展字体与统一的多语言字体导入入口、专辑/批量预取、桌面备份导入、同步偏移与诊断日志）及 Release 下载/构建说明，并保留前往 Windows 桌面端主仓库的互链。

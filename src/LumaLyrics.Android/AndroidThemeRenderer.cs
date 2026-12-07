@@ -75,8 +75,9 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
         palette = CreatePalette(Theme, cover);
     }
 
-    public GradientDrawable Background() => new(GradientDrawable.Orientation.TlBr,
-        [palette.Start.ToArgb(), palette.End.ToArgb()]);
+    public int[] BackgroundColors() => [palette.Start.ToArgb(), palette.End.ToArgb()];
+
+    public GradientDrawable Background() => new(GradientDrawable.Orientation.TlBr, BackgroundColors());
 
     public GradientDrawable Card(bool raised = false) => Shape(raised ? palette.Raised : palette.Panel,
         Corner, WithAlpha(palette.Border, Theme.IsDark || Theme.Id is "paper" or "bauhaus" ? .56f : .31f), Dp(1));
@@ -287,11 +288,11 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
         return layers;
     }
 
-    public Drawable DockTabBackground(bool selected)
-    {
-        var content = selected ? Shape(WithAlpha(palette.Soft, Theme.IsDark ? .88f : .96f), DockTabCorner) : null;
-        return new RippleDrawable(ColorStateList.ValueOf(WithAlpha(Text, .12f)), content, Shape(Color.White, DockTabCorner));
-    }
+    public Drawable DockTabBackground() =>
+        new RippleDrawable(ColorStateList.ValueOf(WithAlpha(Text, .12f)), null, Shape(Color.White, DockTabCorner));
+
+    public Drawable DockIndicator() =>
+        Shape(WithAlpha(palette.Soft, Theme.IsDark ? .88f : .96f), DockTabCorner);
 
     public Color DockTabForeground(bool selected) => selected ? Accent : Muted;
 
@@ -300,23 +301,36 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
     public Drawable DockIcon(int index, Color color, bool selected) => new DockGlyph(index, color, selected ? 2f : 1.7f, Dp(20));
 
-    public Drawable TransportIcon(string action, Color color) => new TransportGlyph(action, color, Dp(22));
+    public TransportGlyph TransportIcon(string action, Color color) => new(action, color, Dp(22));
 
-    private sealed class TransportGlyph(string action, Color color, int size) : Drawable
+    internal sealed class TransportGlyph(string action, Color color, int size) : Drawable
     {
+        private float scale = 1f;
+        private int opacity = 255;
         public override int IntrinsicWidth => size;
         public override int IntrinsicHeight => size;
         public override int Opacity => (int)Format.Translucent;
-        public override void SetAlpha(int alpha) { }
+        public override void SetAlpha(int alpha)
+        {
+            opacity = alpha;
+            InvalidateSelf();
+        }
         public override void SetColorFilter(ColorFilter? colorFilter) { }
+
+        public void SetPulse(float value)
+        {
+            scale = .84f + .16f * value;
+            SetAlpha((int)Math.Round(255 * (.55f + .45f * value)));
+        }
 
         public override void Draw(Canvas canvas)
         {
-            using var paint = new Paint(PaintFlags.AntiAlias) { Color = color };
+            using var paint = new Paint(PaintFlags.AntiAlias) { Color = color, Alpha = color.A * opacity / 255 };
             using var triangle = new global::Android.Graphics.Path();
             int saved = canvas.Save();
             canvas.Translate(Bounds.Left, Bounds.Top);
             canvas.Scale(Bounds.Width() / 24f, Bounds.Height() / 24f);
+            canvas.Scale(scale, scale, 12f, 12f);
             if (action == "pause")
             {
                 canvas.DrawRoundRect(6, 4, 10, 20, 1.25f, 1.25f, paint);

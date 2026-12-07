@@ -1,3 +1,4 @@
+using Android.Animation;
 using Android.App;
 using Android.Content;
 using Android.Content.PM;
@@ -52,6 +53,7 @@ public sealed class LyricsOverlayService : Service
     private Java.Lang.Runnable? menuTimeout, menuPlacement;
     private LinearLayout? menuView;
     private ScrollView? menuScroll;
+    private ScrollView? closingMenu;
     private WindowManagerLayoutParams? menuLayout;
     private Button? menuTranslation, menuCenter, menuPlay;
     private Button? menuOffsetReset;
@@ -66,7 +68,8 @@ public sealed class LyricsOverlayService : Service
     private FrameLayout? card;
     private AndroidOverlayCard content = null!;
     private readonly CancellationTokenSource lifetime = new();
-    private bool attached, foreground, dragging;
+    private bool attached, foreground, dragging, destroying;
+    private ValueAnimator? positionAnimator;
     private bool? nightModeOverride;
     private float startX, startY;
     private long? blankSinceTick;
@@ -245,7 +248,8 @@ public sealed class LyricsOverlayService : Service
         if (newConfig is not null)
             nightModeOverride = (newConfig.UiMode & global::Android.Content.Res.UiMode.NightMask) ==
                 global::Android.Content.Res.UiMode.NightYes;
-        CloseMenu();
+        CloseMenu(immediate: true);
+        AndroidMotion.Cancel(ref positionAnimator);
         dragging = false;
         applied = null;
         lastViewport = default;
@@ -424,6 +428,7 @@ public sealed class LyricsOverlayService : Service
 
     private void RenderFrame(bool updateLyricNotification)
     {
+        if (destroying) return;
         var frame = runtime.Frame();
         bool playing = frame.PlayState == PlayState.Playing;
         string primary = frame.PrimaryLine;
@@ -491,7 +496,7 @@ public sealed class LyricsOverlayService : Service
             if (settings.OverlayLocked)
             {
                 dragging = false;
-                CloseMenu();
+                CloseMenu(immediate: true);
             }
             var viewport = GetDisplayViewport();
             bool changed = !SameAppearance(applied, settings) || viewport != lastViewport;
@@ -501,6 +506,8 @@ public sealed class LyricsOverlayService : Service
             {
                 window.AddView(card!, layout!);
                 attached = true;
+                if (MotionEnabled) AndroidMotion.Enter(card!, 0f, .94f, 0f, 0f, 180);
+                else AndroidMotion.Reset(card!);
                 runtime.Log.Debug("AndroidOverlay", "Overlay attached.");
             }
             else if (changed) window.UpdateViewLayout(card!, layout!);
@@ -519,6 +526,7 @@ public sealed class LyricsOverlayService : Service
     }
 
     private int Dp(float value) => (int)Math.Round(value * Resources!.DisplayMetrics!.Density);
+    private bool MotionEnabled => runtime.EffectiveOverlayAppearance.Animations && AndroidMotion.SystemEnabled;
 
     private DisplayViewport GetDisplayViewport()
     {
@@ -554,7 +562,7 @@ public sealed class LyricsOverlayService : Service
             if (!attached) return;
             var viewport = GetDisplayViewport();
             int x = layout!.X, y = layout.Y;
-            ClampPosition(viewport);
+            ClampPosition(viewport, center: positionAnimator is null);
             if (x != layout.X || y != layout.Y) window.UpdateViewLayout(card, layout);
             ScheduleMenuPlacement();
         };
@@ -572,6 +580,9 @@ public sealed class LyricsOverlayService : Service
     private void ApplyAppearance(AndroidSettings settings, DisplayViewport viewport)
     {
         bool viewportChanged = lastViewport.Width != viewport.Width || lastViewport.Height != viewport.Height;
+        bool animateCenter = attached && !dragging && !viewportChanged && applied is { OverlayCenterMode: false } &&
+            settings.OverlayCenterMode && MotionEnabled;
+        int previousX = layout!.X, previousY = layout.Y;
         if (viewportChanged)
             runtime.Log.Debug("AndroidOverlay", $"Viewport: {(viewport.IsLandscape ? "landscape" : "portrait")} {viewport.Width}x{viewport.Height}.");
         bool positionChanged = applied is null || viewportChanged || applied.OverlayCenterMode != settings.OverlayCenterMode ||
@@ -580,6 +591,8 @@ public sealed class LyricsOverlayService : Service
                     applied.LandscapeOverlayYFraction != settings.LandscapeOverlayYFraction
                 : applied.OverlayX != settings.OverlayX || applied.OverlayY != settings.OverlayY ||
                     applied.OverlayYFraction != settings.OverlayYFraction);
+        if (positionChanged || viewport != lastViewport || settings.OverlayLocked || !MotionEnabled)
+            AndroidMotion.Cancel(ref positionAnimator);
         applied = settings;
         lastViewport = viewport;
         int max = Math.Max(1, viewport.SafeWidth - Dp(12));
@@ -606,16 +619,24 @@ public sealed class LyricsOverlayService : Service
             layout.X = settings.OverlayCenterMode ? centeredX : savedX ?? centeredX;
             layout.Y = savedY ?? (viewport.SafeTop + Dp(4) + (int)Math.Round(travelY * Math.Clamp(fraction, 0f, 1f)));
         }
-        ClampPosition(viewport);
+        ClampPosition(viewport, center: positionAnimator is null);
+        if (animateCenter)
+        {
+            int targetX = layout.X, targetY = layout.Y;
+            layout.X = previousX;
+            layout.Y = previousY;
+            ClampPosition(viewport, center: false);
+            MoveCardTo(targetX, targetY, viewport);
+        }
         var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
         content.Apply(appearance, runtime.DataRoot, layout.Alpha, settings.ChineseScript);
     }
 
-    private void ClampPosition(DisplayViewport viewport)
+    private void ClampPosition(DisplayViewport viewport, bool center = true)
     {
         int minX = viewport.SafeLeft + Dp(4);
         int maxX = Math.Max(minX, viewport.SafeRight - Dp(4) - layout!.Width);
-        layout.X = runtime.Settings.OverlayCenterMode
+        layout.X = center && runtime.Settings.OverlayCenterMode
             ? Math.Clamp(viewport.SafeLeft + (viewport.SafeWidth - layout.Width) / 2, minX, maxX)
             : Math.Clamp(layout.X, minX, maxX);
         int cardH = Math.Max(Dp(28), card!.Height);
@@ -624,10 +645,51 @@ public sealed class LyricsOverlayService : Service
         layout.Y = Math.Clamp(layout.Y, minY, maxY);
     }
 
+    private void MoveCardTo(int x, int y, DisplayViewport viewport)
+    {
+        AndroidMotion.Cancel(ref positionAnimator);
+        if (!attached || layout is not { } position || card is not { } view) return;
+        int startX = position.X, startY = position.Y;
+        if (!MotionEnabled || (startX == x && startY == y))
+        {
+            ApplyPosition(x, y);
+            return;
+        }
+        var motion = positionAnimator = ValueAnimator.OfFloat(0f, 1f)!;
+        motion.SetDuration(180);
+        motion.SetInterpolator(AndroidMotion.EmphasizedDecelerate);
+        motion.Update += (_, _) =>
+        {
+            if (!attached || destroying) return;
+            float fraction = motion.AnimatedFraction;
+            ApplyPosition(startX + (int)Math.Round((x - startX) * fraction),
+                startY + (int)Math.Round((y - startY) * fraction));
+        };
+        AndroidMotion.Start(motion, ended => { if (ReferenceEquals(positionAnimator, ended)) positionAnimator = null; });
+
+        void ApplyPosition(int left, int top)
+        {
+            position.X = left;
+            position.Y = top;
+            ClampPosition(viewport, center: false);
+            try
+            {
+                window.UpdateViewLayout(view, position);
+                ScheduleMenuPlacement();
+            }
+            catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
+            {
+                runtime.Log.Warn("AndroidOverlay", "Could not move the overlay window.", e);
+                Detach();
+            }
+        }
+    }
+
     private void ToggleMenu()
     {
         if (menuView is not null) { CloseMenu(); return; }
         if (!attached || runtime.Settings.OverlayLocked || !runtime.Settings.OverlayVisible) return;
+        RemoveClosingMenu();
 
         var menu = new LinearLayout(this) { Orientation = Orientation.Vertical };
         menu.SetPadding(Dp(6), Dp(6), Dp(6), Dp(6));
@@ -682,12 +744,13 @@ public sealed class LyricsOverlayService : Service
             LocateMenu();
             ApplyMenuSurface();
             window.AddView(scroller, menuLayout);
+            if (MotionEnabled) AndroidMotion.Enter(scroller, 0f, .97f, 0f, Dp(5), 160);
             RestartMenuTimeout();
         }
         catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
         {
             runtime.Log.Warn("AndroidOverlay", "Could not display the overlay menu.", e);
-            CloseMenu();
+            CloseMenu(immediate: true);
         }
 
         LinearLayout AddRow()
@@ -843,7 +906,7 @@ public sealed class LyricsOverlayService : Service
         catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
         {
             runtime.Log.Warn("AndroidOverlay", "Could not reposition the overlay menu.", e);
-            CloseMenu();
+            CloseMenu(immediate: true);
         }
     }
 
@@ -853,9 +916,13 @@ public sealed class LyricsOverlayService : Service
         menuHandler.PostDelayed(menuTimeout!, 6000);
     }
 
-    private void CloseMenu()
+    private void CloseMenu() => CloseMenu(immediate: false);
+
+    private void CloseMenu(bool immediate)
     {
+        if (immediate) RemoveClosingMenu();
         if (menuScroll is not { } menu) return;
+        var position = menuLayout!;
         menuHandler.RemoveCallbacksAndMessages(null);
         menuView = null;
         menuScroll = null;
@@ -864,6 +931,39 @@ public sealed class LyricsOverlayService : Service
         menuTranslation = menuCenter = menuPlay = null;
         menuOffsetReset = null;
         menuOffsetButtons = null;
+        closingMenu = menu;
+        if (immediate || destroying || !MotionEnabled || !menu.IsAttachedToWindow)
+        {
+            RemoveClosingMenu();
+            return;
+        }
+
+        try
+        {
+            menu.ImportantForAccessibility = ImportantForAccessibility.NoHideDescendants;
+            position.Flags = (position.Flags | WindowManagerFlags.NotTouchable) & ~WindowManagerFlags.WatchOutsideTouch;
+            if (OperatingSystem.IsAndroidVersionAtLeast(31))
+                position.Alpha = (GetSystemService(InputService) as InputManager)?.MaximumObscuringOpacityForTouch ?? .8f;
+            window.UpdateViewLayout(menu, position);
+            var motion = menu.Animate()!;
+            motion.Cancel();
+            motion.Alpha(0f)!.SetStartDelay(0)!.SetDuration(120)!.SetInterpolator(AndroidMotion.StandardEase)!
+                .WithEndAction(new Java.Lang.Runnable(() =>
+                {
+                    if (!destroying && ReferenceEquals(closingMenu, menu)) RemoveClosingMenu();
+                }))!.Start();
+        }
+        catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
+        {
+            RemoveClosingMenu();
+        }
+    }
+
+    private void RemoveClosingMenu()
+    {
+        if (closingMenu is not { } menu) return;
+        closingMenu = null;
+        menu.Animate()?.Cancel();
         try { window.RemoveViewImmediate(menu); }
         catch (Java.Lang.IllegalArgumentException) { }
     }
@@ -889,6 +989,7 @@ public sealed class LyricsOverlayService : Service
         switch (touch.ActionMasked)
         {
             case MotionEventActions.Down:
+                AndroidMotion.Cancel(ref positionAnimator);
                 dragging = true;
                 moved = false;
                 startX = touch.RawX;
@@ -936,10 +1037,15 @@ public sealed class LyricsOverlayService : Service
                 break;
             case MotionEventActions.PointerDown or MotionEventActions.Cancel when dragging:
                 dragging = false;
+                var bounds = GetDisplayViewport();
+                int draggedX = layout.X, draggedY = layout.Y;
                 layout.X = originX;
                 layout.Y = originY;
-                ClampPosition(GetDisplayViewport());
-                if (attached) window.UpdateViewLayout(card, layout);
+                ClampPosition(bounds);
+                int returnX = layout.X, returnY = layout.Y;
+                layout.X = draggedX;
+                layout.Y = draggedY;
+                MoveCardTo(returnX, returnY, bounds);
                 break;
         }
         args.Handled = true;
@@ -947,9 +1053,11 @@ public sealed class LyricsOverlayService : Service
 
     private void Detach()
     {
-        CloseMenu();
+        CloseMenu(immediate: true);
+        AndroidMotion.Cancel(ref positionAnimator);
         dragging = false;
         applied = null;
+        if (card is not null) AndroidMotion.Reset(card);
         if (!attached) return;
         attached = false;
         try
@@ -965,6 +1073,7 @@ public sealed class LyricsOverlayService : Service
 
     public override void OnDestroy()
     {
+        destroying = true;
         lifetime.Cancel();
         lifetime.Dispose();
         runtime.Changed -= Refresh;
