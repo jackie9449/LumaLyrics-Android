@@ -24,6 +24,10 @@ public static class AndroidOverlayFonts
          "STSong", "SourceHanSans", "SourceHanSerif", "SamsungOne", "Hiragino", "Motoya", "BIZUD", "Nanum"];
     private static readonly Lazy<IReadOnlyDictionary<string, string>> VendorFonts = new(ReadVendorFonts);
     private static readonly ConcurrentDictionary<(string Root, string FontId, string LanguageTag), bool> GlyphCoverage = new();
+    private const int TypefaceCacheLimit = 256;
+    private static readonly object CacheGate = new();
+    private static readonly ConcurrentDictionary<(string DataRoot, string FontId, string Weight), Typeface> TypefaceCache = new();
+    private static int cacheVersion;
     private static readonly Lazy<HashSet<string>> InstalledFallbacks = new(() => LyricFontLanguages.All
         .Select(language => language.Fallback).Distinct(StringComparer.Ordinal)
         .Where(id => AndroidOverlayFontCatalog.FindBuiltIn(id)?.AssetPath is not null ||
@@ -35,7 +39,7 @@ public static class AndroidOverlayFonts
     {
         var imported = FontFiles(Path.Combine(dataRoot, "fonts")).Select(path => Path.GetFileName(path)!);
         return AndroidOverlayFontCatalog.FilterForLanguage(languageTag, imported, VendorFonts.Value.Keys,
-            (id, tag) => CoversLanguage(id, tag, dataRoot), currentSelectedId)
+            (id, tag) => CoversLanguage(id, tag, dataRoot), currentSelectedId, GetDownloadedPackIds(dataRoot))
             .Select(font => new Option(font.Id, font.Name)).ToArray();
     }
 
@@ -166,14 +170,46 @@ public static class AndroidOverlayFonts
         return InstalledFallbacks.Value.Contains(language.Fallback) ? language.Fallback : "";
     }
 
+    public static string FontPacksDirectory(string dataRoot) => Path.Combine(dataRoot, "font-packs");
+
+    public static bool IsDownloadedPackAvailable(string dataRoot, DownloadableFontSpec spec) =>
+        AndroidFontPackDownloader.ValidFontLength(Path.Combine(FontPacksDirectory(dataRoot), spec.FileName)) > 0;
+
+    public static string[] GetDownloadedPackIds(string dataRoot) => AndroidOverlayFontCatalog.Downloadable
+        .Where(spec => IsDownloadedPackAvailable(dataRoot, spec)).Select(spec => spec.Id).ToArray();
+
+    public static bool TryGetCachedTypeface(string? fontId, string weight, string dataRoot, out Typeface? typeface) =>
+        TypefaceCache.TryGetValue((dataRoot, fontId ?? "", weight), out typeface);
+
+    public static void InvalidateCache()
+    {
+        lock (CacheGate)
+        {
+            cacheVersion++;
+            TypefaceCache.Clear();
+        }
+        GlyphCoverage.Clear();
+    }
+
     public static Typeface ResolveTypeface(string? fontId, string weight, string dataRoot)
     {
+        var key = (dataRoot, fontId ?? "", weight);
+        if (TypefaceCache.TryGetValue(key, out var cached)) return cached;
+        int version = Volatile.Read(ref cacheVersion);
         int numericWeight = weight switch { "Medium" => 500, "SemiBold" => 600, "Bold" => 700, _ => 400 };
         var spec = AndroidOverlayFontCatalog.FindBuiltIn(fontId);
         int effectiveWeight = spec?.FixedWeight ?? numericWeight;
         var face = string.IsNullOrWhiteSpace(fontId) ? null :
             LoadTypeface(fontId, spec, effectiveWeight, dataRoot, allowFamilyFallback: true);
-        return Typeface.Create(face ?? Typeface.Default, effectiveWeight, false) ?? Typeface.Default!;
+        var resolved = Typeface.Create(face ?? Typeface.Default, effectiveWeight, false) ?? Typeface.Default!;
+        lock (CacheGate)
+        {
+            if (version != cacheVersion) return resolved;
+            if (TypefaceCache.TryGetValue(key, out cached)) return cached;
+            if (TypefaceCache.Count >= TypefaceCacheLimit) TypefaceCache.Clear();
+            TypefaceCache.TryAdd(key, resolved);
+        }
+        return resolved;
     }
 
     private static Typeface? LoadTypeface(string fontId, OverlayFontSpec? spec, int weight, string dataRoot,
@@ -182,6 +218,10 @@ public static class AndroidOverlayFonts
         string personal = Path.Combine(dataRoot, "fonts", Path.GetFileName(fontId));
         if (IsFontFile(personal) && File.Exists(personal) && TryCreateFromFile(personal) is { } imported)
             return imported;
+
+        if (AndroidOverlayFontCatalog.FindDownloadable(fontId) is { } pack && IsDownloadedPackAvailable(dataRoot, pack)
+            && TryCreateFromFile(Path.Combine(FontPacksDirectory(dataRoot), pack.FileName)) is { } downloaded)
+            return downloaded;
 
         string id = spec?.Id ?? fontId;
         int? cjkIndex = CjkIndex(id);
@@ -196,7 +236,7 @@ public static class AndroidOverlayFonts
                 {
                     using var builder = new Typeface.Builder(system);
                     if (cjkIndex is int index) builder.SetTtcIndex(index);
-                    if (indicLight || IsSansCjk(id)) builder.SetFontVariationSettings($"'wght' {weight}");
+                    builder.SetFontVariationSettings($"'wght' {weight}");
                     if (builder.Build() is { } built) return built;
                 }
                 catch (Java.Lang.RuntimeException) { }
@@ -206,9 +246,20 @@ public static class AndroidOverlayFonts
 
         if (spec?.AssetPath is { } assetPath)
         {
+            var assets = global::Android.App.Application.Context.Assets!;
+            if (assetPath.EndsWith("-VF.ttf", StringComparison.OrdinalIgnoreCase))
+            {
+                try
+                {
+                    using var builder = new Typeface.Builder(assets, assetPath);
+                    builder.SetFontVariationSettings($"'wght' {weight}");
+                    if (builder.Build() is { } variable) return variable;
+                }
+                catch (Java.Lang.RuntimeException) { }
+            }
             try
             {
-                if (Typeface.CreateFromAsset(global::Android.App.Application.Context.Assets!, assetPath) is { } asset)
+                if (Typeface.CreateFromAsset(assets, assetPath) is { } asset)
                     return asset;
             }
             catch (Java.Lang.RuntimeException) { }
@@ -226,11 +277,13 @@ public static class AndroidOverlayFonts
 
     private static bool IsSansCjk(string id) => id.StartsWith("Noto Sans CJK ", StringComparison.Ordinal);
 
+    private static bool IsSerifCjk(string id) => id.StartsWith("Noto Serif CJK ", StringComparison.Ordinal);
+
     private static int? CjkIndex(string id)
     {
         string region;
         if (IsSansCjk(id)) region = id["Noto Sans CJK ".Length..];
-        else if (id.StartsWith("Noto Serif CJK ", StringComparison.Ordinal)) region = id["Noto Serif CJK ".Length..];
+        else if (IsSerifCjk(id)) region = id["Noto Serif CJK ".Length..];
         else return null;
         return region.Split(' ', 2)[0] switch { "JP" => 0, "KR" => 1, "SC" => 2, "TC" => 3, _ => null };
     }

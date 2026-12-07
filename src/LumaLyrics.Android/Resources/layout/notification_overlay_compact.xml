@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+  android:layout_width="match_parent" android:layout_height="wrap_content"
+  android:minHeight="42dp" android:orientation="horizontal" android:gravity="center_vertical">
+  <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content"
+    android:layout_weight="1" android:orientation="vertical">
+    <TextView android:id="@+id/notif_compact_title"
+      android:layout_width="match_parent" android:layout_height="wrap_content"
+      android:textSize="13sp" android:textStyle="bold" android:singleLine="true"
+      android:ellipsize="end" android:textColor="?android:attr/textColorPrimary" />
+    <TextView android:id="@+id/notif_compact_subtitle"
+      android:layout_width="match_parent" android:layout_height="wrap_content"
+      android:textSize="11sp" android:singleLine="true"
+      android:ellipsize="end" android:textColor="?android:attr/textColorSecondary" />
+  </LinearLayout>
+  <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
+    android:orientation="horizontal" android:gravity="center_vertical">
+    <ImageButton android:id="@+id/btn_compact_visible"
+      android:layout_width="34dp" android:layout_height="34dp" android:layout_marginStart="4dp"
+      android:padding="7dp" android:scaleType="centerInside"
+      android:src="@drawable/ic_notif_eye" android:background="@drawable/bg_notif_btn"
+      android:contentDescription="显示悬浮歌词" />
+    <ImageButton android:id="@+id/btn_compact_lock"
+      android:layout_width="34dp" android:layout_height="34dp" android:layout_marginStart="4dp"
+      android:padding="7dp" android:scaleType="centerInside"
+      android:src="@drawable/ic_notif_lock" android:background="@drawable/bg_notif_btn"
+      android:contentDescription="锁定穿透" />
+    <ImageButton android:id="@+id/btn_compact_translation"
+      android:layout_width="34dp" android:layout_height="34dp" android:layout_marginStart="4dp"
+      android:padding="7dp" android:scaleType="centerInside"
+      android:src="@drawable/ic_notif_translate" android:background="@drawable/bg_notif_btn"
+      android:contentDescription="开启中文译文" />
+    <ImageButton android:id="@+id/btn_compact_play"
+      android:layout_width="34dp" android:layout_height="34dp" android:layout_marginStart="4dp"
+      android:padding="7dp" android:scaleType="centerInside"
+      android:src="@drawable/ic_notif_play" android:background="@drawable/bg_notif_btn"
+      android:contentDescription="播放" />
+  </LinearLayout>
+</LinearLayout>

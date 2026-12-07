@@ -5,8 +5,8 @@
     <SupportedOSPlatformVersion>29</SupportedOSPlatformVersion>
     <ApplicationId>com.lumalyrics.android</ApplicationId>
     <ApplicationTitle>Luma Lyrics</ApplicationTitle>
-    <ApplicationDisplayVersion>1.3.12</ApplicationDisplayVersion>
-    <ApplicationVersion>13</ApplicationVersion>
+    <ApplicationDisplayVersion>1.3.13</ApplicationDisplayVersion>
+    <ApplicationVersion>14</ApplicationVersion>
     <AndroidManifest>AndroidManifest.xml</AndroidManifest>
     <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
     <PublishTrimmed>false</PublishTrimmed>
@@ -19,6 +19,13 @@
   <ItemGroup>
     <AndroidAsset Include="../LumaLyrics.App/Assets/Fonts/NotoSans-Regular.ttf" Link="Fonts/NotoSans-Regular.ttf" />
     <AndroidAsset Include="../LumaLyrics.App/Assets/Fonts/NotoSansArabic-Regular.ttf" Link="Fonts/NotoSansArabic-Regular.ttf" />
+    <AndroidAsset Include="../LumaLyrics.App/Assets/Fonts/NotoSansBengali-Regular.ttf" Link="Fonts/NotoSansBengali-Regular.ttf" />
+    <AndroidAsset Include="../LumaLyrics.App/Assets/Fonts/NotoSansDevanagari-Regular.ttf" Link="Fonts/NotoSansDevanagari-Regular.ttf" />
+    <AndroidAsset Include="../LumaLyrics.App/Assets/Fonts/NotoSansHebrew-Regular.ttf" Link="Fonts/NotoSansHebrew-Regular.ttf" />
+    <AndroidAsset Include="../LumaLyrics.App/Assets/Fonts/NotoSansTamil-Regular.ttf" Link="Fonts/NotoSansTamil-Regular.ttf" />
+    <AndroidAsset Include="../LumaLyrics.App/Assets/Fonts/NotoSansThai-Regular.ttf" Link="Fonts/NotoSansThai-Regular.ttf" />
+    <AndroidAsset Include="Assets/Fonts/*.ttf" Link="Fonts/%(Filename)%(Extension)" />
+    <AndroidAsset Include="Assets/Fonts/OFL-1.1.txt" Link="Fonts/OFL-1.1.txt" />
     <AndroidAsset Include="../LumaLyrics.App/Assets/Fonts/OFL-Noto.txt" Link="Fonts/OFL-Noto.txt" />
   </ItemGroup>
 </Project>

@@ -62,7 +62,6 @@ public sealed class LyricsOverlayService : Service
     private AndroidAppRuntime runtime = null!;
     private IWindowManager window = null!;
     private NotificationManager notifications = null!;
-    private Bitmap? notificationLargeIcon;
     private WindowManagerLayoutParams? layout;
     private FrameLayout? card;
     private AndroidOverlayCard content = null!;
@@ -72,6 +71,10 @@ public sealed class LyricsOverlayService : Service
     private long? blankSinceTick;
     private Track? lastTrack;
     private string lastPrimary = "", lastTranslation = "", lastNext = "";
+    private string lastNotifiedLine = "";
+    private Track? lastNotifiedTrack;
+    private bool lastNotifiedBatch;
+    private long lastNotifiedLineAt;
     private int originX, originY;
     private AndroidSettings? applied;
     private DisplayViewport lastViewport;
@@ -88,20 +91,6 @@ public sealed class LyricsOverlayService : Service
         menuPlacement = new Java.Lang.Runnable(PlaceMenu);
         window = GetSystemService(WindowService)!.JavaCast<IWindowManager>();
         notifications = (NotificationManager)GetSystemService(NotificationService)!;
-        notificationLargeIcon = BitmapFactory.DecodeResource(Resources, Resource.Mipmap.ic_launcher);
-        if (notificationLargeIcon is null)
-        {
-            // API 26+ can resolve the launcher icon to an adaptive drawable instead of a bitmap.
-            using var icon = GetDrawable(Resource.Mipmap.ic_launcher);
-            if (icon is not null)
-            {
-                int size = Math.Max(1, Math.Max(icon.IntrinsicWidth, icon.IntrinsicHeight));
-                notificationLargeIcon = Bitmap.CreateBitmap(size, size, Bitmap.Config.Argb8888!);
-                using var canvas = new Canvas(notificationLargeIcon);
-                icon.SetBounds(0, 0, size, size);
-                icon.Draw(canvas);
-            }
-        }
         using var channel = new NotificationChannel(ChannelId, "悬浮歌词", NotificationImportance.Low)
         {
             Description = "悬浮歌词与批量获取进度"
@@ -273,7 +262,8 @@ public sealed class LyricsOverlayService : Service
             : runtime.OverlayIssue ?? (!settings.OverlayVisible ? "悬浮歌词已隐藏"
                 : settings.OverlayLocked ? "悬浮歌词已启用 · 锁定穿透" : "悬浮歌词已启用 · 可拖动");
         using var open = new Intent(this, typeof(MainActivity));
-        using var content = PendingIntent.GetActivity(this, 0, open, PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
+        const PendingIntentFlags intentFlags = PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent;
+        using var content = PendingIntent.GetActivity(this, 0, open, intentFlags);
         using var style = new Notification.DecoratedCustomViewStyle();
         using var builder = new Notification.Builder(this, ChannelId)
             .SetSmallIcon(Resource.Drawable.ic_stat_luma)!
@@ -282,32 +272,93 @@ public sealed class LyricsOverlayService : Service
             .SetContentTitle(title)!
             .SetContentText(status)!
             .SetContentIntent(content)!
+            .SetVisibility(NotificationVisibility.Public)!
             .SetOngoing(true)!
             .SetOnlyAlertOnce(true)!;
-        if (notificationLargeIcon is not null) builder.SetLargeIcon(notificationLargeIcon);
         if (batchRunning) builder.SetProgress(progress.Total, Math.Max(0, progress.Total - progress.Pending), progress.Total == 0);
 
+        using var compact = new RemoteViews(PackageName, Resource.Layout.notification_overlay_compact);
         using var expanded = new RemoteViews(PackageName, Resource.Layout.notification_overlay_expanded);
-        var line = batchRunning ? "" : runtime.Frame().PrimaryLine;
-        var subtitle = batchRunning ? progress.Message : !string.IsNullOrWhiteSpace(line) ? line
-            : $"偏移 {AndroidAppRuntime.FormatCompactOffsetSeconds(runtime.SongOffsetMs)} · {(settings.ShowChineseTranslation ? "译文开" : "译文关")}";
-        expanded.SetTextViewText(Resource.Id.notif_subtitle, subtitle);
-        Bind(Resource.Id.btn_notif_visible, 1, VisibleAction, settings.OverlayVisible ? "隐藏" : "显示");
-        Bind(Resource.Id.btn_notif_lock, 2, LockAction, settings.OverlayLocked ? "解锁" : "锁定");
-        Bind(Resource.Id.btn_notif_center, 3, CenterAction, settings.OverlayCenterMode ? "取消居中" : "居中");
-        Bind(Resource.Id.btn_notif_translation, 4, TranslationAction, settings.ShowChineseTranslation ? "关译文" : "开译文");
-        Bind(Resource.Id.btn_notif_prev, 5, MediaPrevAction, "上一曲");
-        Bind(Resource.Id.btn_notif_play, 6, MediaPlayPauseAction, media?.Status == PlayState.Playing ? "暂停" : "播放");
-        Bind(Resource.Id.btn_notif_next, 7, MediaNextAction, "下一曲");
-        Bind(Resource.Id.btn_notif_stop_or_pause_batch, 8, batchRunning ? PauseBatchAction : StopAction, batchRunning ? "暂停批量" : "停止");
+        var frame = runtime.Frame();
+        string primary = batchRunning ? "" : frame.PrimaryLine;
+        bool playing = media?.Status == PlayState.Playing;
+        long now = System.Environment.TickCount64;
+        if (lastNotifiedTrack != track || lastNotifiedBatch != batchRunning ||
+            (lastNotifiedLine != primary && (!playing || frame.Instrumental || now - lastNotifiedLineAt >= 1000)))
+        {
+            lastNotifiedTrack = track;
+            lastNotifiedBatch = batchRunning;
+            lastNotifiedLine = primary;
+            lastNotifiedLineAt = now;
+        }
+        string line = lastNotifiedLine;
+        string visibility = settings.OverlayVisible ? "隐藏" : "显示";
+        string locking = settings.OverlayLocked ? "解锁" : "锁定";
+        string translation = settings.ShowChineseTranslation ? "关译文" : "开译文";
+        string playback = playing ? "暂停" : "播放";
+        string offsetStatus = $"偏移 {AndroidAppRuntime.FormatCompactOffsetSeconds(runtime.SongOffsetMs)} · {(settings.ShowChineseTranslation ? "译文开" : "译文关")}";
+        compact.SetTextViewText(Resource.Id.notif_compact_title, title);
+        compact.SetTextViewText(Resource.Id.notif_compact_subtitle, line.Length > 0 ? line : status);
+        compact.SetOnClickPendingIntent(Resource.Id.notif_compact_title, content);
+        compact.SetOnClickPendingIntent(Resource.Id.notif_compact_subtitle, content);
+        expanded.SetTextViewText(Resource.Id.notif_expanded_title, title);
+        expanded.SetOnClickPendingIntent(Resource.Id.notif_expanded_title, content);
+        expanded.SetTextViewText(Resource.Id.notif_subtitle, batchRunning ? progress.Message :
+            line.Length > 0 ? line : runtime.OverlayIssue ?? offsetStatus);
+
+        BindExpanded(Resource.Id.btn_notif_visible, 1, VisibleAction, visibility, settings.OverlayVisible);
+        BindExpanded(Resource.Id.btn_notif_lock, 2, LockAction, locking, settings.OverlayLocked);
+        BindExpanded(Resource.Id.btn_notif_center, 3, CenterAction, settings.OverlayCenterMode ? "取消居中" : "居中", settings.OverlayCenterMode);
+        BindExpanded(Resource.Id.btn_notif_translation, 4, TranslationAction, translation, settings.ShowChineseTranslation);
+        BindExpanded(Resource.Id.btn_notif_prev, 5, MediaPrevAction, "上一曲");
+        BindExpanded(Resource.Id.btn_notif_play, 6, MediaPlayPauseAction, playback);
+        BindExpanded(Resource.Id.btn_notif_next, 7, MediaNextAction, "下一曲");
+        BindActivity(Resource.Id.btn_notif_immersive, 8, intent => intent.PutExtra("immersive", true));
+        BindExpanded(Resource.Id.btn_notif_offset_minus, 9, OffsetAction, "-0.5s", deltaMs: -500);
+        BindExpanded(Resource.Id.btn_notif_offset_plus, 10, OffsetAction, "+0.5s", deltaMs: 500);
+        BindActivity(Resource.Id.btn_notif_appearance, 11, intent => intent.PutExtra("tab", 2).PutExtra("focusOverlay", true));
+        BindExpanded(Resource.Id.btn_notif_stop_or_pause_batch, 12, batchRunning ? PauseBatchAction : StopAction,
+            batchRunning ? "暂停批量" : "停止");
+        BindCompact(Resource.Id.btn_compact_visible, 13, VisibleAction, $"{visibility}悬浮歌词",
+            settings.OverlayVisible ? Resource.Drawable.ic_notif_eye : Resource.Drawable.ic_notif_eye_off, settings.OverlayVisible);
+        BindCompact(Resource.Id.btn_compact_lock, 14, LockAction, $"{locking}悬浮歌词",
+            settings.OverlayLocked ? Resource.Drawable.ic_notif_lock : Resource.Drawable.ic_notif_unlock, settings.OverlayLocked);
+        BindCompact(Resource.Id.btn_compact_translation, 15, TranslationAction,
+            settings.ShowChineseTranslation ? "关闭中文译文" : "开启中文译文", Resource.Drawable.ic_notif_translate, settings.ShowChineseTranslation);
+        BindCompact(Resource.Id.btn_compact_play, 16, MediaPlayPauseAction, playback,
+            playing ? Resource.Drawable.ic_notif_pause : Resource.Drawable.ic_notif_play);
+        builder.SetCustomContentView(compact);
         builder.SetCustomBigContentView(expanded);
         return builder.Build();
 
-        void Bind(int id, int requestCode, string command, string label)
+        void BindExpanded(int id, int requestCode, string command, string label, bool active = false, int? deltaMs = null)
+        {
+            expanded.SetTextViewText(id, label);
+            BindService(expanded, id, requestCode, command, active, deltaMs);
+        }
+
+        void BindCompact(int id, int requestCode, string command, string label, int icon, bool active = false)
+        {
+            compact.SetContentDescription(id, label);
+            compact.SetImageViewResource(id, icon);
+            BindService(compact, id, requestCode, command, active);
+        }
+
+        void BindService(RemoteViews views, int id, int requestCode, string command, bool active, int? deltaMs = null)
         {
             using var intent = Command(this, command);
-            using var action = PendingIntent.GetService(this, requestCode, intent, PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent);
-            expanded.SetTextViewText(id, label);
+            if (deltaMs is int delta) intent.PutExtra("scope", "song").PutExtra("deltaMs", delta);
+            using var action = PendingIntent.GetService(this, requestCode, intent, intentFlags);
+            views.SetOnClickPendingIntent(id, action);
+            views.SetInt(id, "setBackgroundResource", active ? Resource.Drawable.bg_notif_btn_active : Resource.Drawable.bg_notif_btn);
+        }
+
+        void BindActivity(int id, int requestCode, Action<Intent> configure)
+        {
+            using var intent = new Intent(this, typeof(MainActivity));
+            intent.AddFlags(ActivityFlags.NewTask | ActivityFlags.ClearTop | ActivityFlags.SingleTop);
+            configure(intent);
+            using var action = PendingIntent.GetActivity(this, requestCode, intent, intentFlags);
             expanded.SetOnClickPendingIntent(id, action);
         }
     }
@@ -324,14 +375,36 @@ public sealed class LyricsOverlayService : Service
         if (!runtime.OverlayRunning) return;
         handler.RemoveCallbacksAndMessages(null);
         var previousIssue = runtime.OverlayIssue;
-        DrawFrame();
+        RenderFrame(updateLyricNotification: false);
         if (menuView is not null) RefreshMenu(runtime.Frame().PlayState);
         UpdateNotification();
         if (previousIssue != runtime.OverlayIssue) handler.Post(runtime.Notify);
     }
 
-    private void DrawFrame()
+    private void DrawFrame() => RenderFrame(updateLyricNotification: true);
+
+    private void PollNotificationLine()
     {
+        var frame = runtime.Frame();
+        if (frame.PlayState != PlayState.Playing || frame.Instrumental || frame.CurrentTrack is null) return;
+        MaybeUpdateLyricNotification(frame.PrimaryLine);
+        handler.PostDelayed(PollNotificationLine, 250);
+    }
+
+    private void MaybeUpdateLyricNotification(string primary)
+    {
+        if (!runtime.Batch.IsRunning && primary != lastNotifiedLine &&
+            System.Environment.TickCount64 - lastNotifiedLineAt >= 1000)
+            UpdateNotification();
+    }
+
+    private void RenderFrame(bool updateLyricNotification)
+    {
+        var frame = runtime.Frame();
+        bool playing = frame.PlayState == PlayState.Playing;
+        string primary = frame.PrimaryLine;
+        if (updateLyricNotification && playing) MaybeUpdateLyricNotification(primary);
+
         var settings = runtime.Settings;
         bool permitted = global::Android.Provider.Settings.CanDrawOverlays(this);
         if (!permitted)
@@ -339,11 +412,11 @@ public sealed class LyricsOverlayService : Service
             if (runtime.OverlayIssue is null) runtime.Log.Warn("AndroidOverlay", "Overlay permission is required.");
             runtime.OverlayIssue = "需要悬浮窗权限";
             Detach();
+            if (playing) handler.PostDelayed(PollNotificationLine, 250);
             return;
         }
         runtime.OverlayIssue = null;
 
-        var frame = runtime.Frame();
         if (lastTrack != frame.CurrentTrack || frame.Instrumental)
         {
             lastTrack = frame.CurrentTrack;
@@ -353,10 +426,11 @@ public sealed class LyricsOverlayService : Service
         if (!settings.OverlayVisible || frame.Instrumental || frame.CurrentTrack is null)
         {
             Detach();
+            if (playing && frame.CurrentTrack is not null && !frame.Instrumental) handler.PostDelayed(PollNotificationLine, 250);
             return;
         }
 
-        string primary = frame.PrimaryLine, translation = frame.TranslationLine, next = frame.NextLine;
+        string translation = frame.TranslationLine, next = frame.NextLine;
         // The next-line preview does not end a blank interval on the current timeline.
         bool hasText = !string.IsNullOrWhiteSpace(primary) || !string.IsNullOrWhiteSpace(translation);
         bool placeholder = frame.StatusText is "正在查找歌词…" or "等待播放进度";
@@ -413,11 +487,11 @@ public sealed class LyricsOverlayService : Service
             runtime.Log.Warn("AndroidOverlay", "Could not display the overlay window.", e);
             runtime.OverlayIssue = "悬浮窗暂不可用";
             Detach();
+            if (playing) handler.PostDelayed(PollNotificationLine, 250);
             return;
         }
 
-        if (frame.PlayState == LumaLyrics.Core.PlayState.Playing)
-            handler.PostDelayed(DrawFrame, 33);
+        if (playing) handler.PostDelayed(DrawFrame, 33);
     }
 
     private int Dp(float value) => (int)Math.Round(value * Resources!.DisplayMetrics!.Density);
@@ -880,8 +954,6 @@ public sealed class LyricsOverlayService : Service
         runtime.OverlayIssue = null;
         runtime.Notify();
         if (foreground) StopForeground(StopForegroundFlags.Remove);
-        notificationLargeIcon?.Dispose();
-        notificationLargeIcon = null;
         base.OnDestroy();
     }
 }

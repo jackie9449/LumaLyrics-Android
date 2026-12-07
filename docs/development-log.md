@@ -2,6 +2,25 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-07 · Android v1.3.13 (14)：通知栏快捷操作中枢、字体真字体预览、全语种 10+ 字体扩展与横屏沉浸歌词显示器
+
+- **常驻通知栏快捷操作中枢（`LyricsOverlayService`、`notification_overlay_compact.xml`、`notification_overlay_expanded.xml`）**：
+  - 收起态通知新增 `显隐`、`锁定穿透`、`中文译文` 与 `播放/暂停` 4 枚矢量图标快捷按钮（含高对比度激活态底色）；
+  - 展开态通知升级为 3×4 共 12 个快捷操作键：第一排控制显隐/锁定/居中/译文（带激活态高亮），第二排提供上一曲/播放暂停/下一曲与直达横屏沉浸歌词入口，第三排提供本曲偏移 `-0.5s` / `+0.5s`、外观设置直达与暂停批量/停止服务；播放中当前主歌词更新按 1 秒节流同步至通知副标，移除重复右侧大图标避免窄屏标题截断。
+- **字体列表真字体预览、全语种 10+ 离线字体与持久化扩展字体包（`AndroidOverlayFontCatalog`、`AndroidOverlayFonts`、`AndroidFontPackDownloader`、`MainActivity`）**：
+  - 扩展 `BuiltIn` 覆盖全部 30 个语种标签，每种至少提供 10 个内置离线候选（CJK 扩充至思源黑体/宋体多字重 10 变体；下载并纳入 42 款轻量 SIL OFL 字体共 8.52 MiB 及 5 个共享轻量化 Noto 资源，保持 APK 轻量）；
+  - 设置页当前字体行与字体选择器弹窗均以候选字体自身 `Typeface`（含 `TextLocale` 与 `ar`/`he` RTL 支持）渲染字体名称与语种样文，依托 256 项有界 `Typeface` 缓存与后台异步解析避免滚动卡顿；
+  - 简繁中文、日文与韩文新增 21 款 SIL OFL 风格扩展字体包（`AndroidFontPackDownloader`），按 `fastly.jsdelivr.net` → `cdn.jsdelivr.net` → `raw.githubusercontent.com` 镜像回退下载，经 TTF/OTF 魔数校验后原子写入应用私有目录 `FilesDir/LumaLyricsData/font-packs/`（升级不丢失），支持设置页全部/按语种/单款下载、取消与确认清理。
+- **横屏沉浸歌词显示器（`AndroidAppRuntime.ImmersiveFrame`、`AndroidImmersiveLyricsView`、`MainActivity`）**：
+  - 新增播放页「横屏沉浸歌词」一键入口、通知栏直达入口及设置页「横屏时自动进入沉浸歌词」（默认关）与默认布局选项；进入后保持屏幕常亮、隐藏系统栏并拦截系统返回键（API 29–32 `OnBackPressed` + API 33+ `OnBackInvokedDispatcher`）退出沉浸恢复原方向与系统栏；
+  - 支持「分栏封面（左封面曲目信息与时钟 + 右多行平滑居中滚动歌词）」与「纯居中大字歌词显示器」双布局一键切换；沿用各语种自定义歌词字体、译文开关、繁简显示转换及纯音乐留白规则，轻触屏幕呼出 4.5 秒自动隐藏 HUD（切换布局/译文/繁简/字号 22–52 sp、调节歌曲偏移及播控）。
+- **版本与验证结果**：
+  - Android 版本升至 `1.3.13`（`versionCode=14`）。
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528**、Infrastructure **1,077/1,077**，合计 **1,605 项全部通过**（0 失败、0 跳过；含新增扩展字体目录与下载镜像回归测试）。
+  - Android `emulator-5554`（API 37、`android-x64` Debug）实测与截图核验：确认通知栏收起态 4 键与展开态 3×4 12 键高亮及宽度对齐、设置页选定字体与字体选择器真字体预览/扩展下载区、播放页「横屏沉浸歌词」入口以及分栏/居中沉浸模式与 HUD 控制均正常，`logcat` 零崩溃/零异常。
+  - Android ARM64 Release 安装包构建通过（0 警告、0 错误），产出 `artifacts/LumaLyrics-android-arm64-v1.3.13-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`（**26.92 MiB / 28,228,729 字节**）；经 `aapt2 dump badging` 与压缩包检查核验 `versionName='1.3.13'`、`versionCode='14'`、49 个 `.ttf` 字体资源及 11 个 `arm64-v8a` 原生库。
+- **待确认范围**：ARM64 真机安装、真机网络下 21 款扩展字体包下载/取消/跨版本升级保留验证，以及真实媒体播放下的沉浸逐行滚动与通知栏实时切词。
+
 ## 2026-12-06 · Android v1.3.12 (13)：整体 UI 审美升级、控件层级重构与实测缺陷修复
 
 - **全局质感、按钮层级与统一基础控件（`AndroidThemeRenderer`、`MainActivity`）**：

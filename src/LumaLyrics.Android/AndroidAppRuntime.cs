@@ -46,10 +46,18 @@ public sealed record AndroidSettings
     public bool BatchPrefetchTranslations { get; init; }
     public int BatchMaxPerRun { get; init; }
     public bool VerboseDiagnostics { get; init; }
+    public string ImmersiveLayout { get; init; } = "split";
+    public int ImmersiveFontSizeSp { get; init; } = 32;
+    public bool AutoImmersiveOnLandscape { get; init; }
 }
 
 public sealed record LyricRenderFrame(string PrimaryLine, string TranslationLine, string NextLine,
     bool Instrumental, string StatusText, Track? CurrentTrack, PlayState PlayState, double? PositionMs);
+
+public sealed record ImmersiveLyricLine(int Index, string Primary, string Translation);
+
+public sealed record ImmersiveLyricFrame(IReadOnlyList<ImmersiveLyricLine> Lines, int ActiveIndex, bool IsSynced,
+    bool Instrumental, string StatusText, Track? CurrentTrack, PlayState PlayState, double? PositionMs, string PrimaryLanguage);
 
 internal static class AndroidData
 {
@@ -116,6 +124,9 @@ public sealed class AndroidAppRuntime
     private string status = "等待播放器";
     private bool preserveOriginalScript;
     private (string Text, string Mode, bool Preserve, string Result) primaryDisplay, nextDisplay, translationDisplay;
+    private sealed record ImmersiveLinesCache(LyricsDocument? Document, ChineseTranslation? Translation,
+        string? Raw, bool ShowTranslation, string Script, IReadOnlyList<ImmersiveLyricLine> Lines, string FirstSample);
+    private ImmersiveLinesCache? immersiveLines;
     private int foregroundLookup;
 
     public string DataRoot { get; }
@@ -131,6 +142,7 @@ public sealed class AndroidAppRuntime
         : Math.Clamp(Settings.OverlayWidthPercent, 45, 100);
     public AndroidMediaSessionSource Media { get; }
     public AndroidBatchPrefetchController Batch { get; }
+    public AndroidFontPackDownloader FontPacks { get; }
     public bool OverlayRunning { get; internal set; }
     public string? OverlayIssue { get; internal set; }
     public string? MatchSource => binding?.DisplaySource;
@@ -154,8 +166,9 @@ public sealed class AndroidAppRuntime
         databasePath = Path.Combine(DataRoot, "lyrics.db");
         AppVersionLabel = GetAppVersionLabel(context);
         Log = new(DataRoot);
+        FontPacks = new(DataRoot, Log);
         var savedSettings = AndroidData.Read(settingsPath, new AndroidSettings(), Log);
-        Settings = savedSettings with { OverlayBlankHideSeconds = NormalizeBlankHideSeconds(savedSettings.OverlayBlankHideSeconds) };
+        Settings = NormalizeDisplaySettings(savedSettings);
         Log.VerboseEnabled = Settings.VerboseDiagnostics;
         Log.LogStartup($"Android {AppVersionLabel}", AutomaticLyricsMatcher.PolicyVersion, Settings.VerboseDiagnostics);
         InstallCrashHooks();
@@ -322,6 +335,7 @@ public sealed class AndroidAppRuntime
         {
             try
             {
+                AndroidOverlayFonts.InvalidateCache();
                 SetFontForLanguage(languageTag ?? EffectiveOverlayAppearance.FontLanguage, font);
                 completion.SetResult();
             }
@@ -334,7 +348,7 @@ public sealed class AndroidAppRuntime
     {
         var old = Settings;
         var next = update(old);
-        Settings = next with { OverlayBlankHideSeconds = NormalizeBlankHideSeconds(next.OverlayBlankHideSeconds) };
+        Settings = NormalizeDisplaySettings(next);
         if (persist) PersistSettings();
         if (old == Settings) return;
         if (old.VerboseDiagnostics != Settings.VerboseDiagnostics)
@@ -347,6 +361,13 @@ public sealed class AndroidAppRuntime
             BeginLookup(keepDisplay: true);
         Notify();
     }
+
+    private static AndroidSettings NormalizeDisplaySettings(AndroidSettings settings) => settings with
+    {
+        OverlayBlankHideSeconds = NormalizeBlankHideSeconds(settings.OverlayBlankHideSeconds),
+        ImmersiveLayout = settings.ImmersiveLayout == "centered" ? "centered" : "split",
+        ImmersiveFontSizeSp = Math.Clamp(settings.ImmersiveFontSizeSp, 22, 52)
+    };
 
     private static int NormalizeBlankHideSeconds(int seconds) => seconds == 0 ? 0 : Math.Clamp(seconds, 3, 60);
 
@@ -785,17 +806,66 @@ public sealed class AndroidAppRuntime
             Display(next, preserveOriginalScript, ref nextDisplay), false, message, track, playing, position);
     }
 
+    public ImmersiveLyricFrame ImmersiveFrame()
+    {
+        var track = media?.Track;
+        var position = clock.PositionMs;
+        var playing = media?.Status ?? PlayState.Closed;
+        var defaultLanguage = EffectiveOverlayAppearance.FontLanguage;
+        if (binding?.Instrumental == true)
+            return new([], -1, false, true, "", track, playing, position, defaultLanguage);
+
+        bool synced = binding is { Plain: false } && document is { IsSynced: true };
+        var cached = immersiveLines;
+        var settings = Settings;
+        if (cached is null || !ReferenceEquals(cached.Document, document) ||
+            !ReferenceEquals(cached.Translation, translation) || cached.Raw != binding?.Raw ||
+            cached.ShowTranslation != settings.ShowChineseTranslation || cached.Script != settings.ChineseScript)
+        {
+            IReadOnlyList<ImmersiveLyricLine> lines = [];
+            if (binding?.Plain == true)
+                lines = binding.Raw.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries)
+                    .Select((line, index) => new ImmersiveLyricLine(index, ConvertDisplay(line, preserveOriginalScript, settings.ChineseScript), ""))
+                    .ToArray();
+            else if (synced && document is { } timed)
+            {
+                var converted = new ImmersiveLyricLine[timed.Groups.Count];
+                for (int i = 0; i < converted.Length; i++)
+                {
+                    string translated = settings.ShowChineseTranslation ? translation?.TextAt(i) ?? "" : "";
+                    converted[i] = new(i, ConvertDisplay(timed.Groups[i].Text, preserveOriginalScript, settings.ChineseScript),
+                        ConvertDisplay(translated, false, settings.ChineseScript));
+                }
+                lines = converted;
+            }
+            immersiveLines = cached = new(document, translation, binding?.Raw, settings.ShowChineseTranslation,
+                settings.ChineseScript, lines, lines.FirstOrDefault(line => !string.IsNullOrWhiteSpace(line.Primary))?.Primary ?? "");
+        }
+
+        int active = synced && position is double time ? document!.FindIndex(time, binding!.OffsetMs, settings.GlobalOffsetMs) : -1;
+        string sample = active >= 0 && active < cached.Lines.Count ? cached.Lines[active].Primary : cached.FirstSample;
+        string language = AndroidOverlayFonts.DetectLanguage(string.IsNullOrWhiteSpace(sample) ? cached.FirstSample : sample, defaultLanguage);
+        string message = synced && position is null ? "等待播放进度" : binding?.Plain == true ? "静态歌词" : status;
+        return new(cached.Lines, active, synced, false, message, track, playing, position, language);
+    }
+
     private string Display(string value, bool preserve, ref (string Text, string Mode, bool Preserve, string Result) cache)
     {
         var mode = Settings.ChineseScript;
         if (cache.Text == value && cache.Mode == mode && cache.Preserve == preserve) return cache.Result;
-        string result = value;
-        if (!preserve)
-        {
-            try { result = ChineseScript.Convert(value, mode); }
-            catch (InvalidOperationException e) { Log.Warn("AndroidLyrics", "Chinese script conversion unavailable.", e); }
-        }
+        string result = ConvertDisplay(value, preserve, mode);
         cache = (value, mode, preserve, result);
         return result;
+    }
+
+    private string ConvertDisplay(string value, bool preserve, string mode)
+    {
+        if (preserve || value.Length == 0 || mode == "original") return value;
+        try { return ChineseScript.Convert(value, mode); }
+        catch (InvalidOperationException e)
+        {
+            Log.Warn("AndroidLyrics", "Chinese script conversion unavailable.", e);
+            return value;
+        }
     }
 }

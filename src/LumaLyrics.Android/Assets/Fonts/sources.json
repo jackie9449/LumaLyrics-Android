@@ -1,0 +1,338 @@
+[
+  {
+    "group": "ar",
+    "file": "Tajawal-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/tajawal/Tajawal-Regular.ttf",
+    "bytes": 60364,
+    "sha256": "6882892da3e03527d5db2bbab3b48bde6ef2e878a43f522d1a4eebda90010a19",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ar",
+    "file": "ReemKufi-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/reemkufi/ReemKufi%5Bwght%5D.ttf",
+    "bytes": 127152,
+    "sha256": "33ead1986cd48c138c4d906c9e5a6341877268461f97623409a2014de1cd4aa4",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ar",
+    "file": "Marhey-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/marhey/Marhey%5Bwght%5D.ttf",
+    "bytes": 198704,
+    "sha256": "19c30686157ec965797fae8c8feb7bb142b082217227562d1a809c067df447e9",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ar",
+    "file": "Lateef-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/lateef/Lateef-Regular.ttf",
+    "bytes": 241092,
+    "sha256": "fcbd9e0227a4d7238880defa5fd74c012d69351150709e559a8577446145c2fc",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ar",
+    "file": "ReadexPro-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/readexpro/ReadexPro%5BHEXP%2Cwght%5D.ttf",
+    "bytes": 278544,
+    "sha256": "268bba7e1e8f3b14d798b3fb0e40ebaa3fc39308c9ac0020e2faf6df181cc30e",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ar",
+    "file": "Amiri-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/amiri/Amiri-Regular.ttf",
+    "bytes": 431116,
+    "sha256": "ab391c4147d054c48976e98322ad0eefe1427aa0e0502a12a4c75d80a70cfcd7",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "he",
+    "file": "SuezOne-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/suezone/SuezOne-Regular.ttf",
+    "bytes": 70856,
+    "sha256": "3ef86844aad0cf9db7dcbda326f3d2f54cc4ccfe56db949e9e0c60a17031bd41",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "he",
+    "file": "SecularOne-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/secularone/SecularOne-Regular.ttf",
+    "bytes": 83916,
+    "sha256": "2f45092a521db5042887941edfef73178ed7c5ba7fdfc5b6f581d44aab7b0234",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "he",
+    "file": "Assistant-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/assistant/Assistant%5Bwght%5D.ttf",
+    "bytes": 99496,
+    "sha256": "1c3b393884f8fb133a1b17f41d26178adae1050a4f86d7a429d1b5658c314fa3",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "he",
+    "file": "Heebo-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/heebo/Heebo%5Bwght%5D.ttf",
+    "bytes": 122012,
+    "sha256": "18f930b583fa8fe6b40b2f8263b7ac6afbac07adc91a12467874e7467d3ace30",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "he",
+    "file": "DavidLibre-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/davidlibre/DavidLibre-Regular.ttf",
+    "bytes": 127740,
+    "sha256": "923f06e0f6dc84e1649d8cc5d5e12a8d663adf6aba83ba15baa5d559fb47b86e",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "he",
+    "file": "FrankRuhlLibre-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/frankruhllibre/FrankRuhlLibre%5Bwght%5D.ttf",
+    "bytes": 178468,
+    "sha256": "f9bf26966681037aae894b031bd0dcf2c1bfdfa128dd0640cf276fe62a338a43",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "hi",
+    "file": "YatraOne-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/yatraone/YatraOne-Regular.ttf",
+    "bytes": 276324,
+    "sha256": "c47a94a4edf30f4eae0ca1c84777f4b70bc350221b6249de6b64fefdded2d3cd",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "hi",
+    "file": "Teko-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/teko/Teko%5Bwght%5D.ttf",
+    "bytes": 292108,
+    "sha256": "d1321889f262bbbff632e7976349853399cd097b6f382d4b19790c915c13c1ae",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "hi",
+    "file": "Hind-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/hind/Hind-Regular.ttf",
+    "bytes": 299532,
+    "sha256": "01de158022f53077b52303e46de3b0ab5fb245222a7ffe25a2a57fdd9e969162",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "hi",
+    "file": "RozhaOne-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/rozhaone/RozhaOne-Regular.ttf",
+    "bytes": 322828,
+    "sha256": "8491b838c31f30272aa6da67e4749afabab8297db82a055fd2d0aa689f500ee3",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "hi",
+    "file": "Karma-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/karma/Karma-Regular.ttf",
+    "bytes": 339812,
+    "sha256": "cc3457d2867b67ee956d95206dbc831e57b26975219d3d4e68d60f51f67b4b55",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "hi",
+    "file": "Kalam-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/kalam/Kalam-Regular.ttf",
+    "bytes": 427360,
+    "sha256": "57cecb63d4608019371954274ae1d8c397764debd5b19d4a33c1efa4dc923c0b",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "th",
+    "file": "ChakraPetch-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/chakrapetch/ChakraPetch-Regular.ttf",
+    "bytes": 78488,
+    "sha256": "98fcd638baa5c81ff0316b7538ce330ee3b23b1302726de3526d5933a8ecf986",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "th",
+    "file": "Sarabun-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/sarabun/Sarabun-Regular.ttf",
+    "bytes": 90220,
+    "sha256": "226d4f368fbc0457990ddef2692679badfd2c1a4e89e5ac4d43c10ba7743b2f1",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "th",
+    "file": "Mali-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/mali/Mali-Regular.ttf",
+    "bytes": 112756,
+    "sha256": "e3212f0f9be130743d32a4f174b7d79628daa5db0d72ca4c63c799ae465597bb",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "th",
+    "file": "Charm-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/charm/Charm-Regular.ttf",
+    "bytes": 138160,
+    "sha256": "daae102e411243377016dbeb8cb9d53087d13074064fe79658afa966a9ac330e",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "th",
+    "file": "Prompt-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/prompt/Prompt-Regular.ttf",
+    "bytes": 168932,
+    "sha256": "dbd497803cec3caffbc6b7f599ca6fed8beea0ed7e0ad1e098130c5ebbc4fd42",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "th",
+    "file": "Kanit-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/kanit/Kanit-Regular.ttf",
+    "bytes": 173148,
+    "sha256": "27170c049660b2f962d3ed28441fd20f4c743503ca031fec9c2b4542d6c52736",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "bn",
+    "file": "Mina-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/mina/Mina-Regular.ttf",
+    "bytes": 151240,
+    "sha256": "1ca8f5fb637e21fd6ce7cd4cc230b7284a90524ce93a696b838bbe3edd25ab7c",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "bn",
+    "file": "Galada-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/galada/Galada-Regular.ttf",
+    "bytes": 187776,
+    "sha256": "acc22b41ee470dc542e15b5f8907c7fbebef1b9c01eb20e4127bdbf052b006ee",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "bn",
+    "file": "Atma-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/atma/Atma-Regular.ttf",
+    "bytes": 220344,
+    "sha256": "3ddd9e02b4b6077b25c07f5d1f4411c9071e5030a4124d77dcd5a04fa292b921",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "bn",
+    "file": "HindSiliguri-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/hindsiliguri/HindSiliguri-Regular.ttf",
+    "bytes": 250052,
+    "sha256": "45071a7da902a74877f432722f525d00502d61aef71fca4cab3da8a23156c33d",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "bn",
+    "file": "TiroBangla-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/tirobangla/TiroBangla-Regular.ttf",
+    "bytes": 323776,
+    "sha256": "a763523dc3f90a71962cb8d9400b8f0a86b40b2cb01676f165101a2967127ae4",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "bn",
+    "file": "BalooDa2-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/balooda2/BalooDa2%5Bwght%5D.ttf",
+    "bytes": 451504,
+    "sha256": "8b62a8c4dbe659be5e4d40c19b7b3012120335b333205c5aa101b45cdb449cff",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ta",
+    "file": "Kavivanar-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/kavivanar/Kavivanar-Regular.ttf",
+    "bytes": 66324,
+    "sha256": "ab373a218ee8464fee6ed14ee864d5a6c5146ca0458f0a61678a1889fe44b710",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ta",
+    "file": "HindMadurai-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/hindmadurai/HindMadurai-Regular.ttf",
+    "bytes": 136868,
+    "sha256": "8bd56d6002d4fe4f5f378dd29f9ad382dbbd03a2bf16da24599aabe33f9b55b3",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ta",
+    "file": "Catamaran-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/catamaran/Catamaran%5Bwght%5D.ttf",
+    "bytes": 184276,
+    "sha256": "f6ee331c381f441454225196d7930d4d0a31554d7f1f9c8c58149ca9e122b294",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ta",
+    "file": "TiroTamil-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/tirotamil/TiroTamil-Regular.ttf",
+    "bytes": 197432,
+    "sha256": "f4ad26a93893a45fcb44bf117940d462c5aef1887543e9b8bf150767e597a76f",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ta",
+    "file": "MuktaMalar-Regular.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/muktamalar/MuktaMalar-Regular.ttf",
+    "bytes": 243008,
+    "sha256": "51904041260855ef4ba2bf845c9bc6511ea330157b704a44c85b029195d32a73",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "ta",
+    "file": "BalooThambi2-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/baloothambi2/BalooThambi2%5Bwght%5D.ttf",
+    "bytes": 307136,
+    "sha256": "6739a11d3557b7426f0f43ce3a22ff6fbfee2d3be56ffb4df093d35d3460bf73",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Oswald-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/oswald/Oswald%5Bwght%5D.ttf",
+    "bytes": 172088,
+    "sha256": "5b38c246e255a12f5712d640d56bcced0472466fc68983d2d0410ec0457c2817",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "JetBrainsMono-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/jetbrainsmono/JetBrainsMono%5Bwght%5D.ttf",
+    "bytes": 187208,
+    "sha256": "48715a42ec242c21e9f02692891e147d022299a52e48d5e413e1a942193ffeda",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Comfortaa-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/comfortaa/Comfortaa%5Bwght%5D.ttf",
+    "bytes": 201756,
+    "sha256": "0fc3f45dc48b614db9c39181502544b37217ecbf8bee2fb35886992bc96c5bd3",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Lora-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/lora/Lora%5Bwght%5D.ttf",
+    "bytes": 212196,
+    "sha256": "822a6621ccbe8d97d20ac88c1c41f5615c9c2c202eaa75f272cd452aac6475a7",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "PlayfairDisplay-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/playfairdisplay/PlayfairDisplay%5Bwght%5D.ttf",
+    "bytes": 300724,
+    "sha256": "c40f2293766a503bc70cce9e512ef844a4ccb7cbcde792fe2ea31d191917d8d6",
+    "license": "SIL OFL 1.1"
+  },
+  {
+    "group": "west",
+    "file": "Caveat-VF.ttf",
+    "url": "https://raw.githubusercontent.com/google/fonts/main/ofl/caveat/Caveat%5Bwght%5D.ttf",
+    "bytes": 403648,
+    "sha256": "0bdb6b660482d31531b3945849fba5916b3ef8695da7024a9e6b9ee3c4157988",
+    "license": "SIL OFL 1.1"
+  }
+]
