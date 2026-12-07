@@ -699,8 +699,8 @@ public sealed class MainActivity : Activity
         var artBox = new FrameLayout(this) { ClipToOutline = true };
         Style(() =>
         {
-            artBox.Background = theme.Shape(theme.Accent, 14);
-            artBox.Foreground = theme.Shape(Color.Transparent, 14, theme.QuietBorder, Dp(1));
+            artBox.Background = theme.Shape(theme.Accent, theme.MediaCorner);
+            artBox.Foreground = theme.Shape(Color.Transparent, theme.MediaCorner, theme.QuietBorder, Dp(1));
         });
         int artSize = Dp(landscape ? 84 : 82);
         metadata.AddView(artBox, artSize, artSize);
@@ -1647,10 +1647,11 @@ public sealed class MainActivity : Activity
             });
             var dots = Row(tile);
             dots.SetGravity(GravityFlags.Center);
+            int dotCorner = option.Id switch { "paper" => 0, "bauhaus" => 1, "studio" => 2, _ => 10 };
             foreach (var hex in new[] { option.WindowEnd, option.Panel, option.Accent })
             {
                 var dot = new View(this) { ImportantForAccessibility = ImportantForAccessibility.No };
-                Style(() => dot.Background = theme.SwatchDot(hex, 10, option.IsDark));
+                Style(() => dot.Background = theme.SwatchDot(hex, dotCorner, option.IsDark));
                 var size = new LinearLayout.LayoutParams(Dp(13), Dp(13));
                 size.SetMargins(Dp(2), 0, Dp(2), 0);
                 dots.AddView(dot, size);
@@ -1793,7 +1794,7 @@ public sealed class MainActivity : Activity
             foreach (string hex in new[] { preset.Appearance.Background, preset.Appearance.Color, preset.Appearance.Accent })
             {
                 var dot = new View(this) { ImportantForAccessibility = ImportantForAccessibility.No };
-                Style(() => dot.Background = theme.SwatchDot(hex, 8, theme.Theme.IsDark));
+                Style(() => dot.Background = theme.SwatchDot(hex, theme.SmallDotCorner, theme.Theme.IsDark));
                 sample.AddView(dot, new LinearLayout.LayoutParams(Dp(14), Dp(11)) { LeftMargin = Dp(2), RightMargin = Dp(2) });
             }
             var label = Label(tile, preset.Name, 12);
@@ -1826,12 +1827,6 @@ public sealed class MainActivity : Activity
         Button(fontRow, "导入字体", () => ChooseFontFile(Current().FontLanguage));
         var resetDefaultFont = Button(fontRow, "恢复默认", () => runtime.SetFontForLanguage(Current().FontLanguage, ""), tone: ButtonTone.Ghost);
 
-        const string translationLanguage = "zh-Hans";
-        var translationFont = FontSettingRow(typography, "中文译文字体（简体中文）", () => ShowFontPickerDialog(translationLanguage));
-        var translationActions = Row(typography);
-        Button(translationActions, "为译文导入字体", () => ChooseFontFile(translationLanguage));
-        var resetTranslation = Button(translationActions, "恢复默认", () => runtime.RemoveLanguageFont(translationLanguage), tone: ButtonTone.Ghost);
-
         Label(typography, "多语言字体配置", 15, title: true).AccessibilityHeading = true;
         var languageRows = Column();
         typography.AddView(languageRows, -1, -2);
@@ -1851,9 +1846,6 @@ public sealed class MainActivity : Activity
             defaultLanguage(LyricFontLanguages.Get(current.FontLanguage).Name);
             font(current.Font, current.FontLanguage, current.Weight);
             Enable(resetDefaultFont, current.Font.Length > 0);
-            translationFont(AndroidOverlayFonts.EffectiveFontId(current, translationLanguage), translationLanguage, current.Weight);
-            Enable(resetTranslation, current.FontLanguage == translationLanguage
-                ? current.Font.Length > 0 : current.LanguageFonts.Fonts.ContainsKey(translationLanguage));
 
             string[] tags = current.LanguageFonts.Languages.ToArray();
             if (!languageButtons.Keys.SequenceEqual(tags))
@@ -1991,12 +1983,12 @@ public sealed class MainActivity : Activity
                 {
                     bool selected = read(Current()) == color;
                     swatch.Selected = selected;
-                    var sample = theme.Shape(Color.ParseColor(color), 7, theme.QuietBorder, Dp(1));
+                    var sample = theme.Shape(Color.ParseColor(color), theme.SwatchCorner, theme.QuietBorder, Dp(1));
                     Drawable fill = sample;
                     if (selected)
                     {
                         var ring = new LayerDrawable([
-                            theme.Shape(theme.SubtleSurface, 10, theme.Accent, Dp(1)), sample]);
+                            theme.Shape(theme.SubtleSurface, theme.SwatchRingCorner, theme.Accent, Dp(1)), sample]);
                         ring.SetLayerInset(1, Dp(3), Dp(3), Dp(3), Dp(3));
                         fill = ring;
                     }
@@ -2187,6 +2179,11 @@ public sealed class MainActivity : Activity
         var progressText = PickerLabel(panel, "", 12, muted: true);
         using var builder = new AlertDialog.Builder(this);
         var dialog = fontPickerDialog = builder.SetView(panel)!.Create()!;
+        Button(panel, "导入本地字体", () =>
+        {
+            dialog.Dismiss();
+            ChooseFontFile(language.Tag);
+        }, tone: ButtonTone.Tonal, trackTheme: false);
         var lifetime = new CancellationTokenSource();
         var token = lifetime.Token;
         var downloadButtons = new List<Button>();
@@ -2691,7 +2688,7 @@ public sealed class MainActivity : Activity
 
     private void ConfigureLogScroll(ScrollView view, bool trackTheme = false)
     {
-        void ApplyBackground() => view.Background = theme.Shape(theme.SubtleSurface, 12, theme.QuietBorder, Dp(1));
+        void ApplyBackground() => view.Background = theme.Shape(theme.SubtleSurface, theme.InputCorner, theme.QuietBorder, Dp(1));
         if (trackTheme) Style(ApplyBackground);
         else ApplyBackground();
         view.ClipToOutline = true;

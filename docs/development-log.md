@@ -2,6 +2,21 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-07 · Android v1.3.16 (17)：多语言字体归并管理与全主题方/圆角造型统一
+
+- **移除专用中文译文字体行（`MainActivity.cs`、`AndroidImmersiveLyricsView.cs`）**：
+  - 删除外观编辑器的「中文译文字体（简体中文）」与「为译文导入字体」专属行，统一通过「多语言字体配置」管理简体中文/繁体中文及其他语种；在各语种字体选择器底部新增「导入本地字体」按钮以支持直接本地导入（`.ttf`/`.otf`/`.ttc`/`.zip`）。
+  - 修正 `AndroidImmersiveLyricsView` 译文字体读取为 `EffectiveFontId(appearance, translatedLanguage)`，使繁体显示状态下优先遵循 `zh-Hant` 配置并回退至 `zh-Hans`。
+- **全主题方/圆角几何统一（`AndroidThemeRenderer.cs`、`MainActivity.cs`、`AndroidImmersiveLyricsView.cs`）**：
+  - 在 `AndroidThemeRenderer` 新增 `MediaCorner`、`ImmersiveArtCorner`、`TrackCorner`、`SeekThumbCorner`、`SwitchThumbCorner`、`SwatchCorner`、`SwatchRingCorner`、`SmallDotCorner`、`DockCorner` 与 `DockTabCorner` 等主题派生圆角属性，替换全应用硬编码圆角/圆形值。
+  - 修复「纸间」（0dp）、「构成」（2dp）、「夜航」（4dp）等主题下的 `Switch` 滑块、进度/滑条轨道与摇杆、颜色色块与选中环、专辑封面容器、底部 Dock 与选中胶囊、主题卡片预览色点及日志滚动容器圆角风格不统一的问题，同时保持 `liquid`/`frost`/`material` 圆角观感不变。
+- **版本与验证结果**：
+  - Android 版本号升至 `1.3.16`（`versionCode=17`）。
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528** + Infrastructure **1,080/1,080** = **1,608 项全部通过**（0 失败/跳过）。
+  - Android `android-x64` Release 在 `emulator-5554`（API 37）实测与截图核验：「纸间」主题下的封面区、进度与设置滑条、开关、`ColorPicker` 色块与选中环、底部 Dock 与选中标签页、字体选择器弹窗及「导入本地字体」按钮均呈利落方角，且「中文译文字体（简体中文）」已移除；切回「雾白」后圆角控件均保持正常；`logcat` 零 `LumaLyrics` 异常。
+  - Android `android-arm64` Release 清理重编（0 警告、0 错误），产出 `artifacts/LumaLyrics-android-arm64-v1.3.16-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`（**30.96 MiB / 32,460,477 字节**）；经 `aapt2`、`apksigner` 及 ZIP/ELF 校验确认 `versionName='1.3.16'`、`versionCode='17'`、证书 SHA-256 与 `v1.3.15` 一致、含 **104 个** `.ttf` 资产及 11 个 `arm64-v8a` 原生库，`lib/arm64-v8a/libxamarin-app.so`（1,059,296 B）导出 **23 个** `Java_com_lumalyrics_android_*` JNI 符号。
+- **待确认范围**：真机装包复测「构成」「夜航」等全部 6 套主题、系统文档选择器本地批量字体导入以及真机端播放/通知栏深色显示效果。
+
 ## 2026-12-07 · Android v1.3.15 (16)：深色模式通知/主题适配与对标桌面端字体库扩充
 
 - **深色模式适配修复（`Resources/`、`LyricsOverlayService.cs`、`MainActivity.cs`、`AndroidManifest.xml`）**：

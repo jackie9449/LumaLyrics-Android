@@ -31,6 +31,16 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
     public float InputCorner => Corner >= 20 ? 12 : Corner;
     public float ButtonRadius => InputCorner;
+    public float MediaCorner => Corner >= 20 ? 14 : Corner;
+    public float ImmersiveArtCorner => Corner >= 20 ? 22 : Corner;
+    public float TrackCorner => Corner == 0 ? 0 : Corner >= 20 ? 5 : Math.Min(Corner, 2);
+    public float SeekThumbCorner => Corner >= 20 ? 9 : Math.Min(Corner, 3);
+    public float SwitchThumbCorner => Corner >= 20 ? 10 : Math.Max(0, Math.Min(ButtonRadius, 10) - (ButtonRadius >= 2 ? 1 : 0));
+    public float SwatchCorner => Corner >= 20 ? 7 : Corner;
+    public float SwatchRingCorner => Corner >= 20 ? 10 : Corner == 0 ? 0 : Corner + 1;
+    public float SmallDotCorner => Corner == 0 ? 0 : Corner == 2 ? 1 : Corner < 20 ? 2 : 8;
+    public float DockCorner => Corner >= 20 ? 32 : Corner;
+    public float DockTabCorner => Corner >= 20 ? 26 : Math.Max(0, Corner - 1);
     public int CardElevation(bool raised) => Theme.IsDark || Theme.Id is "paper" or "bauhaus" ? 0 : Dp(raised ? 4 : 2);
     public int Dp(float value) => (int)Math.Round(value * context.Resources!.DisplayMetrics!.Density);
 
@@ -73,7 +83,7 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
     public GradientDrawable DialogSurface() => Shape(palette.Panel, Corner, QuietBorder, Dp(1));
 
-    public GradientDrawable PreviewBackdrop(Color fill) => Shape(fill, 14, QuietBorder, Dp(1));
+    public GradientDrawable PreviewBackdrop(Color fill) => Shape(fill, MediaCorner, QuietBorder, Dp(1));
 
     public GradientDrawable Shape(Color fill, float radius, Color? border = null, int stroke = 0)
     {
@@ -156,9 +166,9 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
     public Drawable ProgressTrack()
     {
-        var fill = new ClipDrawable(Shape(Accent, 5), GravityFlags.Start, ClipDrawableOrientation.Horizontal);
-        var secondary = new ClipDrawable(Shape(SubtleSurface, 5), GravityFlags.Start, ClipDrawableOrientation.Horizontal);
-        var track = new LayerDrawable([Shape(SubtleSurface, 5), secondary, fill]);
+        var fill = new ClipDrawable(Shape(Accent, TrackCorner), GravityFlags.Start, ClipDrawableOrientation.Horizontal);
+        var secondary = new ClipDrawable(Shape(SubtleSurface, TrackCorner), GravityFlags.Start, ClipDrawableOrientation.Horizontal);
+        var track = new LayerDrawable([Shape(SubtleSurface, TrackCorner), secondary, fill]);
         track.SetId(0, global::Android.Resource.Id.Background);
         track.SetId(1, global::Android.Resource.Id.SecondaryProgress);
         track.SetId(2, global::Android.Resource.Id.Progress);
@@ -172,7 +182,7 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
     public Drawable SeekThumb()
     {
-        var thumb = Shape(Accent, 9, AccentText, Dp(1));
+        var thumb = Shape(Accent, SeekThumbCorner, AccentText, Dp(1));
         thumb.SetSize(Dp(18), Dp(18));
         return thumb;
     }
@@ -211,7 +221,7 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
         Drawable Thumb(Color fill, Color? border = null)
         {
-            var dot = Shape(fill, 10, border, Dp(1));
+            var dot = Shape(fill, SwitchThumbCorner, border, Dp(1));
             dot.SetSize(Dp(20), Dp(20));
             var layer = new LayerDrawable([dot]);
             layer.SetLayerInset(0, inset, inset, inset, inset);
@@ -264,13 +274,13 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
         var top = Mix(palette.Raised, Color.White, dark ? .06f : .22f);
         var surface = new GradientDrawable(GradientDrawable.Orientation.TopBottom,
             [WithAlpha(top, alpha).ToArgb(), WithAlpha(palette.Panel, alpha).ToArgb()]);
-        surface.SetCornerRadius(Dp(32));
+        surface.SetCornerRadius(Dp(DockCorner));
         surface.SetStroke(Dp(1), WithAlpha(palette.Border, .58f));
 
         var sheen = new GradientDrawable(GradientDrawable.Orientation.TopBottom,
             [WithAlpha(Color.White, dark ? .09f : .20f).ToArgb(), Color.Transparent.ToArgb(), Color.Transparent.ToArgb()]);
         int inset = Dp(1);
-        sheen.SetCornerRadius(Dp(32) - inset);
+        sheen.SetCornerRadius(Math.Max(0, Dp(DockCorner) - inset));
         sheen.SetStroke(inset, WithAlpha(Color.White, dark ? .13f : .43f));
         var layers = new LayerDrawable([surface, sheen]);
         layers.SetLayerInset(1, inset, inset, inset, inset);
@@ -279,8 +289,8 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
     public Drawable DockTabBackground(bool selected)
     {
-        var content = selected ? Shape(WithAlpha(palette.Soft, Theme.IsDark ? .88f : .96f), 26) : null;
-        return new RippleDrawable(ColorStateList.ValueOf(WithAlpha(Text, .12f)), content, Shape(Color.White, 26));
+        var content = selected ? Shape(WithAlpha(palette.Soft, Theme.IsDark ? .88f : .96f), DockTabCorner) : null;
+        return new RippleDrawable(ColorStateList.ValueOf(WithAlpha(Text, .12f)), content, Shape(Color.White, DockTabCorner));
     }
 
     public Color DockTabForeground(bool selected) => selected ? Accent : Muted;

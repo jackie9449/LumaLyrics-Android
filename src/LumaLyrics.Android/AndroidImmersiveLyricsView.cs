@@ -285,7 +285,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         column.SetGravity(GravityFlags.Top);
         string originalFallback = frame.PrimaryLanguage;
         string translatedLanguage = script == "traditional" ? "zh-Hant" : "zh-Hans";
-        var translatedFont = AndroidOverlayFonts.ResolveTypeface(AndroidOverlayFonts.EffectiveFontId(appearance, "zh-Hans"),
+        var translatedFont = AndroidOverlayFonts.ResolveTypeface(AndroidOverlayFonts.EffectiveFontId(appearance, translatedLanguage),
             appearance.Weight, runtime.DataRoot);
         foreach (var line in frame.Lines)
         {
@@ -533,7 +533,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         if (rows.Count == 0 && lyricsColumn?.GetChildAt(0) is TextView status) status.SetTextColor(theme.Muted);
         if (artFrame is not null)
         {
-            artFrame.Background = theme.Shape(theme.DetailSurface, 22, theme.QuietBorder, Dp(1));
+            artFrame.Background = theme.Shape(theme.DetailSurface, theme.ImmersiveArtCorner, theme.QuietBorder, Dp(1));
             artPlaceholder?.SetTextColor(theme.Accent);
         }
         hudProgress.ProgressDrawable = theme.ProgressTrack();
