@@ -52,7 +52,7 @@ public sealed class MainActivity : Activity
     private bool resumed, renderedLandscape;
     private bool immersiveMode, immersiveForcedLandscape, immersiveManualDismissedLandscape;
     private AndroidImmersiveLyricsView? immersiveView;
-    private ImmersiveBackCallback? immersiveBackCallback;
+    private Java.Lang.Object? immersiveBackCallback;
     private int? savedSystemBarsBehavior;
     private string desktopPath = "", batchPath = "";
     private string? pendingFontLanguage;
@@ -347,15 +347,29 @@ public sealed class MainActivity : Activity
 
     private void RegisterImmersiveBack()
     {
-        if (!OperatingSystem.IsAndroidVersionAtLeast(33) || immersiveBackCallback is not null ||
-            OnBackInvokedDispatcher is not { } dispatcher) return;
-        immersiveBackCallback = new(() => ExitImmersiveMode(manual: true));
-        dispatcher.RegisterOnBackInvokedCallback(global::Android.Window.IOnBackInvokedDispatcher.PriorityDefault, immersiveBackCallback);
+        if (OperatingSystem.IsAndroidVersionAtLeast(33)) RegisterImmersiveBackCore();
     }
 
     private void UnregisterImmersiveBack()
     {
-        if (!OperatingSystem.IsAndroidVersionAtLeast(33) || immersiveBackCallback is not { } callback) return;
+        if (OperatingSystem.IsAndroidVersionAtLeast(33)) UnregisterImmersiveBackCore();
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    [System.Runtime.Versioning.SupportedOSPlatform("android33.0")]
+    private void RegisterImmersiveBackCore()
+    {
+        if (immersiveBackCallback is not null || OnBackInvokedDispatcher is not { } dispatcher) return;
+        var callback = new ImmersiveBackCallback(() => ExitImmersiveMode(manual: true));
+        dispatcher.RegisterOnBackInvokedCallback(global::Android.Window.IOnBackInvokedDispatcher.PriorityDefault, callback);
+        immersiveBackCallback = callback;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    [System.Runtime.Versioning.SupportedOSPlatform("android33.0")]
+    private void UnregisterImmersiveBackCore()
+    {
+        if (immersiveBackCallback is not global::Android.Window.IOnBackInvokedCallback callback) return;
         OnBackInvokedDispatcher?.UnregisterOnBackInvokedCallback(callback);
         immersiveBackCallback = null;
     }

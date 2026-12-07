@@ -2,6 +2,19 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-07 · Android v1.3.14 (15)：修复增量 Release 构建丢失 JNI Marshal 符号导致的真机闪退
+
+- **根因定位**：对比 `v1.3.12` 与 `v1.3.13` ARM64 Release 安装包确认，`v1.3.13` 因 `obj/Release` 增量构建导致 `lib/arm64-v8a/libxamarin-app.so`（747,600 B）缺失全部 `Java_com_lumalyrics_android_*` JNI 导出符号（0 个，正常应为 23 个），真机启动调用 `MainActivity.n_onCreate` 即抛出 `UnsatisfiedLinkError`。
+- **修复与加固（`scripts/build-android.ps1`、`MainActivity.cs`、`LumaLyrics.Android.csproj`）**：
+  - `build-android.ps1` 在 `Configuration=Release` 时自动清理 `src/LumaLyrics.Android/obj/Release` 并以 `--no-incremental` 强制全量生成；构建后自动校验 `lib/*/libxamarin-app.so` 必须导出 `Java_com_lumalyrics_android_MainActivity_n_1onCreate` 与 `Java_com_lumalyrics_android_LyricsOverlayService_n_1onCreate`。
+  - `MainActivity.cs` 将 API 33 `IOnBackInvokedCallback` 引用隔离到 `MethodImplOptions.NoInlining` 的 `RegisterImmersiveBackCore()` / `UnregisterImmersiveBackCore()`，防止 Android 10–12（API 29–32）提前加载新系统接口类型。
+  - 版本号升至 `1.3.14`（`versionCode=15`），保持原有签名以便直接覆盖安装。
+- **验证结果**：
+  - Windows 全量单测执行 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`，Core **528/528** + Infrastructure **1,077/1,077** = **1,605 项通过**（0 失败/跳过）。
+  - Android `android-x64` Release 清理重编（0 警告/0 错误）并在 `emulator-5554` 实测冷启动 `MainActivity` 与 `LyricsOverlayService` 均存活（`PID 30405`），`logcat` 零异常、零崩溃。
+  - Android `android-arm64` Release 清理重编（0 警告/0 错误），输出 `artifacts/LumaLyrics-android-arm64-v1.3.14-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`（**26.98 MiB / 28,286,073 字节**）；经 `aapt2`、`apksigner` 及 ELF 符号扫描确认 `versionName='1.3.14'`、`versionCode='15'`、v3 签名一致、`lib/arm64-v8a/libxamarin-app.so`（1,059,296 B）导出 **23 个** `Java_com_lumalyrics_android_*` JNI 符号（含 `MainActivity_n_1onCreate` 与 `LyricsOverlayService_n_1onCreate`）、49 个 `.ttf` 与 11 个 `arm64-v8a` 原生库。
+- **待确认范围**：ARM64 真机覆盖安装并冷启动、真机网络下载 21 款扩展字体包与真实媒体播放联动。
+
 ## 2026-12-07 · Android v1.3.13 (14)：通知栏快捷操作中枢、字体真字体预览、全语种 10+ 字体扩展与横屏沉浸歌词显示器
 
 - **常驻通知栏快捷操作中枢（`LyricsOverlayService`、`notification_overlay_compact.xml`、`notification_overlay_expanded.xml`）**：
