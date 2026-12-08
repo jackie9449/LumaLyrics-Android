@@ -15,6 +15,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
     private bool backdropBlurActive, drawSurfaceOnSelf = true;
     private Java.Lang.Runnable? surfaceUpdate;
     private bool surfaceUpdateQueued;
+    private Drawable? hostedSurface;
     public Action<Drawable>? SurfaceUpdated { get; set; }
     private const int TypefaceCacheLimit = 32;
     private readonly Dictionary<(string FontId, string Weight, string Root, string LanguageTag), Typeface> typefaces = new();
@@ -167,6 +168,9 @@ internal sealed class AndroidOverlayCard : LinearLayout
             return;
         }
 
+        // The host window derives its clip/blur corner radius from the surface outline before the next draw pass,
+        // so the radius must already match the new size (otherwise corners stay square for a frame).
+        SyncHostedSurfaceBounds(w, h);
         if (surfaceUpdateQueued) return;
         surfaceUpdate ??= new Java.Lang.Runnable(() =>
         {
@@ -204,9 +208,20 @@ internal sealed class AndroidOverlayCard : LinearLayout
         else
         {
             Background = null;
+            hostedSurface = surface;
+            SyncHostedSurfaceBounds(Width, Height);
             SurfaceUpdated?.Invoke(surface);
         }
         InvalidateOutline();
+    }
+
+    private void SyncHostedSurfaceBounds(int w, int h)
+    {
+        if (hostedSurface is null || w <= 0 || h <= 0) return;
+        var bounds = hostedSurface.Bounds;
+        if (bounds.Left != 0 || bounds.Top != 0 || bounds.Right != w || bounds.Bottom != h)
+            hostedSurface.SetBounds(0, 0, w, h);
+            RootView?.InvalidateOutline();
     }
 
     private sealed class RoundedOutline(AndroidOverlayCard card) : ViewOutlineProvider

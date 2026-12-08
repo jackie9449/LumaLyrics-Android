@@ -2,6 +2,10 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-08 · Android v1.3.22 (versionCode 23)：修复大圆角液态玻璃悬浮歌词方角溢出
+
+- **AndroidOverlayCard.cs**：API 31+ 悬浮窗的系统窗口会在每次绘制前，用窗口背景 Drawable 的 outline 刷新裁剪与背景模糊圆角。此前新建的玻璃 Drawable 在首次绘制前 Bounds 为空，歌词行数或高度变化时 Bounds 也滞后一帧，圆角按空 outline 或旧尺寸取值，大圆角比例下模糊与玻璃出现方角。现在卡片在 ApplySurface 和 OnSizeChanged 中同步写入宿主 Drawable 的 Bounds，并刷新窗口 outline。
+- **验证**：uild-android.ps1 -Configuration Release -Rid android-arm64 结果见提交说明。**未能复现**：本机 Moment_API_37 的 system-images/android-37.0/google_apis/x86_64/ 缺少 kernel-ranchu（目录仅剩 .installer，SDK 下有未完成的 x86_64-37.0_r08.zip.asdownload），模拟器无法启动，也无已连接真机。上述原因依据 AOSP DecorView.updateBackgroundBlurCorners 源码与本项目代码推断，修复效果待模拟器或真机确认。
 ## 2026-12-08 · Android v1.3.21 (versionCode 22)：精修液态玻璃、背景模糊与多语言字体
 
 - **悬浮歌词与预览（`AndroidLiquidGlass.cs`、`AndroidOverlayCard.cs`、`AndroidThemeRenderer.cs`）**：减轻液态玻璃底色，强化边缘与镜面高光。预览采用桌面背景实时折射，使用解析式 AGSL 梯度、复用着色器，并将背景采集间隔提高到 48 ms。
