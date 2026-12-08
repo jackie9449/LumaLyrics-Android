@@ -109,7 +109,8 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
         : Shape(raised ? palette.Raised : palette.Panel, Corner,
             WithAlpha(palette.Border, Theme.IsDark || Theme.Id is "paper" or "bauhaus" ? .56f : .31f), Dp(1));
 
-    public Drawable DialogSurface() => IsLiquid ? Glass(LiquidGlassVariant.Dialog, Corner, palette.Panel) :
+    public Drawable DialogSurface(bool backdropActive = false) =>
+        IsLiquid ? Glass(LiquidGlassVariant.Dialog, Corner, palette.Panel, backdropActive) :
         Shape(palette.Panel, Corner, QuietBorder, Dp(1));
 
     private float Density => context.Resources!.DisplayMetrics!.Density;
@@ -122,6 +123,83 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
         Ripple(Glass(variant, radius, tint, focused: focused), Text, Shape(Color.White, radius));
 
     public GradientDrawable PreviewBackdrop(Color fill) => Shape(fill, MediaCorner, QuietBorder, Dp(1));
+
+    public Drawable PreviewBackdrop(int desktopIndex, string fallbackHex)
+    {
+        var fill = Color.ParseColor(fallbackHex);
+        return desktopIndex switch
+        {
+            1 => new DesktopPreviewDrawable(fill, Color.Rgb(161, 186, 209), Color.White, Color.Rgb(39, 65, 95)),
+            2 => new DesktopPreviewDrawable(fill, Color.Rgb(84, 44, 106), Color.Rgb(255, 173, 101), Color.Rgb(241, 245, 255)),
+            _ => new DesktopPreviewDrawable(fill, Color.Rgb(12, 18, 40), Color.Rgb(110, 152, 245), Color.Rgb(218, 231, 255))
+        };
+    }
+
+    private sealed class DesktopPreviewDrawable(Color start, Color end, Color light, Color contrast) : Drawable
+    {
+        private readonly Paint paint = new(PaintFlags.AntiAlias);
+        private readonly LinearGradient gradient = new(0, 0, 1, 1, start, end, Shader.TileMode.Clamp!);
+        private readonly RadialGradient leftGlow = Glow(.23f, .30f, .56f, light, .65f);
+        private readonly RadialGradient rightGlow = Glow(.87f, .68f, .46f, contrast, .30f);
+        private int opacity = 255;
+
+        public override void Draw(Canvas canvas)
+        {
+            if (Bounds.IsEmpty) return;
+            int saved = canvas.Save();
+            canvas.Translate(Bounds.Left, Bounds.Top);
+            canvas.Scale(Bounds.Width(), Bounds.Height());
+            DrawGradient(gradient);
+            DrawGradient(leftGlow);
+            DrawGradient(rightGlow);
+            paint.SetShader(null);
+            DrawCard(.06f, .24f, .32f, .78f);
+            DrawCard(.62f, .16f, .94f, .66f);
+            canvas.RestoreToCount(saved);
+
+            void DrawGradient(Shader shader)
+            {
+                paint.SetShader(shader);
+                paint.Alpha = opacity;
+                canvas.DrawRect(0, 0, 1, 1, paint);
+            }
+
+            void DrawCard(float x, float y, float right, float bottom)
+            {
+                paint.Color = WithAlpha(contrast, .22f * opacity / 255f);
+                canvas.DrawRoundRect(x, y, right, bottom, .027f, .08f, paint);
+                paint.Color = WithAlpha(contrast, .83f * opacity / 255f);
+                canvas.DrawRoundRect(x + .028f, y + .12f, right - .04f, y + .158f, .009f, .02f, paint);
+                paint.Color = WithAlpha(contrast, .48f * opacity / 255f);
+                canvas.DrawRoundRect(x + .028f, y + .24f, right - .09f, y + .27f, .009f, .015f, paint);
+                canvas.DrawRoundRect(x + .028f, y + .33f, right - .13f, y + .36f, .009f, .015f, paint);
+            }
+        }
+
+        private static RadialGradient Glow(float x, float y, float radius, Color color, float alpha) =>
+            new(x, y, radius, WithAlpha(color, alpha), WithAlpha(color, 0), Shader.TileMode.Clamp!);
+
+        public override void SetAlpha(int alpha)
+        {
+            opacity = alpha;
+            InvalidateSelf();
+        }
+
+        public override void SetColorFilter(ColorFilter? colorFilter) => paint.SetColorFilter(colorFilter);
+        public override int Opacity => (int)Format.Translucent;
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+            {
+                paint.Dispose();
+                gradient.Dispose();
+                leftGlow.Dispose();
+                rightGlow.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
 
     public GradientDrawable Shape(Color fill, float radius, Color? border = null, int stroke = 0)
     {
@@ -395,7 +473,7 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
     public Color DockTabForeground(bool selected) => selected ? Accent : Muted;
 
     public Drawable DockBackdropScrim() => new GradientDrawable(GradientDrawable.Orientation.TopBottom,
-        [Color.Transparent.ToArgb(), WithAlpha(palette.End, IsLiquid ? .18f : .84f).ToArgb()]);
+        [Color.Transparent.ToArgb(), WithAlpha(palette.End, IsLiquid ? .08f : .84f).ToArgb()]);
 
     public Drawable DockIcon(int index, Color color, bool selected) => new DockGlyph(index, color, selected ? 2f : 1.7f, Dp(20));
 

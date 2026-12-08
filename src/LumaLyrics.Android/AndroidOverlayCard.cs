@@ -12,10 +12,15 @@ internal sealed class AndroidOverlayCard : LinearLayout
     private readonly TextView primary, translation, next;
     private OverlayAppearance appearance = OverlayThemes.All[0].Appearance;
     private float windowAlpha = 1;
+    private bool backdropBlurActive, drawSurfaceOnSelf = true;
+    private Java.Lang.Runnable? surfaceUpdate;
+    private bool surfaceUpdateQueued;
+    public Action<Drawable>? SurfaceUpdated { get; set; }
     private const int TypefaceCacheLimit = 32;
     private readonly Dictionary<(string FontId, string Weight, string Root, string LanguageTag), Typeface> typefaces = new();
     private readonly Dictionary<TextView, string> renderedLines = new();
     private string dataRoot = "", chineseScript = "original";
+    private string? originalLanguage;
 
     public AndroidOverlayCard(Context context) : base(context)
     {
@@ -44,10 +49,12 @@ internal sealed class AndroidOverlayCard : LinearLayout
         return line;
     }
 
-    public void Apply(OverlayAppearance appearance, string dataRoot, float windowAlpha = 1, string chineseScript = "original")
+    public void Apply(OverlayAppearance appearance, string dataRoot, float windowAlpha = 1,
+        string chineseScript = "original", bool backdropBlurActive = false, bool drawSurfaceOnSelf = true)
     {
         if (this.appearance == appearance && this.dataRoot == dataRoot &&
-            this.windowAlpha == windowAlpha && this.chineseScript == chineseScript) return;
+            this.windowAlpha == windowAlpha && this.chineseScript == chineseScript &&
+            this.backdropBlurActive == backdropBlurActive && this.drawSurfaceOnSelf == drawSurfaceOnSelf) return;
         if (this.appearance.Font != appearance.Font || this.appearance.Weight != appearance.Weight ||
             this.appearance.FontLanguage != appearance.FontLanguage || this.appearance.LanguageFonts != appearance.LanguageFonts ||
             this.dataRoot != dataRoot || this.chineseScript != chineseScript) renderedLines.Clear();
@@ -55,8 +62,11 @@ internal sealed class AndroidOverlayCard : LinearLayout
         this.dataRoot = dataRoot;
         this.chineseScript = chineseScript;
         this.windowAlpha = windowAlpha;
+        this.backdropBlurActive = backdropBlurActive;
+        this.drawSurfaceOnSelf = drawSurfaceOnSelf;
         int padding = Dp((float)appearance.Padding);
-        SetPadding(padding, padding, padding, padding);
+        if (PaddingLeft != padding || PaddingTop != padding || PaddingRight != padding || PaddingBottom != padding)
+            SetPadding(padding, padding, padding, padding);
         float size = Math.Clamp((float)appearance.FontSize, 12, 48);
         Style(primary, size, appearance.Color, 1f);
         float nextScale = (float)appearance.NextScale;
@@ -74,16 +84,25 @@ internal sealed class AndroidOverlayCard : LinearLayout
             };
             view.SetTextColor(WithOpacity(Color.ParseColor(color), alpha));
             var parameters = (LayoutParams)view.LayoutParameters!;
-            parameters.TopMargin = view == primary ? 0 : Dp((float)appearance.LineGap);
-            view.LayoutParameters = parameters;
+            int expectedTopMargin = view == primary ? 0 : Dp((float)appearance.LineGap);
+            if (parameters.TopMargin != expectedTopMargin)
+            {
+                parameters.TopMargin = expectedTopMargin;
+                view.LayoutParameters = parameters;
+            }
             float strength = appearance.Shadow ? (float)appearance.ShadowStrength : 0;
             view.SetShadowLayer(Dp(4) * strength, 0, Dp(2) * strength, WithOpacity(Color.Black, strength));
         }
     }
 
-    public void ShowLines(string original, string translated, string following)
+    public void ShowLines(string original, string translated, string following, string? originalLanguage = null)
     {
-        bool primaryChanged = SetLine(primary, original);
+        if (this.originalLanguage != originalLanguage)
+        {
+            this.originalLanguage = originalLanguage;
+            renderedLines.Remove(primary);
+        }
+        bool primaryChanged = SetLine(primary, original, originalLanguage);
         bool translationChanged = SetLine(translation, translated);
         string nextText = appearance.TwoLines ? following : "";
         bool nextChanged = SetLine(next, nextText);
@@ -101,7 +120,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
         if (nextChanged && nextText.Length != 0) AndroidMotion.AnimateLyricTextIn(next, 4, .25f, duration);
     }
 
-    private bool SetLine(TextView view, string text)
+    private bool SetLine(TextView view, string text, string? originalLanguage = null)
     {
         if (renderedLines.TryGetValue(view, out var previous) && previous == text) return false;
         renderedLines[view] = text;
@@ -110,7 +129,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
         {
             string language = view == translation
                 ? AndroidOverlayFonts.DetectChineseLanguage(text, appearance.FontLanguage, chineseScript)
-                : AndroidOverlayFonts.DetectLanguage(text, appearance.FontLanguage);
+                : originalLanguage ?? AndroidOverlayFonts.DetectLanguage(text, appearance.FontLanguage);
             if (view != translation && language is ("zh-Hans" or "zh-Hant") && chineseScript != "original")
                 language = AndroidOverlayFonts.DetectChineseLanguage(text, appearance.FontLanguage, chineseScript);
 
@@ -138,11 +157,34 @@ internal sealed class AndroidOverlayCard : LinearLayout
     protected override void OnSizeChanged(int w, int h, int oldw, int oldh)
     {
         base.OnSizeChanged(w, h, oldw, oldh);
-        ApplySurface();
+        if (drawSurfaceOnSelf)
+        {
+            if (Background is GradientDrawable gradient)
+            {
+                gradient.SetCornerRadius((float)appearance.ResolveCornerRadius(w, h));
+                Invalidate();
+            }
+            return;
+        }
+
+        if (surfaceUpdateQueued) return;
+        surfaceUpdate ??= new Java.Lang.Runnable(() =>
+        {
+            surfaceUpdateQueued = false;
+            if (!drawSurfaceOnSelf) ApplySurface();
+        });
+        surfaceUpdateQueued = Post(surfaceUpdate);
     }
 
     protected override void OnDetachedFromWindow()
     {
+        if (surfaceUpdate is { } callback)
+        {
+            RemoveCallbacks(callback);
+            callback.Dispose();
+            surfaceUpdate = null;
+        }
+        surfaceUpdateQueued = false;
         ResetTransition();
         base.OnDetachedFromWindow();
     }
@@ -154,9 +196,16 @@ internal sealed class AndroidOverlayCard : LinearLayout
         AndroidMotion.Reset(next);
     }
 
-    private void ApplySurface()
+    internal void ApplySurface()
     {
-        Background = Surface(appearance, Width, Height, Dp(1), Resources!.DisplayMetrics!.Density, windowAlpha);
+        var surface = Surface(appearance, Width, Height, Dp(1), Resources!.DisplayMetrics!.Density,
+            windowAlpha, backdropBlurActive);
+        if (drawSurfaceOnSelf) Background = surface;
+        else
+        {
+            Background = null;
+            SurfaceUpdated?.Invoke(surface);
+        }
         InvalidateOutline();
     }
 
@@ -170,14 +219,15 @@ internal sealed class AndroidOverlayCard : LinearLayout
         }
     }
 
-    internal static Drawable Surface(OverlayAppearance appearance, int width, int height, int stroke, float density, float windowAlpha = 1)
+    internal static Drawable Surface(OverlayAppearance appearance, int width, int height, int stroke, float density,
+        float windowAlpha = 1, bool backdropBlurActive = false)
     {
         float effect = (float)appearance.BackgroundEffectOpacity();
         float opacity = Math.Clamp((float)appearance.Opacity / windowAlpha, 0, 1) * effect;
         var bottom = Color.ParseColor(appearance.Background);
         var accent = Color.ParseColor(appearance.Accent);
         if (appearance.Material == "liquid" && !appearance.Transparent && opacity > 0)
-            return new LiquidOverlayGlassDrawable(appearance, bottom, accent, density, opacity);
+            return new LiquidOverlayGlassDrawable(appearance, bottom, accent, density, opacity, backdropBlurActive);
         float light = .26f * (float)appearance.GlassIntensity;
         var top = Color.Rgb(
             (int)(bottom.R + (accent.R - bottom.R) * light),

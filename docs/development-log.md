@@ -2,6 +2,16 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-08 · Android v1.3.21 (versionCode 22)：精修液态玻璃、背景模糊与多语言字体
+
+- **悬浮歌词与预览（`AndroidLiquidGlass.cs`、`AndroidOverlayCard.cs`、`AndroidThemeRenderer.cs`）**：减轻液态玻璃底色，强化边缘与镜面高光。预览采用桌面背景实时折射，使用解析式 AGSL 梯度、复用着色器，并将背景采集间隔提高到 48 ms。
+- **悬浮窗、对话框与设置（`LyricsOverlayService.cs`、`MainActivity.cs`、`Resources/values/styles.xml`）**：API 31+ 悬浮窗由半透明圆角的 `LumaOverlayDialogTheme` 承载，使用卡片内有界背景模糊与 `NotTouchModal`，未启用 `BlurBehind`。液态玻璃对话框采用更宽的半透明圆角窗口。设置统一使用「多语言字体配置」，保留旧配置兼容性，并延迟构建「背景与布局」控件、将布局更新移出布局回调。
+- **版本与 Windows 验证（`LumaLyrics.Android.csproj`）**：
+  - Android 版本为 `1.3.21`（`versionCode=22`），同步更新 `README.md`。
+  - `LumaLyrics.slnx` Release 全量单测共 **1,608 项**（Core 528、Infrastructure 1,080），**1,608 通过、0 失败、0 跳过**。
+  - `android-x64` 和 `android-arm64` Release 构建均为 **0 警告、0 错误**，分别通过 `lib/x86_64/libxamarin-app.so` 和 `lib/arm64-v8a/libxamarin-app.so` 的 JNI marshal 符号校验。
+- **模拟器验收记录（本轮提供，`Moment_API_37`，API 37）**：设置「文字与排版」显示「多语言字体配置」，已移除「默认歌词语言」与「默认字体」。「添加语言字体」和「选择简体中文字体」对话框呈现宽幅圆角背景模糊。`TestMedia` 播放 `Coldplay - Yellow` 时，悬浮歌词显示浅色半透明卡片，模糊局限在卡片圆角范围内，卡片外画面清晰。进入与退出沉浸歌词时，日志依次记录 `Overlay attached`、`Overlay detached`、`Overlay attached`。本次打包未重跑模拟器验收，已有观测不覆盖冷启动 JIT 时序或 ANR 回归。
+
 ## 2026-12-07 · 复核 Android API 37 模拟器启动
 
 - 指定 SDK 目录的 `system-images/android-37.0/google_apis/x86_64/kernel-ranchu` 当前存在（23,749,632 字节），`Moment_API_37` 指向该镜像。Android Emulator 37.2.13 的启动日志确认 QEMU 使用了这份内核。

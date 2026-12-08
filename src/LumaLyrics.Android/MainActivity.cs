@@ -1,4 +1,6 @@
 ﻿using Android.Animation;
+using System.Runtime.CompilerServices;
+using System.Runtime.Versioning;
 using Android.App;
 using Android.Content;
 using Android.Content.PM;
@@ -62,6 +64,7 @@ public sealed class MainActivity : Activity
     private int? savedSystemBarsBehavior;
     private string desktopPath = "", batchPath = "";
     private string? pendingFontLanguage;
+    private Action<string>? pendingFontPreview;
 
     private bool IsLandscape => Resources!.Configuration!.Orientation == global::Android.Content.Res.Orientation.Landscape ||
         Resources.DisplayMetrics!.WidthPixels > Resources.DisplayMetrics.HeightPixels;
@@ -403,6 +406,30 @@ public sealed class MainActivity : Activity
         logViewerDialog?.Dismiss();
     }
 
+    private Action DeferLayoutUpdate(View view, Action update)
+    {
+        Java.Lang.Runnable? callback = null;
+        bool queued = false;
+        pageMotionCleanup.Add(() =>
+        {
+            if (callback is null) return;
+            view.RemoveCallbacks(callback);
+            callback.Dispose();
+            callback = null;
+            queued = false;
+        });
+        return () =>
+        {
+            if (queued) return;
+            callback ??= new Java.Lang.Runnable(() =>
+            {
+                queued = false;
+                update();
+            });
+            queued = view.Post(callback);
+        };
+    }
+
     private void CancelMotion()
     {
         if (body is not null) AndroidMotion.Reset(body);
@@ -536,22 +563,23 @@ public sealed class MainActivity : Activity
         pageMotionCleanup.Add(() => AndroidMotion.ResetPressScales(contentRoot));
 
         var lastInsets = (Left: 0, Top: 0, Right: 0, NavBottom: 0, ImeBottom: 0, Corner: 0);
+        var scheduleDockLayout = DeferLayoutUpdate(stage, ApplyLastInsets);
         if (OperatingSystem.IsAndroidVersionAtLeast(30))
         {
             stage.SetOnApplyWindowInsetsListener(new Insets((left, top, right, navBottom, imeBottom, corner) =>
             {
                 lastInsets = (left, top, right, navBottom, imeBottom, corner);
-                ApplyLastInsets();
+                scheduleDockLayout();
             }));
         }
         stage.LayoutChange += (_, args) =>
         {
-            if (args.Right - args.Left != args.OldRight - args.OldLeft) ApplyLastInsets();
+            if (args.Right - args.Left != args.OldRight - args.OldLeft) scheduleDockLayout();
         };
         if (dock is not null)
             dock.LayoutChange += (_, args) =>
             {
-                if (args.Bottom - args.Top != args.OldBottom - args.OldTop) ApplyLastInsets();
+                if (args.Bottom - args.Top != args.OldBottom - args.OldTop) scheduleDockLayout();
             };
 
         switch (page)
@@ -563,7 +591,7 @@ public sealed class MainActivity : Activity
         SetContentView(stage);
         theme.SetSystemBars(Window!);
         if (OperatingSystem.IsAndroidVersionAtLeast(30)) stage.RequestApplyInsets();
-        else stage.Post(ApplyLastInsets);
+        else scheduleDockLayout();
         refreshHeader?.Invoke();
         refresh?.Invoke();
         tick?.Invoke();
@@ -738,7 +766,18 @@ public sealed class MainActivity : Activity
 
         int? selectedX = null;
         ValueAnimator? stretching = null;
-        strip.LayoutChange += (_, _) =>
+        var scheduleIndicatorUpdate = DeferLayoutUpdate(strip, UpdateIndicator);
+        strip.LayoutChange += (_, _) => scheduleIndicatorUpdate();
+        pageMotionCleanup.Add(() =>
+        {
+            AndroidMotion.Cancel(ref stretching);
+            indicator.Animate()?.Cancel();
+            indicator.ScaleX = indicator.ScaleY = 1f;
+            if (selectedX is int x) indicator.TranslationX = x;
+        });
+        return dock;
+
+        void UpdateIndicator()
         {
             var active = items[selected];
             if (active.Width == 0 || active.Height == 0) return;
@@ -776,15 +815,7 @@ public sealed class MainActivity : Activity
             }
             else indicator.TranslationX = active.Left;
             selectedX = active.Left;
-        };
-        pageMotionCleanup.Add(() =>
-        {
-            AndroidMotion.Cancel(ref stretching);
-            indicator.Animate()?.Cancel();
-            indicator.ScaleX = indicator.ScaleY = 1f;
-            if (selectedX is int x) indicator.TranslationX = x;
-        });
-        return dock;
+        }
     }
 
     private void SelectPage(int index)
@@ -1496,7 +1527,7 @@ public sealed class MainActivity : Activity
         Show(candidateScroll, false);
         var dialogScroll = new ScrollView(this) { FillViewport = true };
         dialogScroll.AddView(content, -1, -2);
-        using var builder = new AlertDialog.Builder(this);
+        using var builder = CreateDialogBuilder();
         var dialog = manualLyricsDialog = builder.SetView(dialogScroll)!.Create()!;
         CancellationTokenSource? searchCts = null;
         bool dismissed = false, saving = false;
@@ -1670,7 +1701,7 @@ public sealed class MainActivity : Activity
         content.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
         Label(content, "清空日志", 18, title: true).AccessibilityHeading = true;
         Label(content, "确定清空所有本地应用日志和崩溃记录吗？", 14);
-        using var builder = new AlertDialog.Builder(this);
+        using var builder = CreateDialogBuilder();
         var dialog = clearLogsDialog = builder.SetView(content)!.Create()!;
         var actions = Row(content);
         Button(actions, "取消", dialog.Dismiss, trackTheme: false);
@@ -1707,7 +1738,7 @@ public sealed class MainActivity : Activity
 
         var outerScroll = new ScrollView(this) { FillViewport = true };
         outerScroll.AddView(content, -1, -2);
-        using var builder = new AlertDialog.Builder(this);
+        using var builder = CreateDialogBuilder();
         var dialog = logViewerDialog = builder.SetView(outerScroll)!.Create()!;
         CancellationTokenSource? load = null;
         IReadOnlyList<AppLogFileInfo> files = [];
@@ -1806,7 +1837,7 @@ public sealed class MainActivity : Activity
             var options = Column();
             pickerScroll.AddView(options, -1, -2);
             pickerContent.AddView(pickerScroll, -1, Math.Min(Dp(350), Resources!.DisplayMetrics!.HeightPixels / 2));
-            using var pickerBuilder = new AlertDialog.Builder(this);
+            using var pickerBuilder = CreateDialogBuilder();
             var picker = logFileDialog = pickerBuilder.SetView(pickerContent)!.Create()!;
             foreach (var item in files)
             {
@@ -2024,7 +2055,7 @@ public sealed class MainActivity : Activity
         var background = Column();
         var panels = Column();
         LayoutTransition? panelTransition = null;
-        bool panelsBound = false;
+        bool panelsBound = false, backgroundPanelBuilt = false;
         pageMotionCleanup.Add(() => panels.LayoutTransition = null);
         panels.ViewDetachedFromWindow += (_, _) =>
         {
@@ -2033,17 +2064,56 @@ public sealed class MainActivity : Activity
             panelTransition = null;
         };
         var updates = new List<Action>();
-        var previewBox = new FrameLayout(this);
-        previewBox.SetPadding(Dp(12), Dp(14), Dp(12), Dp(14));
+        string? previewLanguageTag = null;
+        var previewBox = new FrameLayout(this) { ClipToOutline = true, OutlineProvider = ViewOutlineProvider.Background };
         leftPane.AddView(previewBox, new LinearLayout.LayoutParams(-1, -2) { TopMargin = Dp(6), BottomMargin = Dp(6) });
+        var wallpaper = new View(this) { ImportantForAccessibility = ImportantForAccessibility.No };
+        LiquidBackdropHostLayout? previewHost = null;
+        LiquidGlassLensView? previewLens = null;
+        if (OperatingSystem.IsAndroidVersionAtLeast(31))
+        {
+            var host = previewHost = new LiquidBackdropHostLayout(this);
+            host.AddView(wallpaper, new FrameLayout.LayoutParams(-1, -1));
+            previewBox.AddView(host, new FrameLayout.LayoutParams(-1, -1));
+            pageMotionCleanup.Add(() => host.CaptureEnabled = false);
+        }
+        else previewBox.AddView(wallpaper, new FrameLayout.LayoutParams(-1, -1));
+
+        var previewPanel = new FrameLayout(this);
+        var panelLayout = new FrameLayout.LayoutParams(-1, -2)
+        {
+            LeftMargin = Dp(12), RightMargin = Dp(12), TopMargin = Dp(14), BottomMargin = Dp(14)
+        };
+        previewBox.AddView(previewPanel, panelLayout);
+        var previewCardHost = new FrameLayout(this);
         var preview = new AndroidOverlayCard(this);
         var layout = new FrameLayout.LayoutParams(-1, -2);
-        previewBox.AddView(preview, layout);
+        if (previewHost is { } scene)
+        {
+            var lens = previewLens = new LiquidGlassLensView(this, scene, 0,
+                (width, height) => (float)Current().ResolveCornerRadius(width, height))
+            {
+                Visibility = ViewStates.Invisible
+            };
+            previewCardHost.AddView(lens, new FrameLayout.LayoutParams(-1, -1));
+            lens.BackdropActivityChanged += ApplyPreviewAppearance;
+            previewCardHost.LayoutChange += (_, args) =>
+            {
+                if ((args.Left, args.Top, args.Right, args.Bottom) ==
+                    (args.OldLeft, args.OldTop, args.OldRight, args.OldBottom)) return;
+                lens.InvalidateCornerRadius();
+                scene.NotifyBackdropChanged();
+            };
+        }
+        previewCardHost.AddView(preview, new FrameLayout.LayoutParams(-1, -2));
+        previewPanel.AddView(previewCardHost, layout);
+        var schedulePreviewUpdate = DeferLayoutUpdate(previewBox, ConfigurePreview);
         previewBox.LayoutChange += (_, args) =>
         {
-            if (args.Right - args.Left != args.OldRight - args.OldLeft) ConfigurePreview();
+            if (args.Right - args.Left != args.OldRight - args.OldLeft) schedulePreviewUpdate();
         };
         string[] desktops = ["#222631", "#EAEFF3", "#376E83"];
+        int displayedDesktop = -1;
         var desktopRow = SegmentTrack(leftPane);
         string[] desktopNames = ["深色桌面", "浅色桌面", "彩色桌面"];
         for (int i = 0; i < desktopNames.Length; i++)
@@ -2051,7 +2121,7 @@ public sealed class MainActivity : Activity
             int index = i;
             Choice(desktopRow, desktopNames[i], () => { previewDesktop = index; Update(); }, () => previewDesktop == index);
         }
-        Style(() => previewBox.Background = theme.PreviewBackdrop(Color.ParseColor(desktops[previewDesktop])));
+        Style(() => previewBox.Background = theme.Shape(Color.Transparent, theme.MediaCorner));
 
         LinearLayout row = null!;
         for (int i = 0; i < OverlayThemes.All.Count; i++)
@@ -2103,60 +2173,61 @@ public sealed class MainActivity : Activity
         panels.AddView(typography, -1, -2);
         panels.AddView(background, -1, -2);
 
-        var defaultLanguage = SettingRow(typography, "默认歌词语言", () => ChooseFontLanguage(
-            "默认歌词语言", LyricFontLanguages.All, Current().FontLanguage, runtime.SetDefaultFontLanguage));
-        var font = FontSettingRow(typography, "默认字体", () => ShowFontPickerDialog(Current().FontLanguage));
-        var fontRow = Row(typography);
-        Button(fontRow, "导入字体", () => ChooseFontFile(Current().FontLanguage));
-        var resetDefaultFont = Button(fontRow, "恢复默认", () => runtime.SetFontForLanguage(Current().FontLanguage, ""), tone: ButtonTone.Ghost);
-
         Label(typography, "多语言字体配置", 15, title: true).AccessibilityHeading = true;
         var languageRows = Column();
         typography.AddView(languageRows, -1, -2);
+        var languageHint = Label(languageRows, "未单独配置时，各语种将自动使用系统或内置推荐字体", 13, muted: true);
+        var configuredRows = Column();
+        languageRows.AddView(configuredRows, -1, -2);
         var languageButtons = new Dictionary<string, Action<string, string, string>>();
         var languageStyles = new List<Action>();
         Style(() => { foreach (var apply in languageStyles) apply(); });
         var addLanguage = Button(typography, "添加语言字体", () =>
         {
-            var current = Current();
-            ChooseFontLanguage("添加语言字体", LyricFontLanguages.All.Where(language =>
-                language.Tag != current.FontLanguage && !current.LanguageFonts.Fonts.ContainsKey(language.Tag)),
-                null, tag => ShowFontPickerDialog(tag, adding: true));
+            var configuredTags = ConfiguredLanguageFonts(Current()).Select(entry => entry.Tag).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            ChooseFontLanguage("添加语言字体", LyricFontLanguages.All.Where(language => !configuredTags.Contains(language.Tag)),
+                null, tag => ShowFontPickerDialog(tag, SetPreviewLanguage, adding: true));
         }, tone: ButtonTone.Ghost);
         updates.Add(() =>
         {
             var current = Current();
-            defaultLanguage(LyricFontLanguages.Get(current.FontLanguage).Name);
-            font(current.Font, current.FontLanguage, current.Weight);
-            Enable(resetDefaultFont, current.Font.Length > 0);
-
-            string[] tags = current.LanguageFonts.Languages.ToArray();
-            if (!languageButtons.Keys.SequenceEqual(tags))
+            var configured = ConfiguredLanguageFonts(current).ToArray();
+            Show(languageHint, configured.Length == 0);
+            if (!languageButtons.Keys.SequenceEqual(configured.Select(entry => entry.Tag)))
             {
-                languageRows.RemoveAllViews();
+                configuredRows.RemoveAllViews();
                 languageButtons.Clear();
                 languageStyles.Clear();
-                foreach (string tag in tags)
+                foreach (var (tag, _) in configured)
                 {
-                    var row = Row(languageRows);
+                    var row = Row(configuredRows);
                     row.SetGravity(GravityFlags.CenterVertical);
+                    void OpenPicker() => ShowFontPickerDialog(tag, SetPreviewLanguage);
+                    row.Click += (_, _) => OpenPicker();
                     var chooseColumn = Column();
                     row.AddView(chooseColumn, new LinearLayout.LayoutParams(0, -2, 1));
                     string name = LyricFontLanguages.Get(tag).Name;
-                    var choose = FontSettingRow(chooseColumn, name, () => ShowFontPickerDialog(tag), styleGroup: languageStyles);
-                    var remove = Button(row, "移除", () => runtime.RemoveLanguageFont(tag), trackTheme: false,
+                    var choose = FontSettingRow(chooseColumn, name, OpenPicker, styleGroup: languageStyles);
+                    var remove = Button(row, "移除", () =>
+                    {
+                        if (StringComparer.OrdinalIgnoreCase.Equals(previewLanguageTag, tag)) previewLanguageTag = null;
+                        runtime.RemoveLanguageFont(tag);
+                        var updated = Current();
+                        if (StringComparer.OrdinalIgnoreCase.Equals(updated.FontLanguage, tag) && updated.Font.Length > 0)
+                            runtime.SetFontForLanguage(tag, "");
+                    }, trackTheme: false,
                         tone: ButtonTone.Ghost, wrapInRow: true);
                     remove.ContentDescription = $"移除{name}字体";
                     languageStyles.Add(() => theme.StyleButton(remove, ButtonTone.Ghost));
                     languageButtons.Add(tag, choose);
                 }
             }
-            foreach (var (tag, setFont) in languageButtons)
-                setFont(current.LanguageFonts.Fonts[tag], tag, current.Weight);
-            Enable(addLanguage, tags.Length + 1 < LyricFontLanguages.All.Count);
+            foreach (var (tag, fontId) in configured)
+                languageButtons[tag](fontId, tag, current.Weight);
+            Enable(addLanguage, configured.Length < LyricFontLanguages.All.Count);
             fontPackRefresh?.Invoke(runtime.FontPacks.Progress);
         });
-        BuildFontPackControls(typography, () => Current().FontLanguage);
+        BuildFontPackControls(typography);
         Segments(typography, "字重", ["常规", "中等", "半粗", "粗体"], ["Normal", "Medium", "SemiBold", "Bold"],
             a => a.Weight, (a, value) => a with { Weight = value });
         Segments(typography, "文字对齐", ["居左", "居中", "居右"], ["Left", "Center", "Right"],
@@ -2174,40 +2245,66 @@ public sealed class MainActivity : Activity
         AppearanceToggle(typography, "文字柔和阴影", a => a.Shadow, (a, v) => a with { Shadow = v });
         AppearanceToggle(typography, "歌词切换动画", a => a.Animations, (a, v) => a with { Animations = v });
 
-        updates.Add(Toggle(background, "水平居中模式", s => s.OverlayCenterMode, (s, v) => s with { OverlayCenterMode = v }));
-        AppearanceToggle(background, "完全透明背景", a => a.Transparent, (a, v) => a with { Transparent = v });
-        AppearanceToggle(background, "精细边框与轮廓", a => a.Border, (a, v) => a with { Border = v });
-        ColorPicker(background, "背景底色", a => a.Background, (a, value) => a with { Background = value });
-        Metric(background, "圆角比例", "%", 0, 100, a => a.CornerRatio ?? 0, (a, v) => a with { CornerRatio = v });
-        Metric(background, "背景不透明度", "%", 0, 100, a => a.Opacity, (a, v) => a with { Opacity = v });
-        Metric(background, "材质高光强度", "%", 0, 100, a => a.GlassIntensity, (a, v) => a with { GlassIntensity = v });
-        updates.Add(Slider(background, landscape ? "横屏悬浮窗宽度" : "悬浮窗宽度", "%", landscape ? 30 : 45, 100,
-            () => runtime.GetEffectiveOverlayWidthPercent(landscape),
-            (v, persist) => runtime.UpdateSettings(s => landscape
-                ? s with { LandscapeOverlayWidthPercent = v } : s with { OverlayWidthPercent = v }, persist)));
-        Metric(background, "卡片留白", " dp", 6, 28, a => a.Padding, (a, v) => a with { Padding = v });
-        Metric(background, "两行间距", " dp", 0, 24, a => a.LineGap, (a, v) => a with { LineGap = v });
-        var blankLabel = Label(background, "", 15, title: true);
-        updates.Add(() => Set(blankLabel, $"短暂器乐段隐藏阈值 · {BlankHideLabel(runtime.Settings.OverlayBlankHideSeconds)}"));
-        int[] thresholds = [5, 8, 10, 15, 30, 0];
-        LinearLayout thresholdRow = null!;
-        for (int i = 0; i < thresholds.Length; i++)
-        {
-            if (i % 3 == 0) thresholdRow = SegmentTrack(background);
-            int seconds = thresholds[i];
-            Choice(thresholdRow, BlankHideLabel(seconds),
-                () => runtime.UpdateSettings(s => s with { OverlayBlankHideSeconds = seconds }),
-                () => runtime.Settings.OverlayBlankHideSeconds == seconds);
-        }
         return Update;
+
+        void BuildBackgroundPanel()
+        {
+            updates.Add(Toggle(background, "水平居中模式", s => s.OverlayCenterMode, (s, v) => s with { OverlayCenterMode = v }));
+            AppearanceToggle(background, "完全透明背景", a => a.Transparent, (a, v) => a with { Transparent = v });
+            AppearanceToggle(background, "精细边框与轮廓", a => a.Border, (a, v) => a with { Border = v });
+            ColorPicker(background, "背景底色", a => a.Background, (a, value) => a with { Background = value });
+            Metric(background, "圆角比例", "%", 0, 100, a => a.CornerRatio ?? 0, (a, v) => a with { CornerRatio = v });
+            Metric(background, "背景不透明度", "%", 0, 100, a => a.Opacity, (a, v) => a with { Opacity = v });
+            Metric(background, "材质高光强度", "%", 0, 100, a => a.GlassIntensity, (a, v) => a with { GlassIntensity = v });
+            updates.Add(Slider(background, landscape ? "横屏悬浮窗宽度" : "悬浮窗宽度", "%", landscape ? 30 : 45, 100,
+                () => runtime.GetEffectiveOverlayWidthPercent(landscape),
+                (v, persist) => runtime.UpdateSettings(s => landscape
+                    ? s with { LandscapeOverlayWidthPercent = v } : s with { OverlayWidthPercent = v }, persist)));
+            Metric(background, "卡片留白", " dp", 6, 28, a => a.Padding, (a, v) => a with { Padding = v });
+            Metric(background, "两行间距", " dp", 0, 24, a => a.LineGap, (a, v) => a with { LineGap = v });
+            var blankLabel = Label(background, "", 15, title: true);
+            updates.Add(() => Set(blankLabel, $"短暂器乐段隐藏阈值 · {BlankHideLabel(runtime.Settings.OverlayBlankHideSeconds)}"));
+            int[] thresholds = [5, 8, 10, 15, 30, 0];
+            LinearLayout thresholdRow = null!;
+            for (int i = 0; i < thresholds.Length; i++)
+            {
+                if (i % 3 == 0) thresholdRow = SegmentTrack(background);
+                int seconds = thresholds[i];
+                Choice(thresholdRow, BlankHideLabel(seconds),
+                    () => runtime.UpdateSettings(s => s with { OverlayBlankHideSeconds = seconds }),
+                    () => runtime.Settings.OverlayBlankHideSeconds == seconds);
+            }
+        }
 
         static string BlankHideLabel(int seconds) => seconds == 0 ? "不隐藏" : $"{seconds} 秒";
 
         OverlayAppearance Current() => runtime.EffectiveOverlayAppearance;
 
+        static IEnumerable<(string Tag, string FontId)> ConfiguredLanguageFonts(OverlayAppearance current)
+        {
+            var added = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (current.Font.Length > 0 && added.Add(current.FontLanguage))
+                yield return (current.FontLanguage, current.Font);
+            foreach (string tag in current.LanguageFonts.Languages)
+                if (current.LanguageFonts.Fonts.TryGetValue(tag, out var id) && id.Length > 0 && added.Add(tag))
+                    yield return (tag, id);
+        }
+
+        void SetPreviewLanguage(string tag)
+        {
+            if (!preview.IsAttachedToWindow) return;
+            previewLanguageTag = tag;
+            ConfigurePreview();
+        }
+
         void Update()
         {
             bool showingTypography = overlayEditorTab == 0;
+            if (!showingTypography && !backgroundPanelBuilt)
+            {
+                backgroundPanelBuilt = true;
+                BuildBackgroundPanel();
+            }
             bool switchingPanel = showingTypography != (typography.Visibility == ViewStates.Visible);
             if (!panelsBound || !resumed || !AndroidMotion.SystemEnabled)
                 panels.LayoutTransition = null;
@@ -2216,7 +2313,12 @@ public sealed class MainActivity : Activity
             Show(typography, showingTypography);
             Show(background, !showingTypography);
             panelsBound = true;
-            previewBox.Background = theme.PreviewBackdrop(Color.ParseColor(desktops[previewDesktop]));
+            if (displayedDesktop != previewDesktop)
+            {
+                displayedDesktop = previewDesktop;
+                wallpaper.Background = theme.PreviewBackdrop(displayedDesktop, desktops[displayedDesktop]);
+                previewHost?.NotifyBackdropChanged();
+            }
             ConfigurePreview();
             foreach (var update in updates) update();
         }
@@ -2341,31 +2443,53 @@ public sealed class MainActivity : Activity
         void ConfigurePreview()
         {
             var settings = runtime.Settings;
-            int available = Math.Max(0, previewBox.Width - previewBox.PaddingLeft - previewBox.PaddingRight);
+            int available = Math.Max(0, previewBox.Width - panelLayout.LeftMargin - panelLayout.RightMargin);
             int target = available == 0 ? -1 : Math.Max(1, available * runtime.GetEffectiveOverlayWidthPercent(landscape) / 100);
             var gravity = settings.OverlayCenterMode ? GravityFlags.CenterHorizontal : GravityFlags.Left;
             if (layout.Width != target || layout.Gravity != gravity)
             {
                 layout.Width = target;
                 layout.Gravity = gravity;
-                preview.LayoutParameters = layout;
+                previewCardHost.LayoutParameters = layout;
             }
             var appearance = Current();
-            preview.Apply(appearance, runtime.DataRoot, chineseScript: settings.ChineseScript);
-            string sample = LyricFontLanguages.Get(appearance.FontLanguage).Sample;
+            if (previewLens is { } lens && previewHost is { } host)
+            {
+                bool useLens = appearance.Material == "liquid" && !appearance.Transparent &&
+                    appearance.BackgroundEffectOpacity() > 0 && appearance.Opacity > 0;
+                lens.Visibility = useLens ? ViewStates.Visible : ViewStates.Invisible;
+                host.CaptureEnabled = useLens && resumed;
+                if (host.CaptureEnabled)
+                {
+                    lens.InvalidateCornerRadius();
+                    host.NotifyBackdropChanged();
+                }
+            }
+            ApplyPreviewAppearance();
+            string languageTag = previewLanguageTag ?? ConfiguredLanguageFonts(appearance).FirstOrDefault().Tag ?? appearance.FontLanguage;
+            string sample = LyricFontLanguages.Get(languageTag).Sample;
             string translated = "浮光歌词 · 中文译文字体预览";
             string next = "下一句歌词预览 · Next line";
             if (settings.ChineseScript != "original")
             {
                 try
                 {
-                    if (appearance.FontLanguage is "zh-Hans" or "zh-Hant") sample = ChineseScript.Convert(sample, settings.ChineseScript);
+                    if (languageTag is "zh-Hans" or "zh-Hant") sample = ChineseScript.Convert(sample, settings.ChineseScript);
                     translated = ChineseScript.Convert(translated, settings.ChineseScript);
                     next = ChineseScript.Convert(next, settings.ChineseScript);
                 }
                 catch (InvalidOperationException) { }
             }
-            preview.ShowLines(sample, translated, next);
+            preview.ShowLines(sample, translated, next, originalLanguage: languageTag);
+        }
+
+        void ApplyPreviewAppearance()
+        {
+            var appearance = Current();
+            bool lensActive = previewHost?.CaptureEnabled == true &&
+                previewLens is { Visibility: ViewStates.Visible, IsRealBackdropActive: true };
+            preview.Apply(appearance, runtime.DataRoot, chineseScript: runtime.Settings.ChineseScript,
+                backdropBlurActive: lensActive);
         }
     }
 
@@ -2401,7 +2525,7 @@ public sealed class MainActivity : Activity
         if (!state.IsRunning) refresh?.Invoke();
     }
 
-    private void BuildFontPackControls(LinearLayout parent, Func<string> currentLanguage)
+    private void BuildFontPackControls(LinearLayout parent)
     {
         Label(parent, "扩展风格字体包", 15, title: true).AccessibilityHeading = true;
         var status = Label(parent, "", 12, muted: true);
@@ -2413,14 +2537,17 @@ public sealed class MainActivity : Activity
             else runtime.FontPacks.StartDownloadAll();
         });
         var actions = Row(parent);
-        var language = Button(actions, "下载当前语言", () => runtime.FontPacks.StartDownloadLanguage(currentLanguage()));
+        IReadOnlyList<LyricFontLanguage> pendingLanguages = [];
+        var language = Button(actions, "按语言下载", () =>
+            ChooseFontLanguage("选择要下载扩展字体的语言", pendingLanguages, null,
+                tag => runtime.FontPacks.StartDownloadLanguage(tag)));
         var clear = Button(actions, "清理缓存", () =>
         {
             var content = Column();
             content.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
             Label(content, "清理缓存", 18, title: true).AccessibilityHeading = true;
             Label(content, "删除已下载的扩展字体？以后可重新下载。", 14);
-            using var builder = new AlertDialog.Builder(this);
+            using var builder = CreateDialogBuilder();
             var dialog = builder.SetView(content)!.Create()!;
             var confirmationActions = Row(content);
             Button(confirmationActions, "取消", dialog.Dismiss, trackTheme: false);
@@ -2433,9 +2560,7 @@ public sealed class MainActivity : Activity
             ShowDialog(dialog);
         }, tone: ButtonTone.Ghost);
         FontPackDownloadProgress? lastState = null;
-        string? lastLanguage = null;
         (int Count, long Bytes) stats = default;
-        bool languageHasPending = false;
         fontPackRefresh = state =>
         {
             bool statsChanged = lastState is null || lastState.Finished != state.Finished ||
@@ -2443,12 +2568,11 @@ public sealed class MainActivity : Activity
             if (statsChanged) stats = runtime.FontPacks.GetStats();
             lastState = state;
             var (count, bytes) = stats;
-            string tag = currentLanguage();
-            if (!state.IsRunning && (statsChanged || lastLanguage != tag))
+            if (!state.IsRunning && statsChanged)
             {
-                lastLanguage = tag;
-                languageHasPending = AndroidOverlayFontCatalog.GetDownloadableForLanguage(tag)
-                    .Any(spec => !AndroidOverlayFonts.IsDownloadedPackAvailable(runtime.DataRoot, spec));
+                pendingLanguages = LyricFontLanguages.All.DistinctBy(item => item.Tag, StringComparer.OrdinalIgnoreCase)
+                    .Where(item => AndroidOverlayFontCatalog.GetDownloadableForLanguage(item.Tag)
+                        .Any(spec => !AndroidOverlayFonts.IsDownloadedPackAvailable(runtime.DataRoot, spec))).ToArray();
             }
             int total = AndroidOverlayFontCatalog.Downloadable.Count;
             Set(status, $"已离线保留 {count} / {total} 款扩展字体（约 {bytes / 1_000_000d:F1} MB · 更新应用无需重下）");
@@ -2459,18 +2583,17 @@ public sealed class MainActivity : Activity
             bar.Progress = state.Total > 0 ? (int)((state.Finished + fraction) * bar.Max / state.Total) : 0;
             Set(all, state.IsRunning ? "取消下载" : "一键下载全部扩展字体");
             Enable(all, state.IsRunning || count < total);
-            Enable(language, !state.IsRunning && languageHasPending);
+            Enable(language, !state.IsRunning && pendingLanguages.Count > 0);
             Enable(clear, !state.IsRunning && count > 0);
         };
         fontPackRefresh(runtime.FontPacks.Progress);
     }
 
-    private void ShowFontPickerDialog(string languageTag, bool adding = false)
+    private void ShowFontPickerDialog(string languageTag, Action<string> onFontSelected, bool adding = false)
     {
         fontPickerDialog?.Dismiss();
         var language = LyricFontLanguages.Get(languageTag);
         var appearance = runtime.EffectiveOverlayAppearance;
-        bool isDefault = appearance.FontLanguage == language.Tag;
         string? selected = adding ? null : AndroidOverlayFonts.EffectiveFontId(appearance, language.Tag);
         string dataRoot = runtime.DataRoot;
         var panel = Column();
@@ -2484,13 +2607,13 @@ public sealed class MainActivity : Activity
         int listHeight = Math.Min(Dp(420), (int)(Resources!.DisplayMetrics!.HeightPixels * .65));
         panel.AddView(scroller, new LinearLayout.LayoutParams(-1, listHeight, 1));
         var progressText = PickerLabel(panel, "", 12, muted: true);
-        using var builder = new AlertDialog.Builder(this);
+        using var builder = CreateDialogBuilder();
         var dialog = fontPickerDialog = builder.SetView(panel)!.Create()!;
         dialogMotion.Add(rows);
         Button(panel, "导入本地字体", () =>
         {
             dialog.Dismiss();
-            ChooseFontFile(language.Tag);
+            ChooseFontFile(language.Tag, onFontSelected);
         }, tone: ButtonTone.Tonal, trackTheme: false);
         var lifetime = new CancellationTokenSource();
         var token = lifetime.Token;
@@ -2583,6 +2706,7 @@ public sealed class MainActivity : Activity
                 row.Click += (_, _) =>
                 {
                     runtime.SetFontForLanguage(language.Tag, option.Id);
+                    onFontSelected(language.Tag);
                     dialog.Dismiss();
                 };
                 var text = Column();
@@ -2632,7 +2756,10 @@ public sealed class MainActivity : Activity
                             var current = runtime.EffectiveOverlayAppearance;
                             if (current.Preset == before.Preset &&
                                 AndroidOverlayFonts.EffectiveFontId(current, language.Tag) == previous)
+                            {
                                 runtime.SetFontForLanguage(language.Tag, id);
+                                onFontSelected(language.Tag);
+                            }
                             if (token.IsCancellationRequested) return;
                             selected = AndroidOverlayFonts.EffectiveFontId(runtime.EffectiveOverlayAppearance, language.Tag);
                             _ = LoadRows();
@@ -2664,7 +2791,7 @@ public sealed class MainActivity : Activity
         }
 
         string OptionName(AndroidOverlayFonts.Option option) =>
-            !isDefault && option.Id.Length == 0 ? "恢复语言默认字体" : option.Name;
+            option.Id.Length == 0 ? "恢复语言默认字体" : option.Name;
 
         TextView PickerLabel(LinearLayout parent, string value, float size, bool muted = false, bool singleLine = false)
         {
@@ -2690,7 +2817,7 @@ public sealed class MainActivity : Activity
         var options = Column();
         picker.AddView(options, -1, -2);
         list.AddView(picker, -1, Math.Min(Dp(360), Resources!.DisplayMetrics!.HeightPixels / 2));
-        using var builder = new AlertDialog.Builder(this);
+        using var builder = CreateDialogBuilder();
         var dialog = builder.SetView(list)!.Create()!;
         dialog.DismissEvent += (_, _) => dialog.Dispose();
         foreach (var option in choices)
@@ -2707,9 +2834,10 @@ public sealed class MainActivity : Activity
         ShowDialog(dialog);
     }
 
-    private void ChooseFontFile(string language)
+    private void ChooseFontFile(string language, Action<string> onFontSelected)
     {
         pendingFontLanguage = language;
+        pendingFontPreview = onFontSelected;
         Choose(FontDocument);
     }
 
@@ -2794,7 +2922,9 @@ public sealed class MainActivity : Activity
         if (requestCode == FontDocument)
         {
             string? language = pendingFontLanguage;
+            var onFontSelected = pendingFontPreview;
             pendingFontLanguage = null;
+            pendingFontPreview = null;
             if (resultCode != Result.Ok || data is null) return;
             var sources = new List<string>();
             using var clip = data.ClipData;
@@ -2807,7 +2937,7 @@ public sealed class MainActivity : Activity
                 }
             }
             if (sources.Count == 0 && data.Data?.ToString() is { } single) sources.Add(single);
-            if (sources.Count > 0) ImportOverlayFonts(sources, language);
+            if (sources.Count > 0) ImportOverlayFonts(sources, language, onFontSelected);
             return;
         }
         if (resultCode != Result.Ok || data?.Data is not { } uri) return;
@@ -2829,11 +2959,12 @@ public sealed class MainActivity : Activity
         Refresh();
     }
 
-    private async void ImportOverlayFonts(IReadOnlyList<string> pathsOrUris, string? language)
+    private async void ImportOverlayFonts(IReadOnlyList<string> pathsOrUris, string? language, Action<string>? onFontSelected)
     {
         try
         {
             var imported = await runtime.ImportFontFilesAsync(pathsOrUris, language);
+            if (language is not null) onFontSelected?.Invoke(language);
             string appliedDisplayName = AndroidOverlayFontCatalog.DisplayName(imported[0]);
             string message = imported.Count == 1 ? "已导入并选用字体" : $"已导入 {imported.Count} 款字体，并选用 {appliedDisplayName}";
             Toast.MakeText(this, message, ToastLength.Short)?.Show();
@@ -3165,11 +3296,36 @@ public sealed class MainActivity : Activity
         return glyph;
     }
 
+    private AlertDialog.Builder CreateDialogBuilder() =>
+        theme.IsLiquid && OperatingSystem.IsAndroidVersionAtLeast(31) && IsCrossWindowBlurEnabled()
+            ? new AlertDialog.Builder(this, global::Android.Resource.Style.ThemeMaterialPanel)
+            : new AlertDialog.Builder(this);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private bool IsCrossWindowBlurEnabled() => WindowManager?.IsCrossWindowBlurEnabled == true;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private static void SetDialogBackgroundBlur(Window window, int radius) => window.SetBackgroundBlurRadius(radius);
+
     private void ShowDialog(AlertDialog dialog, bool hasInput = false)
     {
         if (hasInput) dialog.Window?.SetSoftInputMode(SoftInput.StateAlwaysHidden | SoftInput.AdjustResize);
         dialog.Show();
-        dialog.Window?.SetBackgroundDrawable(theme.DialogSurface());
+        if (dialog.Window is { } window)
+        {
+            bool backdropActive = theme.IsLiquid && OperatingSystem.IsAndroidVersionAtLeast(31) && IsCrossWindowBlurEnabled();
+            window.SetBackgroundDrawable(theme.DialogSurface(backdropActive));
+            if (backdropActive && OperatingSystem.IsAndroidVersionAtLeast(31))
+            {
+                int targetWidth = Math.Min(Dp(420), (int)Math.Round(Resources!.DisplayMetrics!.WidthPixels * 0.88f));
+                window.SetLayout(targetWidth, ViewGroup.LayoutParams.WrapContent);
+                window.SetFormat(Format.Translucent);
+                window.DecorView.ClipToOutline = true;
+                SetDialogBackgroundBlur(window, Dp(16));
+            }
+        }
         if (dialog.Window?.FindViewById(global::Android.Resource.Id.Content) is { } content && AndroidMotion.SystemEnabled)
         {
             dialogMotion.Add(content);

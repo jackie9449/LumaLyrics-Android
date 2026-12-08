@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.Versioning;
 using Android.Animation;
 using Android.App;
 using Android.Content;
@@ -67,6 +69,10 @@ public sealed class LyricsOverlayService : Service
     private WindowManagerLayoutParams? layout;
     private FrameLayout? card;
     private AndroidOverlayCard content = null!;
+    private Dialog? overlayDialog;
+    private CrossWindowBlurListener? blurListener;
+    private bool crossBlurEnabled, blurAppearanceDirty;
+    private int backgroundBlurPx;
     private readonly CancellationTokenSource lifetime = new();
     private bool attached, foreground, dragging, destroying;
     private ValueAnimator? positionAnimator;
@@ -496,24 +502,24 @@ public sealed class LyricsOverlayService : Service
         try
         {
             if (card is null) CreateCard();
+            if (!attached && OperatingSystem.IsAndroidVersionAtLeast(31)) EnsureOverlayHost();
             if (settings.OverlayLocked)
             {
                 dragging = false;
                 CloseMenu(immediate: true);
             }
             var viewport = GetDisplayViewport();
-            bool changed = !SameAppearance(applied, settings) || viewport != lastViewport;
+            bool changed = blurAppearanceDirty || !SameAppearance(applied, settings) || viewport != lastViewport;
             if (changed) ApplyAppearance(settings, viewport);
             content.ShowLines(primary, translation, next);
             if (!attached)
             {
-                window.AddView(card!, layout!);
-                attached = true;
+                AttachHost();
                 if (MotionEnabled) AndroidMotion.Enter(card!, 0f, .94f, 0f, 0f, 180);
                 else AndroidMotion.Reset(card!);
                 runtime.Log.Debug("AndroidOverlay", "Overlay attached.");
             }
-            else if (changed) window.UpdateViewLayout(card!, layout!);
+            else if (changed) UpdateHostLayout();
             if (changed) ScheduleMenuPlacement();
         }
         catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
@@ -566,9 +572,142 @@ public sealed class LyricsOverlayService : Service
             var viewport = GetDisplayViewport();
             int x = layout!.X, y = layout.Y;
             ClampPosition(viewport, center: positionAnimator is null);
-            if (x != layout.X || y != layout.Y) window.UpdateViewLayout(card, layout);
+            if (x != layout.X || y != layout.Y) UpdateHostLayout();
             ScheduleMenuPlacement();
         };
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void EnsureOverlayHost()
+    {
+        crossBlurEnabled = window.IsCrossWindowBlurEnabled;
+        if (overlayDialog is not null) return;
+
+        var dialog = overlayDialog = new Dialog(this, Resource.Style.LumaOverlayDialogTheme);
+        dialog.RequestWindowFeature((int)WindowFeatures.NoTitle);
+        dialog.SetCancelable(false);
+        dialog.SetCanceledOnTouchOutside(false);
+        var hostWindow = dialog.Window!;
+        hostWindow.SetType(WindowManagerTypes.ApplicationOverlay);
+        hostWindow.SetGravity(GravityFlags.Top | GravityFlags.Left);
+        hostWindow.SetFormat(Format.Translucent);
+        hostWindow.ClearFlags(WindowManagerFlags.DimBehind);
+        hostWindow.SetElevation(0f);
+        hostWindow.SetContentView(card!, new ViewGroup.LayoutParams(-1, -2));
+        var decor = hostWindow.DecorView;
+        decor.SetPadding(0, 0, 0, 0);
+        decor.SetMinimumWidth(0);
+        decor.SetMinimumHeight(0);
+        decor.ClipToOutline = true;
+        if (hostWindow.FindViewById(global::Android.Resource.Id.Content) is { } hostContent)
+        {
+            hostContent.SetPadding(0, 0, 0, 0);
+            hostContent.SetMinimumWidth(0);
+            hostContent.SetMinimumHeight(0);
+        }
+        content.SurfaceUpdated = surface =>
+        {
+            if (overlayDialog?.Window is not { } currentWindow) return;
+            currentWindow.SetBackgroundDrawable(surface);
+            currentWindow.SetBackgroundBlurRadius(backgroundBlurPx);
+            currentWindow.DecorView.InvalidateOutline();
+        };
+    }
+
+    private void AttachHost()
+    {
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) AttachDialogHost();
+        else
+        {
+            window.AddView(card!, layout!);
+            attached = true;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void AttachDialogHost()
+    {
+        var dialog = overlayDialog!;
+        SyncDialogWindowParams(dialog.Window!);
+        dialog.Show();
+        attached = true;
+        SyncDialogAppearance();
+        blurListener = new CrossWindowBlurListener(this);
+        window.AddCrossWindowBlurEnabledListener(MainExecutor!, blurListener);
+    }
+
+    private void UpdateHostLayout()
+    {
+        if (!attached) return;
+        try
+        {
+            if (overlayDialog?.Window is { } hostWindow) SyncDialogWindowParams(hostWindow);
+            else window.UpdateViewLayout(card!, layout!);
+        }
+        catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
+        {
+            runtime.Log.Warn("AndroidOverlay", "Could not update the overlay window.", e);
+            Detach();
+        }
+    }
+
+    private void SyncDialogWindowParams(Window hostWindow)
+    {
+        var attrs = hostWindow.Attributes!;
+        attrs.Type = WindowManagerTypes.ApplicationOverlay;
+        attrs.Format = Format.Translucent;
+        attrs.Width = layout!.Width;
+        attrs.Height = ViewGroup.LayoutParams.WrapContent;
+        attrs.Gravity = layout.Gravity;
+        attrs.X = layout.X;
+        attrs.Y = layout.Y;
+        attrs.Flags = layout.Flags;
+        attrs.Alpha = layout.Alpha;
+        attrs.LayoutInDisplayCutoutMode = layout.LayoutInDisplayCutoutMode;
+        hostWindow.Attributes = attrs;
+    }
+
+    private void DetachHost()
+    {
+        bool wasAttached = attached;
+        attached = false;
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) DetachDialogHost();
+        else if (wasAttached) window.RemoveViewImmediate(card!);
+        if (wasAttached) runtime.Log.Debug("AndroidOverlay", "Overlay detached.");
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void DetachDialogHost()
+    {
+        try
+        {
+            if (blurListener is { } listener)
+            {
+                blurListener = null;
+                try { window.RemoveCrossWindowBlurEnabledListener(listener); }
+                finally { listener.Dispose(); }
+            }
+        }
+        finally
+        {
+            overlayDialog?.Dismiss();
+        }
+    }
+
+    private sealed class CrossWindowBlurListener(LyricsOverlayService owner) : Java.Lang.Object, Java.Util.Functions.IConsumer
+    {
+        public void Accept(Java.Lang.Object? value)
+        {
+            if (!ReferenceEquals(owner.blurListener, this) || !owner.attached || owner.destroying) return;
+            bool enabled = value?.JavaCast<Java.Lang.Boolean>()?.BooleanValue() == true;
+            if (enabled == owner.crossBlurEnabled) return;
+            owner.crossBlurEnabled = enabled;
+            owner.blurAppearanceDirty = true;
+            owner.Refresh();
+        }
     }
 
     private static bool SameAppearance(AndroidSettings? old, AndroidSettings current) => old is not null &&
@@ -606,8 +745,9 @@ public sealed class LyricsOverlayService : Service
             : Math.Clamp(settings.OverlayWidthPercent, 45, 100);
         layout!.Width = Math.Clamp((int)(viewport.SafeWidth * widthPercent / 100f), Math.Min(Dp(160), max), max);
         layout.Gravity = GravityFlags.Top | GravityFlags.Left;
-        layout.Flags = WindowManagerFlags.NotFocusable | WindowManagerFlags.LayoutInScreen
+        layout.Flags = WindowManagerFlags.NotFocusable | WindowManagerFlags.NotTouchModal | WindowManagerFlags.LayoutInScreen
             | (settings.OverlayLocked ? WindowManagerFlags.NotTouchable : 0);
+        if (overlayDialog is not null) layout.Flags |= WindowManagerFlags.HardwareAccelerated;
         // Android filters touches through untrusted overlays above this opacity.
         layout.Alpha = settings.OverlayLocked && OperatingSystem.IsAndroidVersionAtLeast(31)
             ? (GetSystemService(InputService) as InputManager)?.MaximumObscuringOpacityForTouch ?? .8f : 1f;
@@ -632,7 +772,33 @@ public sealed class LyricsOverlayService : Service
             MoveCardTo(targetX, targetY, viewport);
         }
         var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
-        content.Apply(appearance, runtime.DataRoot, layout.Alpha, settings.ChineseScript);
+        float density = Resources!.DisplayMetrics!.Density;
+        float effect = (float)appearance.BackgroundEffectOpacity();
+        backgroundBlurPx = crossBlurEnabled && appearance.SystemBlur && !appearance.Transparent && appearance.Opacity > 0
+            ? appearance.Material switch
+            {
+                "liquid" => BlurRadius(10f, 14f, 28f),
+                "frost" => BlurRadius(18f, 18f, 40f),
+                _ => 0
+            }
+            : 0;
+        blurAppearanceDirty = false;
+        content.Apply(appearance, runtime.DataRoot, layout.Alpha, settings.ChineseScript,
+            backdropBlurActive: backgroundBlurPx > 0, drawSurfaceOnSelf: overlayDialog is null);
+        if (OperatingSystem.IsAndroidVersionAtLeast(31)) SyncDialogAppearance();
+
+        int BlurRadius(float minimum, float strength, float maximum) =>
+            Math.Clamp((int)MathF.Round((minimum + strength * (float)appearance.GlassIntensity) * density * effect),
+                0, (int)MathF.Round(maximum * density));
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void SyncDialogAppearance()
+    {
+        if (overlayDialog?.Window is not { } hostWindow) return;
+        SyncDialogWindowParams(hostWindow);
+        content.ApplySurface();
     }
 
     private void ClampPosition(DisplayViewport viewport, bool center = true)
@@ -651,7 +817,7 @@ public sealed class LyricsOverlayService : Service
     private void MoveCardTo(int x, int y, DisplayViewport viewport)
     {
         AndroidMotion.Cancel(ref positionAnimator);
-        if (!attached || layout is not { } position || card is not { } view) return;
+        if (!attached || layout is not { } position || card is null) return;
         int startX = position.X, startY = position.Y;
         if (!MotionEnabled || (startX == x && startY == y))
         {
@@ -675,16 +841,8 @@ public sealed class LyricsOverlayService : Service
             position.X = left;
             position.Y = top;
             ClampPosition(viewport, center: false);
-            try
-            {
-                window.UpdateViewLayout(view, position);
-                ScheduleMenuPlacement();
-            }
-            catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
-            {
-                runtime.Log.Warn("AndroidOverlay", "Could not move the overlay window.", e);
-                Detach();
-            }
+            UpdateHostLayout();
+            ScheduleMenuPlacement();
         }
     }
 
@@ -1011,7 +1169,7 @@ public sealed class LyricsOverlayService : Service
                 layout.X = originX + (int)dx;
                 layout.Y = originY + (int)dy;
                 ClampPosition(GetDisplayViewport());
-                if (attached) window.UpdateViewLayout(card, layout);
+                UpdateHostLayout();
                 break;
             case MotionEventActions.Up when dragging:
                 dragging = false;
@@ -1061,12 +1219,9 @@ public sealed class LyricsOverlayService : Service
         dragging = false;
         applied = null;
         if (card is not null) AndroidMotion.Reset(card);
-        if (!attached) return;
-        attached = false;
         try
         {
-            window.RemoveViewImmediate(card!);
-            runtime.Log.Debug("AndroidOverlay", "Overlay detached.");
+            DetachHost();
         }
         catch (Java.Lang.IllegalArgumentException e)
         {
@@ -1083,6 +1238,12 @@ public sealed class LyricsOverlayService : Service
         runtime.Batch.Changed -= UpdateNotification;
         handler.RemoveCallbacksAndMessages(null);
         Detach();
+        if (overlayDialog is not null)
+        {
+            content.SurfaceUpdated = null;
+            overlayDialog.Dispose();
+            overlayDialog = null;
+        }
         menuTimeout?.Dispose();
         menuPlacement?.Dispose();
         runtime.Batch.Pause();

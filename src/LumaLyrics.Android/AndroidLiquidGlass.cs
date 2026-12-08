@@ -273,13 +273,14 @@ internal class LiquidGlassSurfaceDrawable : Drawable
         var (top, bottom, topAlpha, bottomAlpha) = variant switch
         {
             _ when selected => (LiquidOptics.Mix(tint, accent, .36f), tint, .42f, .34f),
-            LiquidGlassVariant.Dock when backdropActive => (glow, tint, .08f, .15f),
-            LiquidGlassVariant.FloatingIsland when backdropActive => (glow, tint, .11f, .19f),
+            LiquidGlassVariant.Dock when backdropActive => (glow, tint, .05f, .10f),
+            LiquidGlassVariant.FloatingIsland when backdropActive => (glow, tint, .07f, .14f),
+            LiquidGlassVariant.Dialog when backdropActive => (glow, tint, .24f, .34f),
             LiquidGlassVariant.Dock or LiquidGlassVariant.FloatingIsland => (LiquidOptics.Mix(tint, glow, .22f), tint, .42f, .52f),
             LiquidGlassVariant.Card => (LiquidOptics.Mix(tint, glow, .18f), tint, .24f, .34f),
             LiquidGlassVariant.RaisedCard => (LiquidOptics.Mix(tint, glow, .24f), tint, .30f, .40f),
             LiquidGlassVariant.Dialog => (LiquidOptics.Mix(tint, glow, .18f), tint, .54f, .64f),
-            LiquidGlassVariant.DockPill => (LiquidOptics.Mix(glow, accent, .52f), tint, .22f, .30f),
+            LiquidGlassVariant.DockPill => (LiquidOptics.Mix(glow, accent, .52f), tint, .16f, .24f),
             LiquidGlassVariant.RecessedWell or LiquidGlassVariant.Badge =>
                 (LiquidOptics.Mix(tint, Color.Black, .52f), tint, .26f, .18f),
             LiquidGlassVariant.ButtonPrimary =>
@@ -292,10 +293,20 @@ internal class LiquidGlassSurfaceDrawable : Drawable
         if (overlayIntensity is { } intensity)
         {
             opticalStrength = Math.Clamp(intensity, 0f, 1f);
-            top = LiquidOptics.Mix(tint, accent, .26f * opticalStrength);
-            bottom = tint;
-            topAlpha = .48f;
-            bottomAlpha = .62f;
+            if (backdropActive)
+            {
+                top = LiquidOptics.Mix(tint, Color.White, .28f + .16f * opticalStrength);
+                bottom = LiquidOptics.Mix(tint, accent, .14f);
+                topAlpha = .10f;
+                bottomAlpha = .18f;
+            }
+            else
+            {
+                top = LiquidOptics.Mix(tint, accent, .28f * opticalStrength);
+                bottom = tint;
+                topAlpha = .20f;
+                bottomAlpha = .30f;
+            }
         }
         body = Gradient(x, y, x + w * (variant == LiquidGlassVariant.ThemeSwatch ? .84f : .16f), y + h,
             [LiquidOptics.Alpha(top, topAlpha), LiquidOptics.Alpha(bottom, bottomAlpha)]);
@@ -322,8 +333,9 @@ internal class LiquidGlassSurfaceDrawable : Drawable
             or LiquidGlassVariant.Dock or LiquidGlassVariant.DockPill or LiquidGlassVariant.FloatingIsland)
         {
             var shadow = LiquidOptics.Mix(tint, Color.Black, .81f);
+            float shadowAlpha = overlayIntensity is null ? .24f : backdropActive ? .08f : .12f;
             meniscus = Gradient(x, y + h * .66f, x, y + h - density * 1.5f,
-                [LiquidOptics.Alpha(shadow, 0), LiquidOptics.Alpha(shadow, .24f * opticalStrength)]);
+                [LiquidOptics.Alpha(shadow, 0), LiquidOptics.Alpha(shadow, shadowAlpha * opticalStrength)]);
         }
         if (border || overlayIntensity is null)
         {
@@ -348,7 +360,7 @@ internal class LiquidGlassSurfaceDrawable : Drawable
         if (body is null || Bounds.IsEmpty || alphaScale <= 0) return;
         float r = ResolveRadius(Bounds);
         int bodyAlpha = (int)MathF.Round(opacity * alphaScale);
-        float opticalAlpha = overlayIntensity is not null ? MathF.Pow(Math.Clamp(alphaScale, 0f, 1f), .55f) : alphaScale;
+        float opticalAlpha = overlayIntensity is not null ? MathF.Pow(Math.Clamp(alphaScale, 0f, 1f), .52f) : alphaScale;
         int highlightAlpha = (int)MathF.Round(opacity * opticalAlpha);
         if (!frameOnly)
         {
@@ -434,9 +446,11 @@ internal sealed class LiquidOverlayGlassDrawable : LiquidGlassSurfaceDrawable
     private readonly OverlayAppearance appearance;
     private readonly Color tint, accent;
     private readonly float density, opacity;
+    private readonly bool backdropBlurActive;
 
-    public LiquidOverlayGlassDrawable(OverlayAppearance appearance, Color tint, Color accent, float density, float opacity)
-        : base(0, LiquidGlassVariant.FloatingIsland, tint, accent, accent, density, backdropActive: false,
+    public LiquidOverlayGlassDrawable(OverlayAppearance appearance, Color tint, Color accent, float density,
+        float opacity, bool backdropBlurActive = false)
+        : base(0, LiquidGlassVariant.FloatingIsland, tint, accent, accent, density, backdropActive: backdropBlurActive,
             alphaScale: opacity, focused: false, overlayIntensity: (float)appearance.GlassIntensity, border: appearance.Border)
     {
         this.appearance = appearance;
@@ -444,19 +458,22 @@ internal sealed class LiquidOverlayGlassDrawable : LiquidGlassSurfaceDrawable
         this.accent = accent;
         this.density = density;
         this.opacity = opacity;
+        this.backdropBlurActive = backdropBlurActive;
     }
 
     protected override float ResolveRadius(Rect bounds) =>
         (float)appearance.ResolveCornerRadius(bounds.Width(), bounds.Height());
 
-    public override ConstantState GetConstantState() => new OverlayConstantState(appearance, tint, accent, density, opacity);
+    public override ConstantState GetConstantState() =>
+        new OverlayConstantState(appearance, tint, accent, density, opacity, backdropBlurActive);
 
     private sealed class OverlayConstantState(OverlayAppearance appearance, Color tint, Color accent,
-        float density, float opacity) : ConstantState
+        float density, float opacity, bool backdropBlurActive) : ConstantState
     {
         public override ConfigChanges ChangingConfigurations => 0;
 
-        public override Drawable NewDrawable() => new LiquidOverlayGlassDrawable(appearance, tint, accent, density, opacity);
+        public override Drawable NewDrawable() =>
+            new LiquidOverlayGlassDrawable(appearance, tint, accent, density, opacity, backdropBlurActive);
     }
 }
 
@@ -568,7 +585,7 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
                 (int)MathF.Ceiling(lens.Width - x), (int)MathF.Ceiling(lens.Height - y));
         }
         if (captureRect.IsEmpty) return;
-        int margin = (int)MathF.Ceiling(24f * Resources!.DisplayMetrics!.Density);
+        int margin = (int)MathF.Ceiling(32f * Resources!.DisplayMetrics!.Density);
         captureRect.Inset(-margin, -margin);
         if (captureRect.Intersect(0, 0, Width, Height)) CaptureBackdrop(captureRect);
     }
@@ -681,20 +698,27 @@ internal sealed class LiquidGlassLensView : LiquidGlassLayerView
 {
     private readonly LiquidBackdropHostLayout host;
     private readonly float radius, density;
+    private readonly Func<int, int, float>? radiusResolver;
     private RenderNode? lensNode;
+    private RuntimeShader? refractionShader;
     private int effectWidth, effectHeight;
+    private float effectRadius;
     private float recordedX, recordedY;
     private long recordedGeneration;
     private bool effectFailed, refractionFailed;
     private bool active;
+    private Java.Lang.Runnable? outlineUpdate, activityNotification;
+    private bool outlineUpdateQueued, activityNotificationQueued;
 
-    public LiquidGlassLensView(Context context, LiquidBackdropHostLayout host, float cornerRadiusPx) : base(context)
+    public LiquidGlassLensView(Context context, LiquidBackdropHostLayout host, float cornerRadiusPx,
+        Func<int, int, float>? radiusResolver = null) : base(context)
     {
         this.host = host;
         radius = cornerRadiusPx;
+        this.radiusResolver = radiusResolver;
         density = context.Resources!.DisplayMetrics!.Density;
         ClipToOutline = true;
-        OutlineProvider = new LensOutline(cornerRadiusPx);
+        OutlineProvider = new LensOutline(this);
         if (!OperatingSystem.IsAndroidVersionAtLeast(31)) Visibility = ViewStates.Gone;
     }
 
@@ -703,17 +727,45 @@ internal sealed class LiquidGlassLensView : LiquidGlassLayerView
     internal bool WantsBackdrop => IsAttachedToWindow && IsHardwareAccelerated && IsShown && !effectFailed
         && Width > 0 && Height > 0;
 
+    private float ResolveCornerRadius(int width, int height) =>
+        Math.Clamp(radiusResolver?.Invoke(width, height) ?? radius, 0, Math.Min(width, height) * .5f);
+
+    public void InvalidateCornerRadius()
+    {
+        InvalidateOutline();
+        Invalidate();
+    }
+
     protected override void OnAttachedToWindow()
     {
         base.OnAttachedToWindow();
         if (OperatingSystem.IsAndroidVersionAtLeast(31)) host.Register(this);
     }
 
+    protected override void OnSizeChanged(int w, int h, int oldw, int oldh)
+    {
+        base.OnSizeChanged(w, h, oldw, oldh);
+        InvalidateOutline();
+    }
+
     protected override void OnDetachedFromWindow()
     {
         host.Unregister(this);
         if (OperatingSystem.IsAndroidVersionAtLeast(31)) ReleaseLens();
-        SetActive(false);
+        active = false;
+        if (outlineUpdate is { } outline)
+        {
+            RemoveCallbacks(outline);
+            outline.Dispose();
+            outlineUpdate = null;
+        }
+        if (activityNotification is { } activity)
+        {
+            RemoveCallbacks(activity);
+            activity.Dispose();
+            activityNotification = null;
+        }
+        outlineUpdateQueued = activityNotificationQueued = false;
         base.OnDetachedFromWindow();
     }
 
@@ -735,7 +787,13 @@ internal sealed class LiquidGlassLensView : LiquidGlassLayerView
     {
         if (active == value) return;
         active = value;
-        BackdropActivityChanged?.Invoke();
+        if (activityNotificationQueued) return;
+        activityNotification ??= new Java.Lang.Runnable(() =>
+        {
+            activityNotificationQueued = false;
+            BackdropActivityChanged?.Invoke();
+        });
+        activityNotificationQueued = Post(activityNotification);
     }
 
     internal (float X, float Y) SceneOffset()
@@ -761,12 +819,24 @@ internal sealed class LiquidGlassLensView : LiquidGlassLayerView
             if (!host.CoversLens(-x, -y, Width, Height)) return false;
             var node = lensNode ??= new RenderNode("Luma liquid lens");
             bool resized = effectWidth != Width || effectHeight != Height;
-            if (resized)
+            float cornerRadius = ResolveCornerRadius(Width, Height);
+            bool radiusChanged = MathF.Abs(cornerRadius - effectRadius) > .5f;
+            if (resized) node.SetPosition(0, 0, Width, Height);
+            if (resized || radiusChanged)
             {
-                node.SetPosition(0, 0, Width, Height);
                 ApplyEffect(node);
                 effectWidth = Width;
                 effectHeight = Height;
+                effectRadius = cornerRadius;
+                if (radiusChanged && !outlineUpdateQueued)
+                {
+                    outlineUpdate ??= new Java.Lang.Runnable(() =>
+                    {
+                        outlineUpdateQueued = false;
+                        InvalidateOutline();
+                    });
+                    outlineUpdateQueued = Post(outlineUpdate);
+                }
             }
             long generation = host.BackdropGeneration;
             if (resized || !node.HasDisplayList || x != recordedX || y != recordedY || generation != recordedGeneration)
@@ -804,7 +874,7 @@ internal sealed class LiquidGlassLensView : LiquidGlassLayerView
     [SupportedOSPlatform("android31.0")]
     private void ApplyEffect(RenderNode node)
     {
-        float blurRadius = 7.5f * density;
+        float blurRadius = 3.2f * density;
         using var blur = RenderEffect.CreateBlurEffect(blurRadius, blurRadius, Shader.TileMode.Clamp!);
         if (OperatingSystem.IsAndroidVersionAtLeast(33) && !refractionFailed)
         {
@@ -826,11 +896,11 @@ internal sealed class LiquidGlassLensView : LiquidGlassLayerView
     [SupportedOSPlatform("android33.0")]
     private void ApplyRefraction(RenderNode node, RenderEffect blur)
     {
-        using var shader = new RuntimeShader(RefractionShader);
+        var shader = refractionShader ??= new RuntimeShader(RefractionShader);
         shader.SetFloatUniform("resolution", Width, Height);
-        shader.SetFloatUniform("cornerRadius", Math.Min(radius, Math.Min(Width, Height) * .5f));
-        shader.SetFloatUniform("refractionPx", 12f * density);
-        shader.SetFloatUniform("dispersionPx", 2.2f);
+        shader.SetFloatUniform("cornerRadius", ResolveCornerRadius(Width, Height));
+        shader.SetFloatUniform("refractionPx", 18f * density);
+        shader.SetFloatUniform("dispersionPx", 1.45f * density);
         using var refraction = RenderEffect.CreateRuntimeShaderEffect(shader, "content");
         using var chain = RenderEffect.CreateChainEffect(refraction, blur);
         node.SetRenderEffect(chain);
@@ -843,15 +913,17 @@ internal sealed class LiquidGlassLensView : LiquidGlassLayerView
         lensNode?.DiscardDisplayList();
         lensNode?.Dispose();
         lensNode = null;
+        refractionShader?.Dispose();
+        refractionShader = null;
         effectWidth = effectHeight = 0;
     }
 
-    private sealed class LensOutline(float radius) : ViewOutlineProvider
+    private sealed class LensOutline(LiquidGlassLensView lens) : ViewOutlineProvider
     {
         public override void GetOutline(View? view, Outline? outline)
         {
             if (view is null || outline is null) return;
-            outline.SetRoundRect(0, 0, view.Width, view.Height, radius);
+            outline.SetRoundRect(0, 0, view.Width, view.Height, lens.ResolveCornerRadius(view.Width, view.Height));
         }
     }
 
@@ -862,33 +934,29 @@ internal sealed class LiquidGlassLensView : LiquidGlassLayerView
         uniform float refractionPx;
         uniform float dispersionPx;
 
-        float sdRoundRect(float2 p, float2 b, float r) {
-            float2 q = abs(p) - b + float2(r);
-            return length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - r;
-        }
-
         half4 main(float2 fragCoord) {
             float2 b = resolution * 0.5;
             float2 p = fragCoord - b;
-            float dist = sdRoundRect(p, b, cornerRadius);
+            float2 q = abs(p) - b + cornerRadius;
+            float d = length(max(q, float2(0.0))) + min(max(q.x, q.y), 0.0) - cornerRadius;
+            float2 g = (q.x > 0.0 || q.y > 0.0)
+                ? max(q, float2(0.0))
+                : (q.x > q.y ? float2(1.0, 0.0) : float2(0.0, 1.0));
+            float2 n = sign(p) * (g / max(length(g), 0.001));
             float bevel = min(min(resolution.x, resolution.y) * 0.42, max(cornerRadius * 1.15, 16.0));
-            float t = clamp(1.0 + dist / bevel, 0.0, 1.0);
-            float2 gradient = float2(
-                sdRoundRect(p + float2(0.5, 0.0), b, cornerRadius) -
-                sdRoundRect(p - float2(0.5, 0.0), b, cornerRadius),
-                sdRoundRect(p + float2(0.0, 0.5), b, cornerRadius) -
-                sdRoundRect(p - float2(0.0, 0.5), b, cornerRadius));
-            float2 n = gradient / max(length(gradient), 0.001);
-            float refract = pow(t, 2.6) * refractionPx;
-            float dispersion = pow(t, 2.6) * dispersionPx;
-            float2 center = fragCoord - n * refract;
+            float t = clamp(1.0 + d / bevel, 0.0, 1.0);
+            float refract = pow(t, 2.1) * refractionPx;
+            float dispersion = pow(t, 2.1) * dispersionPx;
+            float2 zoomed = b + p / 1.03;
+            float2 center = zoomed - n * refract;
             float2 low = float2(0.5), high = resolution - low;
-            half g = content.eval(clamp(center, low, high)).g;
+            half gChannel = content.eval(clamp(center, low, high)).g;
             half r = content.eval(clamp(center - n * dispersion, low, high)).r;
             half bChannel = content.eval(clamp(center + n * dispersion, low, high)).b;
-            half3 rgb = half3(r, g, bChannel);
+            half3 rgb = half3(r, gChannel, bChannel);
             half luma = dot(rgb, half3(0.2126, 0.7152, 0.0722));
-            rgb = clamp(mix(half3(luma), rgb, 1.14), half3(0.0), half3(1.0));
+            rgb = clamp(mix(half3(luma), rgb, 1.28), half3(0.0), half3(1.0));
+            rgb = clamp(rgb + half3(0.06, 0.08, 0.10) * half(pow(t, 3.0)), half3(0.0), half3(1.0));
             return half4(rgb, 1.0);
         }
         """;
