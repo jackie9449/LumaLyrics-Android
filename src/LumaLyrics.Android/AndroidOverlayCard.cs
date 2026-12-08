@@ -189,6 +189,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
             surfaceUpdate = null;
         }
         surfaceUpdateQueued = false;
+        hostedSurface = null;
         ResetTransition();
         base.OnDetachedFromWindow();
     }
@@ -204,7 +205,11 @@ internal sealed class AndroidOverlayCard : LinearLayout
     {
         var surface = Surface(appearance, Width, Height, Dp(1), Resources!.DisplayMetrics!.Density,
             windowAlpha, backdropBlurActive);
-        if (drawSurfaceOnSelf) Background = surface;
+        if (drawSurfaceOnSelf)
+        {
+            hostedSurface = null;
+            Background = surface;
+        }
         else
         {
             Background = null;
@@ -220,8 +225,10 @@ internal sealed class AndroidOverlayCard : LinearLayout
         if (hostedSurface is null || w <= 0 || h <= 0) return;
         var bounds = hostedSurface.Bounds;
         if (bounds.Left != 0 || bounds.Top != 0 || bounds.Right != w || bounds.Bottom != h)
+        {
             hostedSurface.SetBounds(0, 0, w, h);
             RootView?.InvalidateOutline();
+        }
     }
 
     private sealed class RoundedOutline(AndroidOverlayCard card) : ViewOutlineProvider

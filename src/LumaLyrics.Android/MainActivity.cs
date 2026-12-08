@@ -759,6 +759,7 @@ public sealed class MainActivity : Activity
             });
             icons[index] = icon;
             labels[index] = label;
+            items[index] = item;
             Style(() =>
             {
                 item.Background = theme.DockTabBackground();
@@ -770,7 +771,6 @@ public sealed class MainActivity : Activity
                 if (dock.ImportantForAccessibility != ImportantForAccessibility.NoHideDescendants) SelectPage(index);
             };
             AndroidMotion.AttachPressScale(item);
-            items[index] = item;
             strip.AddView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WrapContent, 1));
         }
 
@@ -808,6 +808,7 @@ public sealed class MainActivity : Activity
             if (active.Width == 0 || active.Height == 0 || selectedX is null) return;
             indicator.Animate()?.Cancel();
             AndroidMotion.Cancel(ref stretching);
+            indicator.ScaleX = indicator.ScaleY = 1f;
             indicator.TranslationY = active.Top;
             if (AndroidMotion.SystemEnabled) MoveIndicator(indicator.TranslationX, active.Left);
             else indicator.TranslationX = active.Left;
@@ -911,6 +912,7 @@ public sealed class MainActivity : Activity
         refreshHeader?.Invoke();
         refresh?.Invoke();
         tick?.Invoke();
+        backdropHost?.NotifyBackdropChanged();
         lastSettings = runtime.Settings;
         var current = scroll;
         int offset = positions[page];

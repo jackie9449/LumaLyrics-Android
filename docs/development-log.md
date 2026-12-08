@@ -2,6 +2,12 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-08 · Android v1.3.24 (versionCode 25)：修复竖屏启动闪退（Dock 初始化空引用）与宿主背景边界括号缺陷
+
+- **闪退根因**：`MainActivity.BuildDock` 在给 `items[index]` 赋值前调用 `Style(...)`，回调立即执行 `ApplyTabState(index)`，读取空引用并在竖屏启动时抛出 `NullReferenceException`。现将标签项赋值提前到注册回调前。
+- **同步修复**：`SelectVisual` 取消拉伸动画后立即复位指示器缩放。`RenderPageOnly` 在 `tick?.Invoke()` 后立即调用 `backdropHost?.NotifyBackdropChanged()`，并保留动画结束后的延迟刷新。`AndroidOverlayCard.SyncHostedSurfaceBounds` 补齐大括号，边界变化时才更新宿主背景边界和窗口轮廓。切换为卡片自行绘制或卡片从窗口分离时清空 `hostedSurface`。
+- **验证范围**：`build-android.ps1 -Configuration Release -Rid android-arm64` 退出码为 0，构建 0 警告、0 错误，ARM64 JNI marshal 符号校验通过。因本地模拟器缺少 `kernel-ranchu` 且无已连接真机，真机和模拟器启动验证仍待完成。
+
 ## 2026-12-08 · Android v1.3.23 (versionCode 24)：底部标签切换不再整页重建，移除顶部标题与权限就绪标志
 
 - **闪烁原因（MainActivity.cs，按源码推断）**：点击底部标签调用 SelectPage → Render，每次都新建整个窗口内容：背景场景 LiquidBackdropHostLayout、底部 Dock 与其 LiquidGlassLensView，再 SetContentView。新场景首帧尚无背景采集，Dock 先按无采集状态绘制，采集完成后再切换到折射玻璃；指示器 Alpha 从 0 起并延后布局；页面主体又从 0.45 透明度渐入。几项叠加表现为整页一闪。
