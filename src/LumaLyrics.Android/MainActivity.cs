@@ -55,6 +55,12 @@ public sealed class MainActivity : Activity
     private AndroidSettings? lastSettings;
     private int page, source, libraryFilter;
     private int? previousPage;
+    private PageShell? shell;
+
+    // Persistent window chrome (backdrop scene, dock, header). A tab switch only replaces the page body so the
+    // glass dock keeps its captured backdrop instead of being rebuilt and flashing on every tab click.
+    private sealed record PageShell(bool Landscape, ScrollView Scroll, string ThemeId, int StyleCount, int CleanupCount,
+        Action<int>? SelectChrome, Action<int>? UpdateHeader);
     private int overlayEditorTab, previewDesktop;
     private View? overlayEditor;
     private bool resumed, renderedLandscape;
@@ -443,6 +449,7 @@ public sealed class MainActivity : Activity
 
     private void ReleaseLiquidScene()
     {
+        shell = null;
         AndroidMotion.Cancel(ref atmosphereAnimator);
         if (backdropHost is { } scene) scene.CaptureEnabled = false;
         backdropHost = null;
@@ -490,16 +497,13 @@ public sealed class MainActivity : Activity
         else stage.SetFitsSystemWindows(true);
         bool landscape = renderedLandscape = IsLandscape;
         View? headerDivider = null;
+        Action<int>? updateHeader = null;
+        var tabRestyles = new List<Action>();
         if (landscape)
         {
             var header = Row(root);
             header.SetGravity(GravityFlags.CenterVertical);
             header.SetPadding(Dp(14), Dp(4), Dp(14), Dp(4));
-            var appTitle = new TextView(this) { Text = "Luma Lyrics", TextSize = 18 };
-            appTitle.SetTextColor(theme.Text);
-            theme.StyleTitle(appTitle);
-            appTitle.SetSingleLine(true);
-            header.AddView(appTitle, new LinearLayout.LayoutParams(-2, -2) { RightMargin = Dp(14) });
             AddTabs(header);
             contentRoot.SetClipToPadding(false);
             headerDivider = Divider(root, 0);
@@ -507,19 +511,19 @@ public sealed class MainActivity : Activity
         else
         {
             var header = Row(root);
-            header.SetGravity(GravityFlags.CenterVertical);
-            header.SetPadding(Dp(18), Dp(8), Dp(14), Dp(page == 0 ? 4 : 6));
-            var title = Label(header, "Luma Lyrics", 23, title: true);
-            title.SetSingleLine(true);
-            title.LayoutParameters = new LinearLayout.LayoutParams(0, -2, 1);
+            header.SetGravity(GravityFlags.End | GravityFlags.CenterVertical);
+            updateHeader = pageIndex => header.SetPadding(Dp(18), Dp(8), Dp(14), Dp(pageIndex == 0 ? 4 : 6));
+            updateHeader(page);
             var permission = Button(header, "", GrantNextPermission, tone: ButtonTone.Tonal,
                 selected: () => !HasAllPermissions(), wrapInRow: true);
             permission.TextSize = 11;
             SetButtonHeight(permission, 40);
             refreshHeader = () =>
             {
+                // The ready state is not shown; the header only appears while a permission still needs granting.
                 bool ready = HasAllPermissions();
-                Set(permission, ready ? "● 权限就绪" : "需授权限 ›");
+                header.Visibility = ready ? ViewStates.Gone : ViewStates.Visible;
+                Set(permission, "需授权限 ›");
                 permission.Clickable = permission.Focusable = !ready;
                 Select(permission, !ready);
             };
@@ -538,6 +542,7 @@ public sealed class MainActivity : Activity
         }
         View? scrim = null;
         FrameLayout? dock = null;
+        Action<int>? dockSelect = null;
         bool? dockShown = null;
         if (!landscape)
         {
@@ -549,7 +554,7 @@ public sealed class MainActivity : Activity
             Style(() => backdrop.Background = theme.DockBackdropScrim());
             stage.AddView(backdrop, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MatchParent, Dp(96), GravityFlags.Bottom));
 
-            dock = BuildDock(motion ? fromPage : page);
+            dock = BuildDock(motion ? fromPage : page, out dockSelect);
             stage.AddView(dock, new FrameLayout.LayoutParams(Dp(320), ViewGroup.LayoutParams.WrapContent,
                 GravityFlags.Bottom | GravityFlags.CenterHorizontal));
             var currentDock = dock;
@@ -582,6 +587,7 @@ public sealed class MainActivity : Activity
                 if (args.Bottom - args.Top != args.OldBottom - args.OldTop) scheduleDockLayout();
             };
 
+        int shellStyleCount = styles.Count, shellCleanupCount = pageMotionCleanup.Count;
         switch (page)
         {
             case 0: Playback(); break;
@@ -589,6 +595,9 @@ public sealed class MainActivity : Activity
             case 2: Preferences(selectingTheme: motion && themeChange); break;
         }
         SetContentView(stage);
+        Action<int>? selectChrome = landscape ? _ => { foreach (var restyle in tabRestyles) restyle(); } : dockSelect;
+        shell = new PageShell(landscape, contentScroll, theme.Theme.Id, shellStyleCount, shellCleanupCount,
+            selectChrome, updateHeader);
         theme.SetSystemBars(Window!);
         if (OperatingSystem.IsAndroidVersionAtLeast(30)) stage.RequestApplyInsets();
         else scheduleDockLayout();
@@ -670,13 +679,15 @@ public sealed class MainActivity : Activity
                 var tab = Button(bar, Pages[i], () => SelectPage(index), trackTheme: false);
                 ((LinearLayout.LayoutParams)tab.LayoutParameters!).Height = ViewGroup.LayoutParams.WrapContent;
                 SetButtonHeight(tab, 38);
-                Style(() => theme.StyleButton(tab, ButtonTone.Tonal, selected: page == index,
-                    cornerRadius: Math.Min(theme.ButtonRadius, 20)));
+                void ApplyTab() => theme.StyleButton(tab, ButtonTone.Tonal, selected: page == index,
+                    cornerRadius: Math.Min(theme.ButtonRadius, 20));
+                tabRestyles.Add(ApplyTab);
+                Style(ApplyTab);
             }
         }
     }
 
-    private FrameLayout BuildDock(int fromPage)
+    private FrameLayout BuildDock(int fromPage, out Action<int> selectPage)
     {
         int selected = page;
         var dock = new FrameLayout(this)
@@ -723,6 +734,8 @@ public sealed class MainActivity : Activity
         });
 
         var items = new View[Pages.Length];
+        var icons = new ImageView[Pages.Length];
+        var labels = new TextView[Pages.Length];
         for (int i = 0; i < Pages.Length; i++)
         {
             int index = i;
@@ -744,16 +757,13 @@ public sealed class MainActivity : Activity
             {
                 TopMargin = Dp(2)
             });
+            icons[index] = icon;
+            labels[index] = label;
             Style(() =>
             {
-                bool active = page == index;
-                item.Selected = active;
                 item.Background = theme.DockTabBackground();
                 item.SetPadding(Dp(4), Dp(5), Dp(4), Dp(5));
-                var foreground = theme.DockTabForeground(active);
-                icon.SetImageDrawable(theme.DockIcon(index, foreground, active));
-                label.SetTextColor(foreground);
-                label.SetTypeface(Typeface.Default, active ? TypefaceStyle.Bold : TypefaceStyle.Normal);
+                ApplyTabState(index);
             });
             item.Click += (_, _) =>
             {
@@ -775,7 +785,55 @@ public sealed class MainActivity : Activity
             indicator.ScaleX = indicator.ScaleY = 1f;
             if (selectedX is int x) indicator.TranslationX = x;
         });
+        selectPage = SelectVisual;
         return dock;
+
+        void ApplyTabState(int index)
+        {
+            bool active = selected == index;
+            items[index].Selected = active;
+            var foreground = theme.DockTabForeground(active);
+            icons[index].SetImageDrawable(theme.DockIcon(index, foreground, active));
+            labels[index].SetTextColor(foreground);
+            labels[index].SetTypeface(Typeface.Default, active ? TypefaceStyle.Bold : TypefaceStyle.Normal);
+        }
+
+        // Moves the active tab in place so the dock and its captured backdrop stay mounted across page changes.
+        void SelectVisual(int index)
+        {
+            if (index == selected) return;
+            selected = index;
+            for (int i = 0; i < items.Length; i++) ApplyTabState(i);
+            var active = items[index];
+            if (active.Width == 0 || active.Height == 0 || selectedX is null) return;
+            indicator.Animate()?.Cancel();
+            AndroidMotion.Cancel(ref stretching);
+            indicator.TranslationY = active.Top;
+            if (AndroidMotion.SystemEnabled) MoveIndicator(indicator.TranslationX, active.Left);
+            else indicator.TranslationX = active.Left;
+            selectedX = active.Left;
+        }
+
+        void MoveIndicator(float startX, int endX)
+        {
+            indicator.TranslationX = startX;
+            indicator.Animate()!.TranslationX(endX)!.SetDuration(220)!
+                .SetInterpolator(AndroidMotion.EmphasizedDecelerate)!.Start();
+            if (!theme.IsLiquid) return;
+            var animation = stretching = ValueAnimator.OfFloat(0f, 1f, 0f)!;
+            animation.SetDuration(220);
+            animation.SetInterpolator(AndroidMotion.StandardEase);
+            animation.Update += (_, _) =>
+            {
+                float bend = ((Java.Lang.Float)animation.AnimatedValue!).FloatValue();
+                indicator.ScaleX = 1f + .07f * bend;
+                indicator.ScaleY = 1f - .04f * bend;
+            };
+            AndroidMotion.Start(animation, ended =>
+            {
+                if (ReferenceEquals(stretching, ended)) stretching = null;
+            });
+        }
 
         void UpdateIndicator()
         {
@@ -792,27 +850,7 @@ public sealed class MainActivity : Activity
             if (selectedX == active.Left) return;
             indicator.Animate()?.Cancel();
             if (selectedX is null && fromPage != selected && AndroidMotion.SystemEnabled)
-            {
-                indicator.TranslationX = items[fromPage].Left;
-                indicator.Animate()!.TranslationX(active.Left)!.SetDuration(220)!
-                    .SetInterpolator(AndroidMotion.EmphasizedDecelerate)!.Start();
-                if (theme.IsLiquid)
-                {
-                    var animation = stretching = ValueAnimator.OfFloat(0f, 1f, 0f)!;
-                    animation.SetDuration(220);
-                    animation.SetInterpolator(AndroidMotion.StandardEase);
-                    animation.Update += (_, _) =>
-                    {
-                        float bend = ((Java.Lang.Float)animation.AnimatedValue!).FloatValue();
-                        indicator.ScaleX = 1f + .07f * bend;
-                        indicator.ScaleY = 1f - .04f * bend;
-                    };
-                    AndroidMotion.Start(animation, ended =>
-                    {
-                        if (ReferenceEquals(stretching, ended)) stretching = null;
-                    });
-                }
-            }
+                MoveIndicator(items[fromPage].Left, active.Left);
             else indicator.TranslationX = active.Left;
             selectedX = active.Left;
         }
@@ -824,7 +862,70 @@ public sealed class MainActivity : Activity
         positions[page] = scroll.ScrollY;
         previousPage = page;
         page = index;
-        Render(true);
+        if (RenderPageOnly()) previousPage = null;
+        else Render(true);
+    }
+
+    private bool RenderPageOnly()
+    {
+        if (shell is not { } s || immersiveMode || scroll is null || !ReferenceEquals(scroll, s.Scroll) ||
+            s.Landscape != IsLandscape || AppThemes.Find(runtime.Settings.UiTheme).Id != s.ThemeId ||
+            pageMotionCleanup.Count < s.CleanupCount || styles.Count < s.StyleCount) return false;
+
+        CancelLibraryReads();
+        cacheLogs = null;
+        pendingCacheRead = reloadCache = null;
+        AndroidMotion.Reset(body);
+        for (int i = s.CleanupCount; i < pageMotionCleanup.Count; i++) pageMotionCleanup[i]();
+        pageMotionCleanup.RemoveRange(s.CleanupCount, pageMotionCleanup.Count - s.CleanupCount);
+        foreach (var view in dialogMotion)
+        {
+            AndroidMotion.Reset(view);
+            AndroidMotion.ResetPressScales(view);
+        }
+        styles.RemoveRange(s.StyleCount, styles.Count - s.StyleCount);
+        refresh = tick = batchRefresh = reloadTrackList = null;
+        fontPackRefresh = null;
+        overlayEditor = null;
+        lastSettings = null;
+
+        int fromPage = previousPage ?? page;
+        bool motion = AndroidMotion.SystemEnabled;
+        var contentScroll = s.Scroll;
+        contentScroll.RemoveAllViews();
+        body = Column();
+        if (s.Landscape) body.SetPadding(Dp(12), Dp(6), Dp(12), Dp(8));
+        else body.SetPadding(Dp(14), Dp(4), Dp(14), Dp(10));
+        contentScroll.AddView(body, -1, -2);
+        contentScroll.ScrollTo(0, 0);
+        if (backdropHost is { } scene) body.LayoutChange += (_, _) => scene.NotifyBackdropChanged();
+        s.UpdateHeader?.Invoke(page);
+        s.SelectChrome?.Invoke(page);
+
+        switch (page)
+        {
+            case 0: Playback(); break;
+            case 1: Library(); break;
+            case 2: Preferences(selectingTheme: false); break;
+        }
+        refreshHeader?.Invoke();
+        refresh?.Invoke();
+        tick?.Invoke();
+        lastSettings = runtime.Settings;
+        var current = scroll;
+        int offset = positions[page];
+        if (offset != 0) current.Post(() => current.ScrollTo(0, offset));
+        if (motion)
+        {
+            AndroidMotion.Enter(body, .7f, 1f, Math.Sign(page - fromPage) * Dp(14), 0f, 200);
+            if (backdropHost is { } animatedScene)
+                body.PostDelayed(() =>
+                {
+                    if (resumed && ReferenceEquals(backdropHost, animatedScene))
+                        animatedScene.NotifyBackdropChanged();
+                }, 230);
+        }
+        return true;
     }
 
     private void Refresh()

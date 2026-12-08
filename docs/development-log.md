@@ -2,6 +2,12 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-08 · Android v1.3.23 (versionCode 24)：底部标签切换不再整页重建，移除顶部标题与权限就绪标志
+
+- **闪烁原因（MainActivity.cs，按源码推断）**：点击底部标签调用 SelectPage → Render，每次都新建整个窗口内容：背景场景 LiquidBackdropHostLayout、底部 Dock 与其 LiquidGlassLensView，再 SetContentView。新场景首帧尚无背景采集，Dock 先按无采集状态绘制，采集完成后再切换到折射玻璃；指示器 Alpha 从 0 起并延后布局；页面主体又从 0.45 透明度渐入。几项叠加表现为整页一闪。
+- **修复**：新增 PageShell，标签切换时保留背景场景、Dock、头部与滚动容器，只替换页面主体（RenderPageOnly）。Dock 通过 SelectVisual 原地更新选中态并滑动指示器，不重建 Style 注册与点按缩放。主题变化、横竖屏、沉浸模式退出仍走完整 Render。页面主体渐入起始透明度由 0.45 调整为 0.7。
+- **界面精简**：删除左上角 Luma Lyrics 标题（竖屏与横屏），删除右上角「● 权限就绪」。权限未齐时保留右上角「需授权限 ›」入口，齐全时头部整行隐藏。设置页脚版本文字未改动。
+- **验证**：uild-android.ps1 -Configuration Release -Rid android-arm64 构建 0 警告、0 错误，JNI 符号校验通过，apt2 确认 ersionName='1.3.23'、ersionCode='24'。**未验证**：本机模拟器镜像缺 kernel-ranchu、无真机，没有看到切换时的实际画面，闪烁是否消失需真机确认。未重跑 Windows 单测（本次只改 Android 项目）。
 ## 2026-12-08 · Android v1.3.22 (versionCode 23)：修复大圆角液态玻璃悬浮歌词方角溢出
 
 - **AndroidOverlayCard.cs**：API 31+ 悬浮窗的系统窗口会在每次绘制前，用窗口背景 Drawable 的 outline 刷新裁剪与背景模糊圆角。此前新建的玻璃 Drawable 在首次绘制前 Bounds 为空，歌词行数或高度变化时 Bounds 也滞后一帧，圆角按空 outline 或旧尺寸取值，大圆角比例下模糊与玻璃出现方角。现在卡片在 ApplySurface 和 OnSizeChanged 中同步写入宿主 Drawable 的 Bounds，并刷新窗口 outline。
