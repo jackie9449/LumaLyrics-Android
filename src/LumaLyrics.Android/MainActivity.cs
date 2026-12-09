@@ -21,7 +21,7 @@ namespace LumaLyrics.Android;
 [Activity(Name = "com.lumalyrics.android.MainActivity", Label = "Luma Lyrics", MainLauncher = true, Exported = true,
     LaunchMode = LaunchMode.SingleTop, EnableOnBackInvokedCallback = true,
     ConfigurationChanges = ConfigChanges.Orientation | ConfigChanges.ScreenSize | ConfigChanges.SmallestScreenSize | ConfigChanges.ScreenLayout | ConfigChanges.UiMode)]
-public sealed class MainActivity : Activity
+public sealed partial class MainActivity : Activity
 {
     private const int AudioRequest = 1, NotificationRequest = 2, BatchDocument = 3, DesktopDocument = 4, FontDocument = 5,
         LogExportDocument = 6;
@@ -64,12 +64,13 @@ public sealed class MainActivity : Activity
     private int overlayEditorTab, previewDesktop;
     private View? overlayEditor;
     private bool resumed, renderedLandscape;
-    private bool immersiveMode, immersiveForcedLandscape, immersiveManualDismissedLandscape;
+    private bool immersiveMode, immersiveForcedLandscape, immersiveForcedPortrait, immersiveManualDismissedLandscape, portraitOpenedFromLandscape;
     private AndroidImmersiveLyricsView? immersiveView;
     private Java.Lang.Object? immersiveBackCallback;
     private int? savedSystemBarsBehavior;
     private string desktopPath = "", batchPath = "";
     private string? pendingFontLanguage;
+    private bool pendingImmersiveFont;
     private Action<string>? pendingFontPreview;
 
     private bool IsLandscape => Resources!.Configuration!.Orientation == global::Android.Content.Res.Orientation.Landscape ||
@@ -96,6 +97,7 @@ public sealed class MainActivity : Activity
         desktopPath = state?.GetString("desktopPath") ?? "";
         batchPath = state?.GetString("batchPath") ?? "";
         pendingFontLanguage = state?.GetString("pendingFontLanguage");
+        pendingImmersiveFont = state?.GetBoolean("pendingImmersiveFont") == true;
         overlayEditorTab = state?.GetInt("overlayEditorTab") ?? 0;
         previewDesktop = state?.GetInt("previewDesktop") ?? 0;
         if (state?.GetIntArray("positions") is { Length: 3 } savedPos) Array.Copy(savedPos, positions, 3);
@@ -105,8 +107,10 @@ public sealed class MainActivity : Activity
         bool requested = Intent?.GetBooleanExtra("immersive", false) == true;
         bool restoredMode = state?.GetBoolean("immersiveMode") == true;
         bool restoredForced = state?.GetBoolean("immersiveForcedLandscape") == true;
-        if (!openLogs && ((restoredMode && (restoredForced || IsLandscape)) || (state is null && requested)))
-            EnterImmersiveMode(restoredForced || (state is null && requested));
+        bool restoredPortrait = state?.GetBoolean("immersiveForcedPortrait") == true;
+        if (!openLogs && ((restoredMode && (restoredForced || restoredPortrait || IsLandscape)) || (state is null && requested)))
+            EnterImmersiveMode(restoredForced || (state is null && requested), restoredPortrait,
+                state?.GetBoolean("portraitOpenedFromLandscape") == true);
         else if (!openLogs && ShouldEnterLandscapeImmersive())
             EnterImmersiveMode(forcedLandscape: false);
         else Render(false);
@@ -169,6 +173,8 @@ public sealed class MainActivity : Activity
         if (!immersiveMode && scroll is not null) positions[page] = scroll.ScrollY;
         state.PutBoolean("immersiveMode", immersiveMode);
         state.PutBoolean("immersiveForcedLandscape", immersiveForcedLandscape);
+        state.PutBoolean("immersiveForcedPortrait", immersiveForcedPortrait);
+        state.PutBoolean("portraitOpenedFromLandscape", portraitOpenedFromLandscape);
         state.PutBoolean("immersiveManualDismissedLandscape", immersiveManualDismissedLandscape);
         state.PutInt("page", page);
         state.PutString("batchSource", Sources[source]);
@@ -176,6 +182,7 @@ public sealed class MainActivity : Activity
         state.PutString("desktopPath", desktopPath);
         state.PutString("batchPath", batchPath);
         state.PutString("pendingFontLanguage", pendingFontLanguage);
+        state.PutBoolean("pendingImmersiveFont", pendingImmersiveFont);
         state.PutInt("overlayEditorTab", overlayEditorTab);
         state.PutInt("previewDesktop", previewDesktop);
         state.PutIntArray("positions", positions);
@@ -191,8 +198,12 @@ public sealed class MainActivity : Activity
         if (!IsLandscape) immersiveManualDismissedLandscape = false;
         if (immersiveMode)
         {
-            if (!immersiveForcedLandscape && !IsLandscape) ExitImmersiveMode();
-            else if (resumed) ApplyImmersiveWindow();
+            if (!immersiveForcedLandscape && !immersiveForcedPortrait && !IsLandscape) ExitImmersiveMode();
+            else if (resumed)
+            {
+                ApplyImmersiveWindow();
+                immersiveView?.Refresh();
+            }
             return;
         }
         if (Window is { } window) theme.SetSystemBars(window);
@@ -267,7 +278,7 @@ public sealed class MainActivity : Activity
     private bool ShouldEnterLandscapeImmersive() =>
         runtime.Settings.AutoImmersiveOnLandscape && IsLandscape && page == 0 && !immersiveManualDismissedLandscape;
 
-    private void EnterImmersiveMode(bool forcedLandscape)
+    private void EnterImmersiveMode(bool forcedLandscape, bool forcedPortrait = false, bool restoredFromLandscape = false)
     {
         if (!immersiveMode)
         {
@@ -283,10 +294,12 @@ public sealed class MainActivity : Activity
             immersiveMode = true;
         }
 
-        if (forcedLandscape)
+        if (forcedLandscape || forcedPortrait)
         {
-            immersiveForcedLandscape = true;
-            RequestedOrientation = ScreenOrientation.SensorLandscape;
+            immersiveForcedLandscape = forcedLandscape;
+            immersiveForcedPortrait = forcedPortrait && !forcedLandscape;
+            portraitOpenedFromLandscape = immersiveForcedPortrait && (IsLandscape || restoredFromLandscape);
+            RequestedOrientation = immersiveForcedPortrait ? ScreenOrientation.SensorPortrait : ScreenOrientation.SensorLandscape;
         }
         MountImmersiveView();
         ApplyImmersiveWindow();
@@ -337,10 +350,10 @@ public sealed class MainActivity : Activity
     private void ExitImmersiveMode(bool manual = false)
     {
         if (!immersiveMode) return;
-        immersiveManualDismissedLandscape = manual && (IsLandscape || immersiveForcedLandscape);
+        immersiveManualDismissedLandscape = manual && (IsLandscape || immersiveForcedLandscape || portraitOpenedFromLandscape);
         UnregisterImmersiveBack();
         ReleaseImmersiveView();
-        immersiveMode = immersiveForcedLandscape = false;
+        immersiveMode = immersiveForcedLandscape = immersiveForcedPortrait = portraitOpenedFromLandscape = false;
         if (Window is { } window)
         {
             window.ClearFlags(WindowManagerFlags.KeepScreenOn);
@@ -1040,7 +1053,7 @@ public sealed class MainActivity : Activity
         AndroidThemeRenderer.TransportGlyph? pulsingIcon = null;
         Track? progressTrack = null;
         int lastProgress = -1;
-        bool hasLyricsBinding = false;
+        bool hasPlaybackBinding = false;
         var times = Row(hero);
         var elapsed = Label(times, "", 12, muted: true);
         elapsed.FontFeatureSettings = "tnum";
@@ -1055,20 +1068,13 @@ public sealed class MainActivity : Activity
         var play = TransportButton(transport, "播放", PlaybackAction, () => Control(PlaybackAction()), primary: true);
         var next = TransportButton(transport, "下一首", () => "next", () => Control("next"));
 
-        Button(hero, "横屏沉浸歌词", () => EnterImmersiveMode(forcedLandscape: true), tone: ButtonTone.Tonal);
+        var immersiveEntrances = Row(hero);
+        Button(immersiveEntrances, "竖屏沉浸歌词",
+            () => EnterImmersiveMode(forcedLandscape: false, forcedPortrait: true), tone: ButtonTone.Tonal);
+        Button(immersiveEntrances, "横屏沉浸歌词",
+            () => EnterImmersiveMode(forcedLandscape: true), tone: ButtonTone.Tonal);
 
         var stage = CardIn(right);
-        stage.SetMinimumHeight(Dp(landscape ? 210 : 180));
-        int lyricPadding = Dp(landscape ? 20 : 16);
-        stage.SetPadding(Dp(13), lyricPadding, Dp(13), lyricPadding);
-        stage.SetGravity(GravityFlags.CenterVertical);
-        var line = Label(stage, "", 22);
-        line.SetTypeface(null, TypefaceStyle.Bold);
-        var translation = Label(stage, "", 17);
-        Style(() => translation.SetTextColor(theme.Accent));
-        var following = Label(stage, "", 15, muted: true);
-        foreach (var label in new[] { line, translation, following }) label.Gravity = GravityFlags.Center;
-        Divider(stage, landscape ? 10 : 8);
         var songOffset = ValueHeading(stage, "本曲偏移", 13, heading: true);
         var (resetSongOffset, offsetSteps) = OffsetControls(stage, global: false);
         var syncInfo = Label(stage, "", 12, muted: true);
@@ -1105,14 +1111,11 @@ public sealed class MainActivity : Activity
         {
             artworkFade.Dispose();
             AndroidMotion.Reset(artBox);
-            AndroidMotion.Reset(line);
-            AndroidMotion.Reset(translation);
-            AndroidMotion.Reset(following);
             SetFadedVisibility(scripts, showScripts == true, 180, animate: false);
             ResetPulse();
             AndroidMotion.Cancel(ref progressAnimator);
             displayed = null;
-            hasArtworkBinding = hasLyricsBinding = false;
+            hasArtworkBinding = hasPlaybackBinding = false;
             artworkPlaying = null;
             lastProgress = -1;
         });
@@ -1166,7 +1169,7 @@ public sealed class MainActivity : Activity
                 play.ContentDescription = playLabel;
                 ResetPulse();
                 var icon = SetTransportIcon(play, PlaybackAction(), primary: true);
-                if (motion && hasLyricsBinding && play.Enabled)
+                if (motion && hasPlaybackBinding && play.Enabled)
                 {
                     pulsingIcon = icon;
                     icon.SetPulse(0f);
@@ -1233,11 +1236,7 @@ public sealed class MainActivity : Activity
             }
             Set(elapsed, Time(frame.PositionMs));
             Set(total, Time(duration));
-            bool motion = hasLyricsBinding && runtime.EffectiveOverlayAppearance.Animations && AndroidMotion.SystemEnabled;
-            Line(line, frame.Instrumental ? "" : frame.PrimaryLine.Length == 0 ? frame.StatusText : frame.PrimaryLine, motion, 240);
-            Line(translation, frame.TranslationLine, motion, 220);
-            Line(following, frame.NextLine, motion, 200);
-            hasLyricsBinding = true;
+            hasPlaybackBinding = true;
         };
     }
 
@@ -2093,7 +2092,7 @@ public sealed class MainActivity : Activity
         var immersive = Card("沉浸歌词");
         var autoImmersive = Toggle(immersive, "横屏时自动进入沉浸歌词", s => s.AutoImmersiveOnLandscape,
             (s, enabled) => s with { AutoImmersiveOnLandscape = enabled });
-        Label(immersive, "沉浸歌词默认布局", 14, title: true);
+        Label(immersive, "横屏沉浸歌词默认布局", 14, title: true);
         var immersiveLayouts = SegmentTrack(immersive);
         var immersiveSplit = SegmentButton(immersiveLayouts, "分栏封面",
             () => runtime.UpdateSettings(s => s with { ImmersiveLayout = "split" }),
@@ -2101,6 +2100,8 @@ public sealed class MainActivity : Activity
         var immersiveCentered = SegmentButton(immersiveLayouts, "纯居中大字",
             () => runtime.UpdateSettings(s => s with { ImmersiveLayout = "centered" }),
             () => runtime.Settings.ImmersiveLayout == "centered");
+
+        var refreshImmersiveFonts = BuildImmersiveFontControls(immersive);
 
         var diagnostics = Card("诊断与日志");
         var verbose = Toggle(diagnostics, "详细诊断日志", s => s.VerboseDiagnostics,
@@ -2127,6 +2128,7 @@ public sealed class MainActivity : Activity
             notifications(state.Notifications ? "已授权" : "去授权 ›");
             verbose();
             autoImmersive();
+            refreshImmersiveFonts();
             Select(immersiveSplit, runtime.Settings.ImmersiveLayout == "split", ButtonTone.Segment);
             Select(immersiveCentered, runtime.Settings.ImmersiveLayout == "centered", ButtonTone.Segment);
             long now = System.Environment.TickCount64;
@@ -2692,11 +2694,18 @@ public sealed class MainActivity : Activity
         fontPackRefresh(runtime.FontPacks.Progress);
     }
 
-    private void ShowFontPickerDialog(string languageTag, Action<string> onFontSelected, bool adding = false)
+    private void ShowFontPickerDialog(string languageTag, Action<string> onFontSelected, bool adding = false, bool immersive = false)
     {
         fontPickerDialog?.Dismiss();
         var language = LyricFontLanguages.Get(languageTag);
-        var appearance = runtime.EffectiveOverlayAppearance;
+        OverlayAppearance CurrentAppearance() => immersive
+            ? AndroidImmersiveFonts.Resolve(runtime.Settings).Appearance : runtime.EffectiveOverlayAppearance;
+        void SelectFont(string id)
+        {
+            if (immersive) SetImmersiveLanguageFont(language.Tag, id);
+            else runtime.SetFontForLanguage(language.Tag, id);
+        }
+        var appearance = CurrentAppearance();
         string? selected = adding ? null : AndroidOverlayFonts.EffectiveFontId(appearance, language.Tag);
         string dataRoot = runtime.DataRoot;
         var panel = Column();
@@ -2716,7 +2725,7 @@ public sealed class MainActivity : Activity
         Button(panel, "导入本地字体", () =>
         {
             dialog.Dismiss();
-            ChooseFontFile(language.Tag, onFontSelected);
+            ChooseFontFile(language.Tag, onFontSelected, immersive);
         }, tone: ButtonTone.Tonal, trackTheme: false);
         var lifetime = new CancellationTokenSource();
         var token = lifetime.Token;
@@ -2808,7 +2817,7 @@ public sealed class MainActivity : Activity
                 row.Clickable = row.Focusable = true;
                 row.Click += (_, _) =>
                 {
-                    runtime.SetFontForLanguage(language.Tag, option.Id);
+                    SelectFont(option.Id);
                     onFontSelected(language.Tag);
                     dialog.Dismiss();
                 };
@@ -2852,19 +2861,21 @@ public sealed class MainActivity : Activity
                     PickerLabel(text, $"{font.Name} · {font.StyleTag}", 14);
                     downloadButtons.Add(Button(row, $"{font.ApproxBytes / 1_000_000d:F1} MB 下载", () =>
                     {
-                        var before = runtime.EffectiveOverlayAppearance;
+                        var before = CurrentAppearance();
+                        string source = runtime.Settings.ImmersiveFont?.Source ?? AndroidImmersiveFonts.Custom;
                         string previous = AndroidOverlayFonts.EffectiveFontId(before, language.Tag);
                         runtime.FontPacks.StartDownloadSingle(font.Id, id =>
                         {
-                            var current = runtime.EffectiveOverlayAppearance;
-                            if (current.Preset == before.Preset &&
+                            var current = CurrentAppearance();
+                            if ((!immersive || source == (runtime.Settings.ImmersiveFont?.Source ?? AndroidImmersiveFonts.Custom)) &&
+                                current.Preset == before.Preset &&
                                 AndroidOverlayFonts.EffectiveFontId(current, language.Tag) == previous)
                             {
-                                runtime.SetFontForLanguage(language.Tag, id);
+                                SelectFont(id);
                                 onFontSelected(language.Tag);
                             }
                             if (token.IsCancellationRequested) return;
-                            selected = AndroidOverlayFonts.EffectiveFontId(runtime.EffectiveOverlayAppearance, language.Tag);
+                            selected = AndroidOverlayFonts.EffectiveFontId(CurrentAppearance(), language.Tag);
                             _ = LoadRows();
                         });
                     }, trackTheme: false, wrapInRow: true));
@@ -2937,10 +2948,11 @@ public sealed class MainActivity : Activity
         ShowDialog(dialog);
     }
 
-    private void ChooseFontFile(string language, Action<string> onFontSelected)
+    private void ChooseFontFile(string language, Action<string> onFontSelected, bool immersive)
     {
         pendingFontLanguage = language;
         pendingFontPreview = onFontSelected;
+        pendingImmersiveFont = immersive;
         Choose(FontDocument);
     }
 
@@ -3026,6 +3038,8 @@ public sealed class MainActivity : Activity
         {
             string? language = pendingFontLanguage;
             var onFontSelected = pendingFontPreview;
+            bool immersive = pendingImmersiveFont;
+            pendingImmersiveFont = false;
             pendingFontLanguage = null;
             pendingFontPreview = null;
             if (resultCode != Result.Ok || data is null) return;
@@ -3040,7 +3054,7 @@ public sealed class MainActivity : Activity
                 }
             }
             if (sources.Count == 0 && data.Data?.ToString() is { } single) sources.Add(single);
-            if (sources.Count > 0) ImportOverlayFonts(sources, language, onFontSelected);
+            if (sources.Count > 0) ImportOverlayFonts(sources, language, onFontSelected, immersive);
             return;
         }
         if (resultCode != Result.Ok || data?.Data is not { } uri) return;
@@ -3062,11 +3076,18 @@ public sealed class MainActivity : Activity
         Refresh();
     }
 
-    private async void ImportOverlayFonts(IReadOnlyList<string> pathsOrUris, string? language, Action<string>? onFontSelected)
+    private async void ImportOverlayFonts(IReadOnlyList<string> pathsOrUris, string? language, Action<string>? onFontSelected, bool immersive)
     {
         try
         {
-            var imported = await runtime.ImportFontFilesAsync(pathsOrUris, language);
+            var imported = immersive
+                ? await Task.Run(() => AndroidOverlayFonts.ImportBatchAsync(this, runtime.DataRoot, pathsOrUris))
+                : await runtime.ImportFontFilesAsync(pathsOrUris, language);
+            if (immersive)
+            {
+                AndroidOverlayFonts.InvalidateCache();
+                SetImmersiveLanguageFont(language ?? LyricFontLanguages.SystemLanguage, imported[0]);
+            }
             if (language is not null) onFontSelected?.Invoke(language);
             string appliedDisplayName = AndroidOverlayFontCatalog.DisplayName(imported[0]);
             string message = imported.Count == 1 ? "已导入并选用字体" : $"已导入 {imported.Count} 款字体，并选用 {appliedDisplayName}";
@@ -3635,15 +3656,6 @@ public sealed class MainActivity : Activity
             .SetInterpolator(AndroidMotion.EmphasizedDecelerate);
         if (!visible) motion.WithEndAction(new Java.Lang.Runnable(() => Show(view, false)));
         motion.Start();
-    }
-
-    private static void Line(TextView view, string text, bool animate, long duration)
-    {
-        bool changed = view.Text != text;
-        Set(view, text);
-        Show(view, text.Length != 0);
-        if (!animate || (changed && text.Length == 0)) AndroidMotion.Reset(view);
-        else if (changed) AndroidMotion.AnimateLyricTextIn(view, 4f, .45f, duration);
     }
 
     private static void Set(TextView target, string text)

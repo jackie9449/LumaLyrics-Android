@@ -407,12 +407,8 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
     public void StyleTitle(TextView title)
     {
-        title.SetTypeface(Theme.Id == "paper" ? Typeface.Serif : Typeface.Default, TypefaceStyle.Bold);
-        if (Theme.Id == "bauhaus")
-        {
-            title.SetTypeface(Typeface.Create(Typeface.Default, 900, false), TypefaceStyle.Normal);
-            title.SetShadowLayer(.7f, 0, 0, Text);
-        }
+        title.Typeface = AndroidAppThemeTypography.TitleTypeface(Theme.Id);
+        if (Theme.Id == "bauhaus") title.SetShadowLayer(.7f, 0, 0, Text);
     }
 
     public void SetSystemBars(Window window)

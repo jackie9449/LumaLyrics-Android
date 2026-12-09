@@ -100,22 +100,24 @@ public static partial class AutomaticLyricsMatcher
         var track=TrackMetadata.FromAppleSession(input);bool vocals=HasVocalEvidence(track,candidates);
         return candidates.Select(c=>DecideCore(track,c,vocals)).OrderByDescending(d=>d.MatchScore).First().Reason;
     }
-    public static AutomaticLyricsChoice? Select(Track input,IReadOnlyList<LyricsCandidate> candidates)
+    public static AutomaticLyricsChoice? Select(Track input,IReadOnlyList<LyricsCandidate> candidates,string? preferredProvider=null)
     {
         var track=TrackMetadata.FromAppleSession(input);bool vocals=HasVocalEvidence(track,candidates);var ranked=new List<AutomaticLyricsChoice>();
         foreach(var candidate in candidates){var decision=DecideCore(track,candidate,vocals);if(decision.Accepted)ranked.Add(new(candidate,decision.Assessment!,decision.MatchScore){UsesJapaneseReading=decision.UsesJapaneseReading});}
-        return ranked.OrderByDescending(x=>x.MatchScore).ThenByDescending(x=>x.Assessment.Synced)
+        return ranked.OrderByDescending(x=>preferredProvider is not null && !x.Candidate.Instrumental && x.Candidate.ProviderName==preferredProvider)
+            .ThenByDescending(x=>x.MatchScore).ThenByDescending(x=>x.Assessment.Synced)
             .ThenBy(x=>x.UsesJapaneseReading).ThenByDescending(x=>x.Assessment.Quality).ThenBy(x=>Math.Abs((x.Candidate.Track.DurationMs??0)-(track.DurationMs??0)))
             .ThenBy(x=>x.Candidate.Id).FirstOrDefault();
     }
 
     // Called after the timed search chain. Evaluate the source text without modifying its lyrics.
-    public static LyricsCandidate? SelectStatic(Track input,IReadOnlyList<LyricsCandidate> candidates)
+    public static LyricsCandidate? SelectStatic(Track input,IReadOnlyList<LyricsCandidate> candidates,string? preferredProvider=null)
     {
         var track=TrackMetadata.FromAppleSession(input);
         foreach(var score in candidates.Where(c=>!c.Instrumental && !InstrumentalTitle().IsMatch(c.Track.Title))
             .Select(c=>MatchRules.Score(track,c)).Where(score=>RecordingRejection(track,score) is null)
-            .OrderByDescending(score=>score.Score).ThenBy(score=>score.UsesJapaneseReading)
+            .OrderByDescending(score=>preferredProvider is not null && score.Candidate.ProviderName==preferredProvider)
+            .ThenByDescending(score=>score.Score).ThenBy(score=>score.UsesJapaneseReading)
             .ThenBy(score=>Math.Abs(score.Candidate.Track.DurationMs!.Value-track.DurationMs!.Value)).ThenBy(score=>score.Candidate.Id))
         {
             var candidate=score.Candidate;

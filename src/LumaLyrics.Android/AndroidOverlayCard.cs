@@ -83,7 +83,8 @@ internal sealed class AndroidOverlayCard : LinearLayout
             {
                 "Left" => GravityFlags.Start, "Right" => GravityFlags.End, _ => GravityFlags.CenterHorizontal
             };
-            view.SetTextColor(WithOpacity(Color.ParseColor(color), alpha));
+            var textColor = Color.ParseColor(color);
+            view.SetTextColor(WithOpacity(textColor, alpha));
             var parameters = (LayoutParams)view.LayoutParameters!;
             int expectedTopMargin = view == primary ? 0 : Dp((float)appearance.LineGap);
             if (parameters.TopMargin != expectedTopMargin)
@@ -92,8 +93,34 @@ internal sealed class AndroidOverlayCard : LinearLayout
                 view.LayoutParameters = parameters;
             }
             float strength = appearance.Shadow ? (float)appearance.ShadowStrength : 0;
-            view.SetShadowLayer(Dp(4) * strength, 0, Dp(2) * strength, WithOpacity(Color.Black, strength));
+            if (appearance.Material == "liquid" && appearance.AdaptiveContrast &&
+                !appearance.Transparent && appearance.Opacity > 0)
+            {
+                // Cross-window blur can leave a white backdrop practically white. A small, symmetric
+                // halo follows the glyphs (including translation and next-line text) instead of adding
+                // opacity to the entire card. A downwards-only shadow leaves the upper strokes exposed.
+                var halo = RelativeLuminance(textColor) > .179f ? Color.Black : Color.White;
+                float scale = Resources!.DisplayMetrics!.Density;
+                float haloRadius = (1.35f + .55f * strength) * scale;
+                float haloOpacity = (.86f + .14f * strength) * alpha;
+                view.SetShadowLayer(haloRadius, 0, 0, WithOpacity(halo, haloOpacity));
+            }
+            else
+            {
+                view.SetShadowLayer(Dp(4) * strength, 0, Dp(2) * strength, WithOpacity(Color.Black, strength));
+            }
         }
+    }
+
+    private static float RelativeLuminance(Color color)
+    {
+        static float Linear(int channel)
+        {
+            float value = channel / 255f;
+            return value <= .04045f ? value / 12.92f : MathF.Pow((value + .055f) / 1.055f, 2.4f);
+        }
+
+        return .2126f * Linear(color.R) + .7152f * Linear(color.G) + .0722f * Linear(color.B);
     }
 
     public void ShowLines(string original, string translated, string following, string? originalLanguage = null)

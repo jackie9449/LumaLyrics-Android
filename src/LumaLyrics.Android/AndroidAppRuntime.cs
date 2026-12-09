@@ -10,7 +10,7 @@ using OperationCanceledException = System.OperationCanceledException;
 
 namespace LumaLyrics.Android;
 
-public sealed record AndroidSettings
+public sealed partial record AndroidSettings
 {
     private OverlayAppearance? appearance;
     public OverlayAppearance OverlayAppearance
@@ -113,6 +113,7 @@ public sealed class AndroidAppRuntime
     private readonly string settingsPath, databasePath;
     private readonly ResilientLyricsProvider provider;
     private readonly TranslationWorkflow workflow;
+    private readonly AndroidAnchoredAlbumLookup anchoredAlbum;
     private readonly PlaybackClock clock = new();
     private readonly RequestVersion version = new();
     private readonly PlaybackHistoryStore history;
@@ -187,11 +188,12 @@ public sealed class AndroidAppRuntime
         }
         history = new(DataRoot, Log);
         var community = new NetEaseTranslationProvider(log: Log);
-        provider = new(secondary: community, log: Log);
+        provider = new(secondary: community, log: Log, preferNetEase: true);
         workflow = new(DataRoot, community);
+        anchoredAlbum = new(community);
         Media = new(context, Log, () => Settings.PreferredPackage);
         Batch = new(context, databasePath, provider, history, Log, () => Volatile.Read(ref foregroundLookup) != 0,
-            workflow, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations, () => Media.Latest?.Track);
+            workflow, anchoredAlbum, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations, () => Media.Latest?.Track);
         Batch.Cached += track =>
         {
             if (track == media?.Track && (binding is null || binding.StaticFallback)) BeginLookup();
@@ -676,12 +678,18 @@ public sealed class AndroidAppRuntime
                     token.ThrowIfCancellationRequested();
                     if (candidates is LyricsLookupResult { TranslationCandidates: { Count: > 0 } translationsFound })
                         lookupTranslations = translationsFound;
-                    var choice = AutomaticLyricsMatcher.Select(track, candidates) ?? ExplicitInstrumentalMetadata.TryConfirm(track, candidates);
+                    var choice = AutomaticLyricsMatcher.Select(track, candidates, provider.PreferredProvider) ?? ExplicitInstrumentalMetadata.TryConfirm(track, candidates);
                     current = choice is { Candidate: var best }
                         ? lyrics.Save(track, best.Content, best.SourceLabel, false, best.Instrumental,
                             providerJson: best.RawJson, preserveReliable: true)
-                        : lyrics.SaveStaticFallback(track, candidates) ?? lyrics.FindReadOnly(track);
-                    string source = choice?.Candidate.SourceLabel ?? (current?.StaticFallback == true ? "static fallback" : "none");
+                        : lyrics.SaveStaticFallback(track, candidates, preferredProvider: provider.PreferredProvider) ?? lyrics.FindReadOnly(track);
+                    if (current is null)
+                    {
+                        Interlocked.Increment(ref foregroundLookup);
+                        try { current = await anchoredAlbum.TrySaveOriginalAsync(lyrics, track, token) ?? lyrics.FindReadOnly(track); }
+                        finally { Interlocked.Decrement(ref foregroundLookup); }
+                    }
+                    string source = choice?.Candidate.SourceLabel ?? current?.DisplaySource ?? "none";
                     Log.Debug("AndroidLyrics", $"Lookup completed: candidates={candidates.Count}, source={Log.Sanitize(source)}.");
                     PublishBinding(current, current is null ? "暂无可用歌词" : "");
                     if (current is not null && current != previous) Publish(() =>
@@ -706,6 +714,12 @@ public sealed class AndroidAppRuntime
                         if (result.Lookup.State == TranslationLookupState.TransientError) Log.Warn("AndroidLyrics", message);
                         else Log.Debug("AndroidLyrics", message);
 
+                        if (result.Lookup.State is TranslationLookupState.NotFound or TranslationLookupState.Mismatch)
+                        {
+                            Interlocked.Increment(ref foregroundLookup);
+                            try { await anchoredAlbum.TrySaveTranslationAsync(lyrics, translations, track, token); }
+                            finally { Interlocked.Decrement(ref foregroundLookup); }
+                        }
                         var fresh = lyrics.FindReadOnly(track);
                         if (fresh?.Id != current.Id || fresh.Raw != current.Raw)
                         {
@@ -825,7 +839,7 @@ public sealed class AndroidAppRuntime
         var track = media?.Track;
         var position = clock.PositionMs;
         var playing = media?.Status ?? PlayState.Closed;
-        var defaultLanguage = EffectiveOverlayAppearance.FontLanguage;
+        var defaultLanguage = AndroidImmersiveFonts.Resolve(Settings).Appearance.FontLanguage;
         if (binding?.Instrumental == true)
             return new([], -1, false, true, "", track, playing, position, defaultLanguage);
 

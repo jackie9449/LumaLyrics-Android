@@ -9,7 +9,8 @@ public sealed record LibraryProgress(int Total,int Cached,int Unavailable,int Er
     public int Pending=>Math.Max(0,Total-Cached-Unavailable-Errors-Manual);
     public override string ToString()=>$"资料库 {Total} 首 · 动态歌词 {Synced} · 纯音乐 {Instrumental} · 手动保留 {Manual}\n待处理 {Pending} · 待补齐 {Unavailable} · 网络待重试 {Errors}\n{Message}";
 }
-public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provider,Func<bool>? foregroundBusy=null,TimeSpan? pacing=null,AppLog? log=null)
+public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provider,Func<bool>? foregroundBusy=null,TimeSpan? pacing=null,AppLog? log=null,
+    Func<Track,CancellationToken,Task<LyricsCandidate?>>? anchoredFallback=null)
 {
     const int BatchConcurrency=3;
     public static string PausePath(string databasePath)=>Path.Combine(Path.GetDirectoryName(Path.GetFullPath(databasePath))!,"library-prefetch.pause");
@@ -85,7 +86,7 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
             var staged=provider as ResilientLyricsProvider;
             var interval=pacing??(staged is null?TimeSpan.FromMilliseconds(200):TimeSpan.Zero);
             bool sweepRateLimited=false;
-            if(staged is not null && recordings.Length>1 && (!maximum.HasValue || maximum.Value>1))
+            if(staged is {PreferredProvider:null} && recordings.Length>1 && (!maximum.HasValue || maximum.Value>1))
             {
                 foreach(var recording in recordings)
                 {
@@ -171,6 +172,12 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
                         }
                         catch(Exception e) when(e is LyricsProviderException or HttpRequestException){error=e;}
 
+                        LyricsCandidate? albumFallback=null;
+                        if(error is null && anchoredFallback is not null &&
+                            AutomaticLyricsMatcher.Select(track,candidates,staged?.PreferredProvider) is null &&
+                            ExplicitInstrumentalMetadata.TryConfirm(track,candidates) is null &&
+                            AutomaticLyricsMatcher.SelectStatic(track,candidates,staged?.PreferredProvider) is null)
+                            albumFallback=await anchoredFallback(track,batchToken);
                         await dbGate.WaitAsync(batchToken);
                         try
                         {
@@ -178,11 +185,11 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
                             batchToken.ThrowIfCancellationRequested();
                             if(error is null)
                             {
-                                var selected=AutomaticLyricsMatcher.Select(track,candidates) ?? ExplicitInstrumentalMetadata.TryConfirm(track,candidates);
+                                var selected=AutomaticLyricsMatcher.Select(track,candidates,staged?.PreferredProvider) ?? ExplicitInstrumentalMetadata.TryConfirm(track,candidates);
                                 if (log?.VerboseEnabled == true)
                                     LyricsLookupDiagnosis.Trace(log,"Prefetch","complete lookup",lookupStarted,track,candidates,
-                                        selected?.Candidate??AutomaticLyricsMatcher.SelectStatic(track,candidates));
-                                SaveResult(recording,candidates,selected);
+                                        selected?.Candidate??AutomaticLyricsMatcher.SelectStatic(track,candidates,staged?.PreferredProvider));
+                                SaveResult(recording,candidates,selected,albumFallback);
                                 consecutiveErrors=0;
                             }
                             else
@@ -236,7 +243,7 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
                 while(foregroundBusy?.Invoke()==true)await Task.Delay(250,checkToken);
                 checkToken.ThrowIfCancellationRequested();
             }
-            void SaveResult(IEnumerable<LibraryQueueItem> recording,IReadOnlyList<LyricsCandidate> candidates,AutomaticLyricsChoice? selected)
+            void SaveResult(IEnumerable<LibraryQueueItem> recording,IReadOnlyList<LyricsCandidate> candidates,AutomaticLyricsChoice? selected,LyricsCandidate? albumFallback=null)
             {
                 var representative=recording.First();
                 if(!repository.IsCurrentLibraryMember(representative))return;
@@ -244,7 +251,10 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
                 var saved=selected is {} best
                     ?repository.Save(track,best.Candidate.Content,best.Candidate.SourceLabel+" · 自动检查",false,best.Candidate.Instrumental,
                         providerJson:best.Candidate.RawJson,expectedLibrary:representative,preserveReliable:true)
-                    :repository.SaveStaticFallback(track,candidates,representative);
+                    :albumFallback is {} albumBest
+                        ?repository.Save(track,albumBest.Content,albumBest.SourceLabel+" · 专辑位置核验",false,
+                            providerJson:albumBest.RawJson,expectedLibrary:representative,onlyIfMissing:true)
+                        :repository.SaveStaticFallback(track,candidates,representative,staged?.PreferredProvider);
                 var binding=saved??repository.FindReadOnly(track);
                 foreach(var item in recording)
                 {
@@ -254,9 +264,9 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
                     repository.RecordLookupFailure(item.Track,reason,selected is null && LyricsLookupDiagnosis.Unavailable(candidates),
                         candidates.Count==0,expectedLibrary:item);
                 }
-                if(saved is {Manual:false} && (selected is not null || saved.StaticFallback))Cached?.Invoke(track);
+                if(saved is {Manual:false} && (selected is not null || saved.StaticFallback || albumFallback is not null && QualityOf(saved,track)))Cached?.Invoke(track);
                 if(selected?.Candidate.Instrumental==true)instrumental++;
-                else if(selected is not null)synced++;
+                else if(selected is not null || albumFallback is not null && binding is {Manual:false} && QualityOf(binding,track))synced++;
                 else if(LyricsLookupDiagnosis.Unavailable(candidates))errors++;
                 else unavailable++;
             }

@@ -129,7 +129,8 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         if (detached) return;
         var frame = runtime.ImmersiveFrame();
         var settings = runtime.Settings;
-        var appearance = runtime.EffectiveOverlayAppearance;
+        var typography = AndroidImmersiveFonts.Resolve(settings);
+        var appearance = typography.Appearance;
         bool motion = MotionEnabled;
         bool resetMotion = motionWasEnabled && !motion;
         motionWasEnabled = motion;
@@ -151,11 +152,14 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             userScrolling = false;
         }
         artwork = newArtwork;
-        bool changeLayout = layout != settings.ImmersiveLayout;
+        bool portrait = Resources?.Configuration?.Orientation != global::Android.Content.Res.Orientation.Landscape;
+        string desiredLayout = portrait ? "portrait" : settings.ImmersiveLayout;
+        bool changeLayout = layout != desiredLayout;
         bool firstLayout = layout is null;
         if (changeLayout)
         {
-            layout = settings.ImmersiveLayout;
+            layout = desiredLayout;
+            splitButton.Visibility = centeredButton.Visibility = portrait ? ViewStates.Gone : ViewStates.Visible;
             BuildStage();
             if (!firstLayout && motion) AndroidMotion.Enter(stage, 0f, 1f, 0f, Dp(8), 220);
         }
@@ -174,8 +178,8 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         track = frame.CurrentTrack;
         bool rebuild = changeLayout || newTrack || !ReferenceEquals(lines, frame.Lines) ||
             fontAppearance != appearance || script != settings.ChineseScript;
-        bool resizing = fontSize != settings.ImmersiveFontSizeSp;
-        fontSize = settings.ImmersiveFontSizeSp;
+        bool resizing = fontSize != typography.SizeSp;
+        fontSize = typography.SizeSp;
         synced = frame.IsSynced;
         if (rebuild)
         {
@@ -183,7 +187,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             hasTranslation = lines.Any(line => line.Translation.Length > 0);
             script = settings.ChineseScript;
             fontAppearance = appearance;
-            BuildLyrics(frame, appearance);
+            BuildLyrics(frame, appearance, typography.AppThemeId is { } id ? AndroidAppThemeTypography.TitleTypeface(id) : null);
         }
         else if (rows.Count == 0 && lyricsColumn?.GetChildAt(0) is TextView status)
             Text(status, frame.Instrumental ? "" : frame.StatusText);
@@ -267,8 +271,8 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             "traditional" => "繁简切换，当前繁體",
             _ => "繁简切换，当前原文"
         };
-        Enable(smallerButton, fontSize > 22);
-        Enable(largerButton, fontSize < 52);
+        Enable(smallerButton, !typography.FollowsSize && fontSize > 22);
+        Enable(largerButton, !typography.FollowsSize && fontSize < 52);
         Select(splitButton, layout == "split");
         Select(centeredButton, layout == "centered");
         Select(translationButton, settings.ShowChineseTranslation);
@@ -366,7 +370,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         };
     }
 
-    private void BuildLyrics(ImmersiveLyricFrame frame, OverlayAppearance appearance)
+    private void BuildLyrics(ImmersiveLyricFrame frame, OverlayAppearance appearance, Typeface? themeTypeface)
     {
         AndroidMotion.Cancel(ref scrollAnimator);
         var column = lyricsColumn!;
@@ -382,7 +386,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         column.SetGravity(GravityFlags.Top);
         string originalFallback = frame.PrimaryLanguage;
         string translatedLanguage = script == "traditional" ? "zh-Hant" : "zh-Hans";
-        var translatedFont = AndroidOverlayFonts.ResolveTypeface(AndroidOverlayFonts.EffectiveFontId(appearance, translatedLanguage),
+        var translatedFont = themeTypeface ?? AndroidOverlayFonts.ResolveTypeface(AndroidOverlayFonts.EffectiveFontId(appearance, translatedLanguage),
             appearance.Weight, runtime.DataRoot);
         foreach (var line in frame.Lines)
         {
@@ -397,6 +401,10 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             column.AddView(container, -1, -2);
             var original = NewText(container, 18);
             var translation = NewText(container, 14);
+            // Use Unicode line-break opportunities without automatic hyphenation.
+            // Android still breaks a word that is itself wider than the viewport.
+            original.BreakStrategy = translation.BreakStrategy = global::Android.Text.BreakStrategy.HighQuality;
+            original.HyphenationFrequency = translation.HyphenationFrequency = global::Android.Text.HyphenationFrequency.None;
             original.Text = line.Primary;
             translation.Text = line.Translation;
             translation.Visibility = string.IsNullOrEmpty(line.Translation) ? ViewStates.Gone : ViewStates.Visible;
@@ -406,7 +414,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
                 tag = translatedLanguage;
             ApplyLocale(original, tag);
             ApplyLocale(translation, translatedLanguage);
-            var originalFont = AndroidOverlayFonts.ResolveTypeface(AndroidOverlayFonts.EffectiveFontId(appearance, tag),
+            var originalFont = themeTypeface ?? AndroidOverlayFonts.ResolveTypeface(AndroidOverlayFonts.EffectiveFontId(appearance, tag),
                 appearance.Weight, runtime.DataRoot);
             rows.Add(new(container, original, translation, originalFont, translatedFont));
         }
@@ -567,7 +575,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 
     private void UpdateQuietHeader(bool animate, bool force = false)
     {
-        bool visible = !hudVisible && layout == "centered";
+        bool visible = !hudVisible && layout != "split";
         if (!force && quietVisible == visible) return;
         quietVisible = visible;
         FadeHud(quietHeader, visible, 0, 200, animate);

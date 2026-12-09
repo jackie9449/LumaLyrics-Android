@@ -323,6 +323,27 @@ public class LibraryTests : IDisposable
             =>new(HttpStatusCode.TooManyRequests){Headers={RetryAfter=new(TimeSpan.FromMinutes(1))}};
     }
 
+    [Fact] public async Task AndroidPrefetchDoesNotLetLrclibExactSweepBypassNetEasePriority()
+    {
+        var (path,database)=BatchLibrary(3);
+        var primaryRequests=new ConcurrentQueue<string>();
+        using var provider=new ResilientLyricsProvider(
+            new LrclibProvider(new BatchHandler((uri,_)=>
+            {
+                primaryRequests.Enqueue(QueryValue(uri));
+                return Task.FromResult(ExactOriginal(QueryValue(uri)));
+            }),minimumInterval:TimeSpan.Zero),
+            new TranslationLookup((track,_)=>Task.FromResult<IReadOnlyList<TranslationCandidate>>(
+                [new(31,track,BatchOriginal,"","https://music.163.com/#/song?id=31")])),preferNetEase:true);
+
+        await new LibraryPrefetcher(database,provider).RunAsync(path,default);
+
+        Assert.Empty(primaryRequests);
+        using var repository=new LyricsRepository(database,true);
+        Assert.Equal(3,repository.GetLibraryProgress().Synced);
+        Assert.StartsWith("NetEase #31",repository.FindReadOnly(new("Track 1","Artist","Album",10000))?.Source);
+    }
+
     [Fact] public async Task PrefetchWithOneSlotRunsTheCompleteChainForTheFirstRecording()
     {
         var (path,database)=BatchLibrary(3);

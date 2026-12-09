@@ -112,6 +112,27 @@ public sealed class LyricsRepository : ILyricsRepository, IDisposable
         using var r = c.ExecuteReader();
         return r.Read() ? new(r.GetString(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetBoolean(4), r.GetDouble(5), r.GetBoolean(6), r.GetBoolean(7),r.IsDBNull(8)?null:r.GetString(8)) : null;
     }
+    // Cheap local gate: don't spend either provider's catalog quota if the album has no manual anchor.
+    public bool HasManualNetEaseAlbumAnchor(Track track)
+    {
+        track=TrackMetadata.FromAppleSession(track);
+        if(string.IsNullOrWhiteSpace(track.Album))return false;
+        using var command=Command("""
+            SELECT DISTINCT t.Album
+            FROM Tracks t JOIN TrackLyricsBindings b ON b.TrackId=t.Id
+            JOIN LyricsDocuments d ON d.Id=b.DocumentId
+            WHERE b.Manual=1 AND d.Instrumental=0 AND
+              CASE WHEN json_valid(d.ProviderJson)
+                   THEN json_extract(d.ProviderJson,'$.Provider')='NetEase'
+                     AND COALESCE(json_extract(d.ProviderJson,'$.CatalogAlbumId'),0)>0
+                   ELSE 0 END
+            """);
+        using var reader=command.ExecuteReader();
+        while(reader.Read())
+            if(!reader.IsDBNull(0) && CatalogRecordingMatch.SameName(track.Album,reader.GetString(0)))return true;
+        return false;
+    }
+
     public bool IsCurrentLibraryMember(LibraryQueueItem member)
     {
         using var check=Command("""
@@ -127,9 +148,9 @@ public sealed class LyricsRepository : ILyricsRepository, IDisposable
         if(TrackMetadata.FromAppleSession(member.Track)!=track || !IsCurrentLibraryMember(member))
             throw new InvalidDataException("写入前资料库成员已变化，未保存自动歌词。");
     }
-    public LyricsBinding? SaveStaticFallback(Track track,IReadOnlyList<LyricsCandidate> candidates,LibraryQueueItem? expectedLibrary=null)
+    public LyricsBinding? SaveStaticFallback(Track track,IReadOnlyList<LyricsCandidate> candidates,LibraryQueueItem? expectedLibrary=null,string? preferredProvider=null)
     {
-        var selected=AutomaticLyricsMatcher.SelectStatic(track,candidates);
+        var selected=AutomaticLyricsMatcher.SelectStatic(track,candidates,preferredProvider);
         return selected is null?null:Save(track,selected.Content,selected.SourceLabel+LyricsBinding.StaticFallbackSourceSuffix,false,plain:true,
             providerJson:selected.RawJson,expectedLibrary:expectedLibrary,preserveReliable:true);
     }
