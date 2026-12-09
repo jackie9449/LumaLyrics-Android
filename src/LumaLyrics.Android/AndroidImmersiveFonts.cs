@@ -11,7 +11,6 @@ public sealed partial record AndroidSettings
 
 public sealed record ImmersiveFontSettings(string Source = "custom", string Weight = "SemiBold")
 {
-    public string FontLanguage { get; init; } = "";
     public string? UniversalFamily { get; init; }
     public LanguageFontPreferences Languages { get; init; } = new();
 }
@@ -19,7 +18,7 @@ public sealed record ImmersiveFontSettings(string Source = "custom", string Weig
 internal static class AndroidAppThemeTypography
 {
     internal static (string Family, string Weight) Title(string themeId) =>
-        (themeId == "paper" ? "serif" : "", themeId == "bauhaus" ? "Black" : "Bold");
+        (themeId == "paper" ? "serif" : "sans-serif", themeId == "bauhaus" ? "Black" : "Bold");
 
     internal static Typeface TitleTypeface(string themeId)
     {
@@ -47,9 +46,7 @@ internal static class AndroidImmersiveFonts
             UniversalFamily is { } family && !HasOverride(tag) ? family : AndroidOverlayFonts.EffectiveFontId(Appearance, tag);
 
         internal Typeface TypefaceFor(string tag, string dataRoot) =>
-            UniversalFamily is { } family && !HasOverride(tag)
-                ? AndroidAppThemeTypography.CreateTypeface(family, Appearance.Weight)
-                : AndroidOverlayFonts.ResolveTypeface(FontId(tag), Appearance.Weight, dataRoot);
+            AndroidOverlayFonts.ResolveTypeface(FontId(tag), Appearance.Weight, dataRoot);
 
         private bool HasOverride(string tag)
         {
@@ -68,7 +65,7 @@ internal static class AndroidImmersiveFonts
     private static Typography ResolveCore(AndroidSettings settings)
     {
         var preference = settings.ImmersiveFont ?? new();
-        string language = LyricFontLanguages.NormalizeTag(preference.FontLanguage) ?? LyricFontLanguages.SystemLanguage;
+        string language = LyricFontLanguages.SystemLanguage;
         var fonts = preference.Languages ?? new();
         var appearance = new OverlayAppearance
         {
@@ -77,7 +74,10 @@ internal static class AndroidImmersiveFonts
             Weight = preference.Weight is "Normal" or "Medium" or "SemiBold" or "Bold" or "Black"
                 ? preference.Weight : "SemiBold"
         };
-        return new(appearance, Math.Clamp(settings.ImmersiveFontSizeSp, MinimumSize, MaximumSize), preference.UniversalFamily);
+        // v1.3.26 stored the explicit system family as an empty ID. Canonicalize it
+        // alongside new manual picks and title copies before resolving any typeface.
+        string? family = preference.UniversalFamily == "" ? "sans-serif" : preference.UniversalFamily;
+        return new(appearance, Math.Clamp(settings.ImmersiveFontSizeSp, MinimumSize, MaximumSize), family);
     }
 
     internal static AndroidSettings CopyTheme(AndroidSettings settings, string? source)
@@ -89,11 +89,13 @@ internal static class AndroidImmersiveFonts
                 settings.OverlayThemeProfiles?.GetValueOrDefault(overlay.Name) ?? overlay.Appearance;
             profile = AndroidAppRuntime.NormalizeOverlayAppearance(profile);
             var fonts = profile.LanguageFonts;
+            // A copied overlay default becomes a visible per-language pick, just as
+            // if that language and face had been selected in the immersive editor.
             if (LanguageFontPreferences.ValidFamily(profile.Font))
                 fonts = fonts.Set(profile.FontLanguage, profile.Font);
             return settings with
             {
-                ImmersiveFont = new(Custom, profile.Weight) { FontLanguage = profile.FontLanguage, Languages = fonts },
+                ImmersiveFont = new(Custom, profile.Weight) { Languages = fonts },
                 ImmersiveFontSizeSp = Math.Clamp((int)Math.Round(profile.FontSize), MinimumSize, MaximumSize)
             };
         }

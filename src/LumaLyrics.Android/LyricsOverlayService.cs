@@ -72,7 +72,10 @@ public sealed class LyricsOverlayService : Service
     private Dialog? overlayDialog;
     private CrossWindowBlurListener? blurListener;
     private bool crossBlurEnabled, blurAppearanceDirty, drawRoundedLiquidOnCard;
-    private int backgroundBlurPx;
+    private GradientDrawable? roundedBlurBackground;
+    private bool roundedBlurBackgroundInstalled;
+    private double liquidCornerRatio;
+    private int backgroundBlurPx, appliedRoundedBlurPx = -1;
     private readonly CancellationTokenSource lifetime = new();
     private bool attached, foreground, dragging, destroying;
     private ValueAnimator? positionAnimator;
@@ -600,6 +603,14 @@ public sealed class LyricsOverlayService : Service
         decor.SetMinimumWidth(0);
         decor.SetMinimumHeight(0);
         decor.ClipToOutline = true;
+        decor.LayoutChange += (_, _) => RefreshRoundedBlur();
+        decor.ViewAttachedToWindow += (_, _) => RefreshRoundedBlur();
+
+        void RefreshRoundedBlur()
+        {
+            if (drawRoundedLiquidOnCard && overlayDialog?.Window is { } currentWindow)
+                SyncRoundedLiquidBlur(currentWindow);
+        }
         if (hostWindow.FindViewById(global::Android.Resource.Id.Content) is { } hostContent)
         {
             hostContent.SetPadding(0, 0, 0, 0);
@@ -608,7 +619,9 @@ public sealed class LyricsOverlayService : Service
         }
         content.SurfaceUpdated = surface =>
         {
-            if (overlayDialog?.Window is not { } currentWindow) return;
+            if (drawRoundedLiquidOnCard || overlayDialog?.Window is not { } currentWindow) return;
+            roundedBlurBackgroundInstalled = false;
+            appliedRoundedBlurPx = -1;
             currentWindow.SetBackgroundDrawable(surface);
             currentWindow.SetBackgroundBlurRadius(backgroundBlurPx);
             currentWindow.DecorView.InvalidateOutline();
@@ -693,6 +706,7 @@ public sealed class LyricsOverlayService : Service
         }
         finally
         {
+            appliedRoundedBlurPx = -1;
             overlayDialog?.Dismiss();
         }
     }
@@ -774,12 +788,9 @@ public sealed class LyricsOverlayService : Service
         var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
         float density = Resources!.DisplayMetrics!.Density;
         float effect = (float)appearance.BackgroundEffectOpacity();
-        // Some OEM compositors ignore the DecorView outline for cross-window blur, exposing
-        // a rectangular underlay outside the rounded lyric card. The local liquid drawable
-        // stays inside its own path and never creates that separate system blur layer.
-        drawRoundedLiquidOnCard = appearance.Material == "liquid" && appearance.CornerRatio is > 0;
-        backgroundBlurPx = !drawRoundedLiquidOnCard && crossBlurEnabled && appearance.SystemBlur &&
-            !appearance.Transparent && appearance.Opacity > 0
+        liquidCornerRatio = appearance.CornerRatio ?? 0;
+        drawRoundedLiquidOnCard = appearance.Material == "liquid" && liquidCornerRatio > 0;
+        backgroundBlurPx = crossBlurEnabled && appearance.SystemBlur && !appearance.Transparent && appearance.Opacity > 0
             ? appearance.Material switch
             {
                 "liquid" => BlurRadius(10f, 14f, 28f),
@@ -803,23 +814,52 @@ public sealed class LyricsOverlayService : Service
     {
         if (overlayDialog?.Window is not { } hostWindow) return;
         SyncDialogWindowParams(hostWindow);
+        if (drawRoundedLiquidOnCard) SyncRoundedLiquidBlur(hostWindow);
+        else content.ApplySurface();
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android31.0")]
+    private void SyncRoundedLiquidBlur(Window hostWindow)
+    {
+        // DecorView takes the system blur shape from the original window background's
+        // round-rect outline. Keep that geometry separate from the card's optical drawing:
+        // swapping a freshly created glass drawable during layout can leave empty or stale bounds.
         var decor = hostWindow.DecorView;
-        if (drawRoundedLiquidOnCard)
+        var shape = roundedBlurBackground;
+        if (shape is null)
         {
-            // Reset an old hosted surface when the user switches from frosted/rectangular glass.
-            // Use a true transparent drawable, not a null (potentially opaque) window background.
-            hostWindow.SetBackgroundBlurRadius(0);
-            if (decor.ClipToOutline)
-            {
-                hostWindow.SetBackgroundDrawable(new ColorDrawable(Color.Transparent));
-                decor.ClipToOutline = false;
-                decor.InvalidateOutline();
-            }
+            roundedBlurBackground = shape = new GradientDrawable();
+            shape.SetColor(Color.Transparent);
         }
-        else
+
+        int width = decor.Width, height = decor.Height;
+        var bounds = shape.Bounds;
+        bool sizeChanged = width > 0 && height > 0 &&
+            (bounds.Left != 0 || bounds.Top != 0 || bounds.Right != width || bounds.Bottom != height);
+        float radius = (float)(Math.Min(width, height) * .5 * liquidCornerRatio);
+        bool radiusChanged = radius > 0 && shape.CornerRadius != radius;
+        if (sizeChanged) shape.SetBounds(0, 0, width, height);
+        if (radiusChanged) shape.SetCornerRadius(radius);
+        bool install = !roundedBlurBackgroundInstalled;
+        if (install)
         {
-            decor.ClipToOutline = true;
-            content.ApplySurface();
+            hostWindow.SetBackgroundDrawable(shape);
+            roundedBlurBackgroundInstalled = true;
+        }
+
+        // The initial Decor pass may have no measurable size. Never submit a native
+        // rectangular blur before its rounded shape is ready. Layout change re-enables it.
+        int blur = radius > 0 && decor.IsAttachedToWindow ? backgroundBlurPx : 0;
+        if (install || appliedRoundedBlurPx != blur)
+        {
+            hostWindow.SetBackgroundBlurRadius(blur);
+            appliedRoundedBlurPx = blur;
+        }
+        if (install || sizeChanged || radiusChanged)
+        {
+            decor.InvalidateOutline();
+            decor.Invalidate();
         }
     }
 
@@ -1266,6 +1306,8 @@ public sealed class LyricsOverlayService : Service
             overlayDialog.Dispose();
             overlayDialog = null;
         }
+        roundedBlurBackground?.Dispose();
+        roundedBlurBackground = null;
         menuTimeout?.Dispose();
         menuPlacement?.Dispose();
         runtime.Batch.Pause();

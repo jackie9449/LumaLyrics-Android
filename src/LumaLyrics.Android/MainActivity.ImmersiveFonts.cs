@@ -28,8 +28,8 @@ public sealed partial class MainActivity
         var customSummary = Label(custom, "", 12, muted: true);
         var baseFamily = Button(custom, "", () => ChooseOverlayOption("基础字体",
             [new("auto", "按语言自动"), new("system", "系统无衬线"), new("serif", "系统衬线")],
-            Preferences().UniversalFamily switch { "" => "system", "serif" => "serif", _ => "auto" },
-            value => Update(p => p with { UniversalFamily = value switch { "system" => "", "serif" => "serif", _ => null } })));
+            Preferences().UniversalFamily switch { "" or "sans-serif" => "system", "serif" => "serif", _ => "auto" },
+            value => Update(p => p with { UniversalFamily = value switch { "system" => "sans-serif", "serif" => "serif", _ => null } })));
         Button(custom, "设置各语言字体", () => ChooseFontLanguage("选择语言", LyricFontLanguages.All,
             null, tag => ShowFontPickerDialog(tag, _ => { }, immersive: true)));
         var remove = Button(custom, "移除自选语言字体", () => ChooseFontLanguage("还原为默认字体",
@@ -42,7 +42,7 @@ public sealed partial class MainActivity
         {
             var preference = Preferences();
             Set(baseFamily, "基础字体：" + (preference.UniversalFamily switch
-                { "" => "系统无衬线", "serif" => "系统衬线", _ => "按语言自动" }) + " ›");
+                { "" or "sans-serif" => "系统无衬线", "serif" => "系统衬线", _ => "按语言自动" }) + " ›");
             var configured = preference.Languages?.Languages ?? [];
             Set(customSummary, string.Join(" · ", configured.Select(tag =>
                 $"{LyricFontLanguages.Get(tag).Name}：{AndroidOverlayFontCatalog.DisplayName(preference.Languages!.Fonts[tag])}")));
