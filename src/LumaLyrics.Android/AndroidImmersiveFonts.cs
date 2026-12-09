@@ -11,6 +11,8 @@ public sealed partial record AndroidSettings
 
 public sealed record ImmersiveFontSettings(string Source = "custom", string Weight = "SemiBold")
 {
+    public string FontLanguage { get; init; } = "";
+    public string? UniversalFamily { get; init; }
     public LanguageFontPreferences Languages { get; init; } = new();
 }
 
@@ -22,9 +24,14 @@ internal static class AndroidAppThemeTypography
     internal static Typeface TitleTypeface(string themeId)
     {
         var (family, weight) = Title(themeId);
+        return CreateTypeface(family, weight);
+    }
+
+    internal static Typeface CreateTypeface(string family, string weight)
+    {
         var face = family == "serif" ? Typeface.Serif : Typeface.Default;
-        return (weight == "Black" ? Typeface.Create(face, 900, false) : Typeface.Create(face, TypefaceStyle.Bold))
-            ?? Typeface.Default!;
+        int number = weight switch { "Medium" => 500, "SemiBold" => 600, "Bold" => 700, "Black" => 900, _ => 400 };
+        return Typeface.Create(face, number, false) ?? Typeface.Default!;
     }
 }
 
@@ -32,18 +39,28 @@ internal static class AndroidImmersiveFonts
 {
     internal const string Custom = "custom", AppPrefix = "app:", OverlayPrefix = "overlay:";
 
-    internal static string SourceName(string? source) => source switch
-    {
-        string id when id.StartsWith(AppPrefix, StringComparison.Ordinal) &&
-            AppThemes.All.FirstOrDefault(theme => theme.Id == id[AppPrefix.Length..]) is { } app =>
-            $"主界面主题 · {app.Name}",
-        string id when id.StartsWith(OverlayPrefix, StringComparison.Ordinal) &&
-            OverlayThemes.All.Any(theme => theme.Name == id[OverlayPrefix.Length..]) =>
-            $"悬浮歌词主题 · {id[OverlayPrefix.Length..]}",
-        _ => "独立设置"
-    };
+    internal const int MinimumSize = 22, MaximumSize = 52;
 
-    internal sealed record Typography(OverlayAppearance Appearance, int SizeSp, bool FollowsSize, string? AppThemeId = null);
+    internal sealed record Typography(OverlayAppearance Appearance, int SizeSp, string? UniversalFamily)
+    {
+        internal string FontId(string tag) =>
+            UniversalFamily is { } family && !HasOverride(tag) ? family : AndroidOverlayFonts.EffectiveFontId(Appearance, tag);
+
+        internal Typeface TypefaceFor(string tag, string dataRoot) =>
+            UniversalFamily is { } family && !HasOverride(tag)
+                ? AndroidAppThemeTypography.CreateTypeface(family, Appearance.Weight)
+                : AndroidOverlayFonts.ResolveTypeface(FontId(tag), Appearance.Weight, dataRoot);
+
+        private bool HasOverride(string tag)
+        {
+            var language = LyricFontLanguages.Get(tag).Tag;
+            return language == Appearance.FontLanguage ? Appearance.Font.Length > 0 :
+                Appearance.LanguageFonts.Fonts.ContainsKey(language) ||
+                (language == "zh-Hant" && (Appearance.FontLanguage == "zh-Hans" && Appearance.Font.Length > 0 ||
+                    Appearance.LanguageFonts.Fonts.ContainsKey("zh-Hans")));
+        }
+    }
+
     private static readonly ConditionalWeakTable<AndroidSettings, Typography> Cache = new();
 
     internal static Typography Resolve(AndroidSettings settings) => Cache.GetValue(settings, ResolveCore);
@@ -51,33 +68,56 @@ internal static class AndroidImmersiveFonts
     private static Typography ResolveCore(AndroidSettings settings)
     {
         var preference = settings.ImmersiveFont ?? new();
-        var source = preference.Source;
-        var standard = new OverlayAppearance { Font = "", FontLanguage = LyricFontLanguages.SystemLanguage };
+        string language = LyricFontLanguages.NormalizeTag(preference.FontLanguage) ?? LyricFontLanguages.SystemLanguage;
+        var fonts = preference.Languages ?? new();
+        var appearance = new OverlayAppearance
+        {
+            FontLanguage = language, Font = fonts.Fonts?.GetValueOrDefault(language) ?? "",
+            LanguageFonts = fonts.Normalize(language),
+            Weight = preference.Weight is "Normal" or "Medium" or "SemiBold" or "Bold" or "Black"
+                ? preference.Weight : "SemiBold"
+        };
+        return new(appearance, Math.Clamp(settings.ImmersiveFontSizeSp, MinimumSize, MaximumSize), preference.UniversalFamily);
+    }
+
+    internal static AndroidSettings CopyTheme(AndroidSettings settings, string? source)
+    {
         if (source?.StartsWith(OverlayPrefix, StringComparison.Ordinal) == true &&
             OverlayThemes.All.FirstOrDefault(theme => theme.Name == source[OverlayPrefix.Length..]) is { } overlay)
         {
             var profile = settings.OverlayAppearance.Preset == overlay.Name ? settings.OverlayAppearance :
                 settings.OverlayThemeProfiles?.GetValueOrDefault(overlay.Name) ?? overlay.Appearance;
             profile = AndroidAppRuntime.NormalizeOverlayAppearance(profile);
-            // Borrow typography only. The immersive scene keeps its own layout, colors, and materials.
-            return new(standard with { Font = profile.Font, FontLanguage = profile.FontLanguage,
-                LanguageFonts = profile.LanguageFonts, Weight = profile.Weight }, (int)Math.Round(profile.FontSize), true);
+            var fonts = profile.LanguageFonts;
+            if (LanguageFontPreferences.ValidFamily(profile.Font))
+                fonts = fonts.Set(profile.FontLanguage, profile.Font);
+            return settings with
+            {
+                ImmersiveFont = new(Custom, profile.Weight) { FontLanguage = profile.FontLanguage, Languages = fonts },
+                ImmersiveFontSizeSp = Math.Clamp((int)Math.Round(profile.FontSize), MinimumSize, MaximumSize)
+            };
         }
 
         if (source?.StartsWith(AppPrefix, StringComparison.Ordinal) == true &&
             AppThemes.All.FirstOrDefault(theme => theme.Id == source[AppPrefix.Length..]) is { } app)
         {
-            // Application themes define title typography, not editable language profiles.
+            // Application themes define title typography, not an immersive text size.
             var title = AndroidAppThemeTypography.Title(app.Id);
-            return new(standard with { Font = title.Family, Weight = title.Weight },
-                settings.ImmersiveFontSizeSp, false, app.Id);
+            return settings with { ImmersiveFont = new(Custom, title.Weight) { UniversalFamily = title.Family } };
         }
 
-        var fonts = preference.Languages ?? new();
-        string language = standard.FontLanguage;
-        return new(standard with { Font = fonts.Fonts?.GetValueOrDefault(language) ?? "",
-            LanguageFonts = fonts.Normalize(language),
-            Weight = preference.Weight is "Normal" or "Medium" or "SemiBold" or "Bold" ? preference.Weight : "SemiBold" },
-            settings.ImmersiveFontSizeSp, false);
+        return settings;
+    }
+
+    internal static AndroidSettings DetachLegacyTheme(AndroidSettings settings)
+    {
+        var font = settings.ImmersiveFont;
+        if (font is null || font.Source == Custom) return settings;
+
+        // Capture the linked theme as it stood on first launch after the upgrade, then write detached settings.
+        var copied = CopyTheme(settings, font.Source);
+        return ReferenceEquals(copied, settings)
+            ? settings with { ImmersiveFont = font with { Source = Custom } }
+            : copied;
     }
 }

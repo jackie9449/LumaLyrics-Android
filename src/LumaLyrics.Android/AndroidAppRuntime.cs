@@ -186,6 +186,12 @@ public sealed class AndroidAppRuntime
                 TwoLines = Settings.OverlayTwoLines
             });
         }
+        var detachedImmersive = AndroidImmersiveFonts.DetachLegacyTheme(Settings);
+        if (!ReferenceEquals(detachedImmersive, Settings))
+        {
+            Settings = detachedImmersive;
+            PersistSettings();
+        }
         history = new(DataRoot, Log);
         var community = new NetEaseTranslationProvider(log: Log);
         provider = new(secondary: community, log: Log, preferNetEase: true);
@@ -382,7 +388,7 @@ public sealed class AndroidAppRuntime
     {
         OverlayBlankHideSeconds = NormalizeBlankHideSeconds(settings.OverlayBlankHideSeconds),
         ImmersiveLayout = settings.ImmersiveLayout == "centered" ? "centered" : "split",
-        ImmersiveFontSizeSp = Math.Clamp(settings.ImmersiveFontSizeSp, 22, 52)
+        ImmersiveFontSizeSp = Math.Clamp(settings.ImmersiveFontSizeSp, AndroidImmersiveFonts.MinimumSize, AndroidImmersiveFonts.MaximumSize)
     };
 
     private static int NormalizeBlankHideSeconds(int seconds) => seconds == 0 ? 0 : Math.Clamp(seconds, 3, 60);

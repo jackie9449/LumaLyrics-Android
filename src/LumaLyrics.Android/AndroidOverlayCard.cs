@@ -1,3 +1,4 @@
+using System.Text;
 using Android.Content;
 using Android.Graphics;
 using Android.Graphics.Drawables;
@@ -9,7 +10,7 @@ namespace LumaLyrics.Android;
 
 internal sealed class AndroidOverlayCard : LinearLayout
 {
-    private readonly TextView primary, translation, next;
+    private readonly OverlayLyricTextView primary, translation, next;
     private OverlayAppearance appearance = OverlayThemes.All[0].Appearance;
     private float windowAlpha = 1;
     private bool backdropBlurActive, drawSurfaceOnSelf = true;
@@ -38,9 +39,9 @@ internal sealed class AndroidOverlayCard : LinearLayout
 
     private int Dp(float dp) => (int)Math.Round(dp * Resources!.DisplayMetrics!.Density);
 
-    private TextView Line()
+    private OverlayLyricTextView Line()
     {
-        var line = new TextView(Context) { ImportantForAccessibility = ImportantForAccessibility.No };
+        var line = new OverlayLyricTextView(Context!) { ImportantForAccessibility = ImportantForAccessibility.No };
         line.SetIncludeFontPadding(false);
         if (OperatingSystem.IsAndroidVersionAtLeast(28)) line.FallbackLineSpacing = false;
         line.SetMinHeight(0);
@@ -76,7 +77,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
         if (!appearance.Animations || !AndroidMotion.SystemEnabled) ResetTransition();
         ApplySurface();
 
-        void Style(TextView view, float font, string color, float alpha)
+        void Style(OverlayLyricTextView view, float font, string color, float alpha)
         {
             view.TextSize = font;
             view.Gravity = appearance.Alignment switch
@@ -92,23 +93,90 @@ internal sealed class AndroidOverlayCard : LinearLayout
                 parameters.TopMargin = expectedTopMargin;
                 view.LayoutParameters = parameters;
             }
-            float strength = appearance.Shadow ? (float)appearance.ShadowStrength : 0;
-            if (appearance.Material == "liquid" && appearance.AdaptiveContrast &&
-                !appearance.Transparent && appearance.Opacity > 0)
+            ApplyTextContrast(view, textColor, alpha);
+        }
+    }
+
+    private void ApplyTextContrast(OverlayLyricTextView view, Color color, float alpha)
+    {
+        float density = Resources!.DisplayMetrics!.Density;
+        float strength = appearance.Shadow ? (float)appearance.ShadowStrength : 0;
+        bool liquid = appearance.Material == "liquid" && !appearance.Transparent && appearance.Opacity > 0;
+        bool outline = liquid && view.HasChineseText;
+        var contrast = RelativeLuminance(color) > .179f ? Color.Black : Color.White;
+        view.SetContrastOutline(outline ? (2.4f + .5f * strength) * density : 0,
+            WithOpacity(contrast, (.91f + .09f * strength) * MathF.Sqrt(alpha)));
+        if (outline)
+        {
+            // A solid glyph outline is clearer than a blurred shadow on dense Han strokes.
+            view.SetShadowLayer(0, 0, 0, Color.Transparent);
+        }
+        else if (liquid && appearance.AdaptiveContrast)
+        {
+            view.SetShadowLayer((1.35f + .55f * strength) * density, 0, 0,
+                WithOpacity(contrast, (.86f + .14f * strength) * alpha));
+        }
+        else
+        {
+            view.SetShadowLayer(Dp(4) * strength, 0, Dp(2) * strength, WithOpacity(Color.Black, strength));
+        }
+    }
+
+    private sealed class OverlayLyricTextView(Context context) : TextView(context)
+    {
+        private float outlineWidth;
+        private Color outlineColor;
+        public bool HasChineseText { get; set; }
+
+        public void SetContrastOutline(float width, Color color)
+        {
+            if (width == outlineWidth && color.ToArgb() == outlineColor.ToArgb()) return;
+            bool previous = outlineWidth > 0;
+            outlineWidth = width;
+            outlineColor = color;
+            bool enabled = width > 0;
+            if (previous != enabled)
             {
-                // Cross-window blur can leave a white backdrop practically white. A small, symmetric
-                // halo follows the glyphs (including translation and next-line text) instead of adding
-                // opacity to the entire card. A downwards-only shadow leaves the upper strokes exposed.
-                var halo = RelativeLuminance(textColor) > .179f ? Color.Black : Color.White;
-                float scale = Resources!.DisplayMetrics!.Density;
-                float haloRadius = (1.35f + .55f * strength) * scale;
-                float haloOpacity = (.86f + .14f * strength) * alpha;
-                view.SetShadowLayer(haloRadius, 0, 0, WithOpacity(halo, haloOpacity));
+                SetIncludeFontPadding(enabled);
+                if (OperatingSystem.IsAndroidVersionAtLeast(28)) FallbackLineSpacing = enabled;
             }
-            else
+            int inset = (int)MathF.Ceiling(width / 2);
+            if (PaddingLeft != inset || PaddingRight != inset)
+                SetPadding(inset, 0, inset, 0);
+            Invalidate();
+        }
+
+        protected override void OnDraw(Canvas canvas)
+        {
+            if (outlineWidth > 0 && Layout is { } layout && Paint is { } paint)
             {
-                view.SetShadowLayer(Dp(4) * strength, 0, Dp(2) * strength, WithOpacity(Color.Black, strength));
+                // Reuse TextView's exact shaped and wrapped layout. Its vertical gravity is TOP.
+                // Draw only the stroke here; the normal fill on top leaves inner glyph detail intact.
+                var color = paint.Color;
+                var style = paint.GetStyle();
+                var width = paint.StrokeWidth;
+                var join = paint.StrokeJoin;
+                int save = canvas.Save();
+                try
+                {
+                    canvas.Translate(CompoundPaddingLeft, ExtendedPaddingTop);
+                    paint.Color = outlineColor;
+                    paint.SetStyle(global::Android.Graphics.Paint.Style.Stroke);
+                    paint.StrokeWidth = outlineWidth;
+                    paint.StrokeJoin = global::Android.Graphics.Paint.Join.Round;
+                    layout.Draw(canvas);
+                }
+                finally
+                {
+                    paint.Color = color;
+                    paint.SetStyle(style);
+                    paint.StrokeWidth = width;
+                    paint.StrokeJoin = join;
+                    canvas.RestoreToCount(save);
+                }
             }
+
+            base.OnDraw(canvas);
         }
     }
 
@@ -148,7 +216,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
         if (nextChanged && nextText.Length != 0) AndroidMotion.AnimateLyricTextIn(next, 4, .25f, duration);
     }
 
-    private bool SetLine(TextView view, string text, string? originalLanguage = null)
+    private bool SetLine(OverlayLyricTextView view, string text, string? originalLanguage = null)
     {
         if (renderedLines.TryGetValue(view, out var previous) && previous == text) return false;
         renderedLines[view] = text;
@@ -160,6 +228,24 @@ internal sealed class AndroidOverlayCard : LinearLayout
                 : originalLanguage ?? AndroidOverlayFonts.DetectLanguage(text, appearance.FontLanguage);
             if (view != translation && language is ("zh-Hans" or "zh-Hant") && chineseScript != "original")
                 language = AndroidOverlayFonts.DetectChineseLanguage(text, appearance.FontLanguage, chineseScript);
+
+            bool chinese = false;
+            if (language is not ("ja" or "ko"))
+            {
+                foreach (var rune in text.EnumerateRunes())
+                {
+                    if (rune.Value is not (>= 0x3400 and <= 0x9fff or >= 0xf900 and <= 0xfaff or >= 0x20000 and <= 0x323af))
+                        continue;
+                    chinese = true;
+                    break;
+                }
+            }
+            if (view.HasChineseText != chinese)
+            {
+                view.HasChineseText = chinese;
+                ApplyTextContrast(view, Color.ParseColor(view == translation ? appearance.Accent : appearance.Color),
+                    view == next ? (float)appearance.NextOpacity : 1);
+            }
 
             string font = AndroidOverlayFonts.EffectiveFontId(appearance, language);
             var key = (font, appearance.Weight, dataRoot, language);

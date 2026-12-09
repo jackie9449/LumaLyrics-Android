@@ -71,7 +71,7 @@ public sealed class LyricsOverlayService : Service
     private AndroidOverlayCard content = null!;
     private Dialog? overlayDialog;
     private CrossWindowBlurListener? blurListener;
-    private bool crossBlurEnabled, blurAppearanceDirty;
+    private bool crossBlurEnabled, blurAppearanceDirty, drawRoundedLiquidOnCard;
     private int backgroundBlurPx;
     private readonly CancellationTokenSource lifetime = new();
     private bool attached, foreground, dragging, destroying;
@@ -774,7 +774,12 @@ public sealed class LyricsOverlayService : Service
         var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
         float density = Resources!.DisplayMetrics!.Density;
         float effect = (float)appearance.BackgroundEffectOpacity();
-        backgroundBlurPx = crossBlurEnabled && appearance.SystemBlur && !appearance.Transparent && appearance.Opacity > 0
+        // Some OEM compositors ignore the DecorView outline for cross-window blur, exposing
+        // a rectangular underlay outside the rounded lyric card. The local liquid drawable
+        // stays inside its own path and never creates that separate system blur layer.
+        drawRoundedLiquidOnCard = appearance.Material == "liquid" && appearance.CornerRatio is > 0;
+        backgroundBlurPx = !drawRoundedLiquidOnCard && crossBlurEnabled && appearance.SystemBlur &&
+            !appearance.Transparent && appearance.Opacity > 0
             ? appearance.Material switch
             {
                 "liquid" => BlurRadius(10f, 14f, 28f),
@@ -784,7 +789,7 @@ public sealed class LyricsOverlayService : Service
             : 0;
         blurAppearanceDirty = false;
         content.Apply(appearance, runtime.DataRoot, layout.Alpha, settings.ChineseScript,
-            backdropBlurActive: backgroundBlurPx > 0, drawSurfaceOnSelf: overlayDialog is null);
+            backdropBlurActive: backgroundBlurPx > 0, drawSurfaceOnSelf: overlayDialog is null || drawRoundedLiquidOnCard);
         if (OperatingSystem.IsAndroidVersionAtLeast(31)) SyncDialogAppearance();
 
         int BlurRadius(float minimum, float strength, float maximum) =>
@@ -798,7 +803,24 @@ public sealed class LyricsOverlayService : Service
     {
         if (overlayDialog?.Window is not { } hostWindow) return;
         SyncDialogWindowParams(hostWindow);
-        content.ApplySurface();
+        var decor = hostWindow.DecorView;
+        if (drawRoundedLiquidOnCard)
+        {
+            // Reset an old hosted surface when the user switches from frosted/rectangular glass.
+            // Use a true transparent drawable, not a null (potentially opaque) window background.
+            hostWindow.SetBackgroundBlurRadius(0);
+            if (decor.ClipToOutline)
+            {
+                hostWindow.SetBackgroundDrawable(new ColorDrawable(Color.Transparent));
+                decor.ClipToOutline = false;
+                decor.InvalidateOutline();
+            }
+        }
+        else
+        {
+            decor.ClipToOutline = true;
+            content.ApplySurface();
+        }
     }
 
     private void ClampPosition(DisplayViewport viewport, bool center = true)

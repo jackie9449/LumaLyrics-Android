@@ -2705,8 +2705,10 @@ public sealed partial class MainActivity : Activity
             if (immersive) SetImmersiveLanguageFont(language.Tag, id);
             else runtime.SetFontForLanguage(language.Tag, id);
         }
+        string CurrentFontId() => immersive ? AndroidImmersiveFonts.Resolve(runtime.Settings).FontId(language.Tag)
+            : AndroidOverlayFonts.EffectiveFontId(CurrentAppearance(), language.Tag);
         var appearance = CurrentAppearance();
-        string? selected = adding ? null : AndroidOverlayFonts.EffectiveFontId(appearance, language.Tag);
+        string? selected = adding ? null : CurrentFontId();
         string dataRoot = runtime.DataRoot;
         var panel = Column();
         panel.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
@@ -2862,20 +2864,19 @@ public sealed partial class MainActivity : Activity
                     downloadButtons.Add(Button(row, $"{font.ApproxBytes / 1_000_000d:F1} MB 下载", () =>
                     {
                         var before = CurrentAppearance();
-                        string source = runtime.Settings.ImmersiveFont?.Source ?? AndroidImmersiveFonts.Custom;
-                        string previous = AndroidOverlayFonts.EffectiveFontId(before, language.Tag);
+                        var immersivePreference = runtime.Settings.ImmersiveFont;
+                        string previous = CurrentFontId();
                         runtime.FontPacks.StartDownloadSingle(font.Id, id =>
                         {
                             var current = CurrentAppearance();
-                            if ((!immersive || source == (runtime.Settings.ImmersiveFont?.Source ?? AndroidImmersiveFonts.Custom)) &&
-                                current.Preset == before.Preset &&
-                                AndroidOverlayFonts.EffectiveFontId(current, language.Tag) == previous)
+                            if ((!immersive || immersivePreference == runtime.Settings.ImmersiveFont) &&
+                                current.Preset == before.Preset && CurrentFontId() == previous)
                             {
                                 SelectFont(id);
                                 onFontSelected(language.Tag);
                             }
                             if (token.IsCancellationRequested) return;
-                            selected = AndroidOverlayFonts.EffectiveFontId(CurrentAppearance(), language.Tag);
+                            selected = CurrentFontId();
                             _ = LoadRows();
                         });
                     }, trackTheme: false, wrapInRow: true));

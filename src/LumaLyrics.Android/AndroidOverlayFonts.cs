@@ -203,7 +203,7 @@ public static class AndroidOverlayFonts
         var key = (dataRoot, fontId ?? "", weight);
         if (TypefaceCache.TryGetValue(key, out var cached)) return cached;
         int version = Volatile.Read(ref cacheVersion);
-        int numericWeight = weight switch { "Medium" => 500, "SemiBold" => 600, "Bold" => 700, _ => 400 };
+        int numericWeight = weight switch { "Medium" => 500, "SemiBold" => 600, "Bold" => 700, "Black" => 900, _ => 400 };
         var spec = AndroidOverlayFontCatalog.FindBuiltIn(fontId);
         int effectiveWeight = spec?.FixedWeight ?? numericWeight;
         var face = string.IsNullOrWhiteSpace(fontId) ? null :

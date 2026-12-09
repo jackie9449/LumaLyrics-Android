@@ -41,7 +41,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     private AndroidMotion.ArtworkFade? artworkFade;
     private ProgressBar? stageProgress;
     private IReadOnlyList<ImmersiveLyricLine>? lines;
-    private OverlayAppearance? fontAppearance;
+    private AndroidImmersiveFonts.Typography? fontTypography;
     private Track? track;
     private string? layout, script, playIcon;
     private int fontSize, activeIndex = -1, lastProgress = -1;
@@ -130,7 +130,6 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         var frame = runtime.ImmersiveFrame();
         var settings = runtime.Settings;
         var typography = AndroidImmersiveFonts.Resolve(settings);
-        var appearance = typography.Appearance;
         bool motion = MotionEnabled;
         bool resetMotion = motionWasEnabled && !motion;
         motionWasEnabled = motion;
@@ -177,7 +176,8 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 
         track = frame.CurrentTrack;
         bool rebuild = changeLayout || newTrack || !ReferenceEquals(lines, frame.Lines) ||
-            fontAppearance != appearance || script != settings.ChineseScript;
+            fontTypography?.Appearance != typography.Appearance ||
+            fontTypography?.UniversalFamily != typography.UniversalFamily || script != settings.ChineseScript;
         bool resizing = fontSize != typography.SizeSp;
         fontSize = typography.SizeSp;
         synced = frame.IsSynced;
@@ -186,8 +186,8 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             lines = frame.Lines;
             hasTranslation = lines.Any(line => line.Translation.Length > 0);
             script = settings.ChineseScript;
-            fontAppearance = appearance;
-            BuildLyrics(frame, appearance, typography.AppThemeId is { } id ? AndroidAppThemeTypography.TitleTypeface(id) : null);
+            fontTypography = typography;
+            BuildLyrics(frame, typography);
         }
         else if (rows.Count == 0 && lyricsColumn?.GetChildAt(0) is TextView status)
             Text(status, frame.Instrumental ? "" : frame.StatusText);
@@ -271,8 +271,12 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             "traditional" => "繁简切换，当前繁體",
             _ => "繁简切换，当前原文"
         };
-        Enable(smallerButton, !typography.FollowsSize && fontSize > 22);
-        Enable(largerButton, !typography.FollowsSize && fontSize < 52);
+        Enable(smallerButton, fontSize > AndroidImmersiveFonts.MinimumSize);
+        Enable(largerButton, fontSize < AndroidImmersiveFonts.MaximumSize);
+        string decreaseSize = $"缩小歌词字号，当前 {fontSize} sp";
+        string increaseSize = $"放大歌词字号，当前 {fontSize} sp";
+        if (smallerButton.ContentDescription != decreaseSize) smallerButton.ContentDescription = decreaseSize;
+        if (largerButton.ContentDescription != increaseSize) largerButton.ContentDescription = increaseSize;
         Select(splitButton, layout == "split");
         Select(centeredButton, layout == "centered");
         Select(translationButton, settings.ShowChineseTranslation);
@@ -370,7 +374,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         };
     }
 
-    private void BuildLyrics(ImmersiveLyricFrame frame, OverlayAppearance appearance, Typeface? themeTypeface)
+    private void BuildLyrics(ImmersiveLyricFrame frame, AndroidImmersiveFonts.Typography typography)
     {
         AndroidMotion.Cancel(ref scrollAnimator);
         var column = lyricsColumn!;
@@ -386,8 +390,14 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         column.SetGravity(GravityFlags.Top);
         string originalFallback = frame.PrimaryLanguage;
         string translatedLanguage = script == "traditional" ? "zh-Hant" : "zh-Hans";
-        var translatedFont = themeTypeface ?? AndroidOverlayFonts.ResolveTypeface(AndroidOverlayFonts.EffectiveFontId(appearance, translatedLanguage),
-            appearance.Weight, runtime.DataRoot);
+        var faces = new Dictionary<string, Typeface>(StringComparer.Ordinal);
+        Typeface Face(string tag)
+        {
+            if (!faces.TryGetValue(tag, out var face))
+                faces.Add(tag, face = typography.TypefaceFor(tag, runtime.DataRoot));
+            return face;
+        }
+        var translatedFont = Face(translatedLanguage);
         foreach (var line in frame.Lines)
         {
             var container = Vertical();
@@ -414,8 +424,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
                 tag = translatedLanguage;
             ApplyLocale(original, tag);
             ApplyLocale(translation, translatedLanguage);
-            var originalFont = themeTypeface ?? AndroidOverlayFonts.ResolveTypeface(AndroidOverlayFonts.EffectiveFontId(appearance, tag),
-                appearance.Weight, runtime.DataRoot);
+            var originalFont = Face(tag);
             rows.Add(new(container, original, translation, originalFont, translatedFont));
         }
     }
@@ -431,7 +440,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         var row = rows[index];
         if (sizeChanged)
         {
-            float size = (fontSize + (layout == "centered" ? 4 : 0)) * (synced ? 1f : .8f);
+            float size = fontSize;
             row.Original.TextSize = size;
             row.Translation.TextSize = size * .66f;
             row.Original.Typeface = row.OriginalFace;
@@ -964,7 +973,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     }
 
     private void ChangeFontSize(int delta) => runtime.UpdateSettings(s => s with
-        { ImmersiveFontSizeSp = Math.Clamp(s.ImmersiveFontSizeSp + delta, 22, 52) });
+        { ImmersiveFontSizeSp = Math.Clamp(s.ImmersiveFontSizeSp + delta, AndroidImmersiveFonts.MinimumSize, AndroidImmersiveFonts.MaximumSize) });
 
     private void CycleScript() => runtime.UpdateSettings(s => s with
     {
