@@ -793,7 +793,7 @@ public sealed class LyricsOverlayService : Service
         backgroundBlurPx = crossBlurEnabled && appearance.SystemBlur && !appearance.Transparent && appearance.Opacity > 0
             ? appearance.Material switch
             {
-                "liquid" => BlurRadius(10f, 14f, 28f),
+                "liquid" => BlurRadius(3.5f, 6.5f, 12f),
                 "frost" => BlurRadius(18f, 18f, 40f),
                 _ => 0
             }

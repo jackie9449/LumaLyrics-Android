@@ -179,7 +179,10 @@ internal class LiquidGlassSurfaceDrawable : Drawable
     private readonly Color tint, accent, glow;
     private readonly bool backdropActive, focused, border;
     private readonly float? overlayIntensity;
+    private readonly float? overlayBodyOpacity;
+    private readonly bool overlayHasRefractionLens;
     private Shader? body, grazingSheen, meniscus, rim, bevel;
+    private Shader? edgeRefraction;
     private float rimWidth;
     private int opacity = 255, intrinsicWidth = -1, intrinsicHeight = -1, horizontalPadding;
     private bool frameOnly;
@@ -188,11 +191,12 @@ internal class LiquidGlassSurfaceDrawable : Drawable
         Color accentColor, Color glowColor, float density, bool backdropActive = false,
         float alphaScale = 1f, bool focused = false)
         : this(cornerRadiusPx, variant, tintColor, accentColor, glowColor, density, backdropActive,
-            alphaScale, focused, null, true) { }
+            alphaScale, focused, null, true, null, false) { }
 
     protected LiquidGlassSurfaceDrawable(float cornerRadiusPx, LiquidGlassVariant variant, Color tintColor,
         Color accentColor, Color glowColor, float density, bool backdropActive, float alphaScale,
-        bool focused, float? overlayIntensity, bool border)
+        bool focused, float? overlayIntensity, bool border,
+        float? overlayBodyOpacity = null, bool overlayHasRefractionLens = false)
     {
         radius = cornerRadiusPx;
         this.variant = variant;
@@ -205,6 +209,8 @@ internal class LiquidGlassSurfaceDrawable : Drawable
         this.focused = focused;
         this.overlayIntensity = overlayIntensity;
         this.border = border;
+        this.overlayBodyOpacity = overlayBodyOpacity;
+        this.overlayHasRefractionLens = overlayHasRefractionLens;
     }
 
     public override int Opacity => (int)Format.Translucent;
@@ -290,22 +296,27 @@ internal class LiquidGlassSurfaceDrawable : Drawable
             _ => (LiquidOptics.Mix(tint, glow, .18f), tint, .22f, .30f)
         };
         float opticalStrength = 1f;
+        float finish = 1f, rimScale = 1f;
         if (overlayIntensity is { } intensity)
         {
             opticalStrength = Math.Clamp(intensity, 0f, 1f);
+            finish = .35f + .65f * opticalStrength;
+            rimScale = .45f + .55f * opticalStrength;
+            float bodyLevel = Math.Clamp(overlayBodyOpacity ?? alphaScale, 0f, 1f);
+            float bodyLift = MathF.Pow(bodyLevel, 1.35f);
             if (backdropActive)
             {
-                top = LiquidOptics.Mix(tint, Color.White, .28f + .16f * opticalStrength);
-                bottom = LiquidOptics.Mix(tint, accent, .14f);
-                topAlpha = .10f;
-                bottomAlpha = .18f;
+                top = LiquidOptics.Mix(accent, Color.White, .38f);
+                bottom = tint;
+                topAlpha = Math.Clamp(.03f + .55f * bodyLift, 0f, .65f);
+                bottomAlpha = Math.Clamp(.065f + .68f * bodyLift, 0f, .80f);
             }
             else
             {
-                top = LiquidOptics.Mix(tint, accent, .28f * opticalStrength);
+                top = LiquidOptics.Mix(tint, accent, .26f * finish);
                 bottom = tint;
-                topAlpha = .20f;
-                bottomAlpha = .30f;
+                topAlpha = Math.Clamp(.22f + .52f * bodyLift, 0f, .82f);
+                bottomAlpha = Math.Clamp(.32f + .56f * bodyLift, 0f, .90f);
             }
         }
         body = Gradient(x, y, x + w * (variant == LiquidGlassVariant.ThemeSwatch ? .84f : .16f), y + h,
@@ -313,7 +324,8 @@ internal class LiquidGlassSurfaceDrawable : Drawable
 
         var (sheen, rimTop, rimSide, rimBottom, width, bevelStrength) = variant switch
         {
-            _ when overlayIntensity is not null => (.20f, .76f, .09f, .28f, 1.06f, .32f),
+            _ when overlayIntensity is not null =>
+                (.16f * finish, .90f * rimScale, .12f * rimScale, .44f * rimScale, 1.08f, .34f * finish),
             _ when selected => (.09f, .82f, .22f, .38f, 1.05f, .12f),
             LiquidGlassVariant.Dock or LiquidGlassVariant.FloatingIsland or LiquidGlassVariant.Dialog =>
                 (.16f, .90f, .12f, .44f, 1.08f, .34f),
@@ -325,21 +337,23 @@ internal class LiquidGlassSurfaceDrawable : Drawable
             _ => (recessed ? 0f : .045f, .34f, .07f, .15f, .90f, 0f)
         };
         rimWidth = width;
-        var ice = overlayIntensity is null ? Ice : LiquidOptics.Mix(Color.White, accent, .30f);
-        if (sheen > 0 && opticalStrength > 0)
-            grazingSheen = Gradient(x, y, x, y + MathF.Min(h * .36f, 18f * density),
-                [LiquidOptics.Alpha(ice, sheen * opticalStrength), LiquidOptics.Alpha(ice, 0)]);
+        float layerScale = overlayIntensity is null ? opticalStrength : 1f;
+        var ice = overlayIntensity is null ? Ice : LiquidOptics.Mix(Ice, LiquidOptics.Mix(Color.White, accent, .30f), .50f);
+        var secondary = overlayIntensity is null ? Cold : LiquidOptics.Mix(Cold, accent, .55f);
+        if (sheen > 0 && layerScale > 0)
+            grazingSheen = Gradient(x, y, x,
+                y + MathF.Min(h * (overlayIntensity is null ? .36f : .38f), (overlayIntensity is null ? 18f : 20f) * density),
+                [LiquidOptics.Alpha(ice, sheen * layerScale), LiquidOptics.Alpha(ice, 0)]);
         if (variant is LiquidGlassVariant.Card or LiquidGlassVariant.RaisedCard or LiquidGlassVariant.Dialog
             or LiquidGlassVariant.Dock or LiquidGlassVariant.DockPill or LiquidGlassVariant.FloatingIsland)
         {
             var shadow = LiquidOptics.Mix(tint, Color.Black, .81f);
-            float shadowAlpha = overlayIntensity is null ? .24f : backdropActive ? .08f : .12f;
+            float shadowAlpha = overlayIntensity is null ? .24f : (backdropActive ? .24f : .26f) * finish;
             meniscus = Gradient(x, y + h * .66f, x, y + h - density * 1.5f,
-                [LiquidOptics.Alpha(shadow, 0), LiquidOptics.Alpha(shadow, shadowAlpha * opticalStrength)]);
+                [LiquidOptics.Alpha(shadow, 0), LiquidOptics.Alpha(shadow, shadowAlpha * layerScale)]);
         }
         if (border || overlayIntensity is null)
         {
-            var secondary = overlayIntensity is null ? Cold : accent;
             float diagonal = (w + h) * .5f;
             rim = Gradient(x, y, x + diagonal, y + diagonal,
                 [LiquidOptics.Alpha(focused ? accent : Color.White, rimTop),
@@ -347,9 +361,17 @@ internal class LiquidGlassSurfaceDrawable : Drawable
                     LiquidOptics.Alpha(focused ? accent : Color.White, rimSide),
                     LiquidOptics.Alpha(focused ? accent : secondary, rimBottom)], [0f, .19f, .61f, 1f]);
         }
-        if (bevelStrength > 0 && opticalStrength > 0)
+        if (bevelStrength > 0 && layerScale > 0)
             bevel = Gradient(x, y, x, y + h * .62f,
-                [LiquidOptics.Alpha(ice, bevelStrength * opticalStrength), LiquidOptics.Alpha(ice, 0)]);
+                [LiquidOptics.Alpha(ice, bevelStrength * layerScale), LiquidOptics.Alpha(ice, 0)]);
+        if (overlayIntensity is not null && !overlayHasRefractionLens && finish > 0)
+        {
+            float diagonal = (w + h) * .5f;
+            edgeRefraction = Gradient(x, y, x + diagonal, y + diagonal,
+                [LiquidOptics.Alpha(ice, .14f * finish), LiquidOptics.Alpha(ice, .04f * finish),
+                    LiquidOptics.Alpha(Color.White, .03f * finish), LiquidOptics.Alpha(secondary, .11f * finish)],
+                [0f, .24f, .64f, 1f]);
+        }
     }
 
     private static LinearGradient Gradient(float x0, float y0, float x1, float y1, Color[] colors, float[]? stops = null) =>
@@ -360,8 +382,7 @@ internal class LiquidGlassSurfaceDrawable : Drawable
         if (body is null || Bounds.IsEmpty || alphaScale <= 0) return;
         float r = ResolveRadius(Bounds);
         int bodyAlpha = (int)MathF.Round(opacity * alphaScale);
-        float opticalAlpha = overlayIntensity is not null ? MathF.Pow(Math.Clamp(alphaScale, 0f, 1f), .52f) : alphaScale;
-        int highlightAlpha = (int)MathF.Round(opacity * opticalAlpha);
+        int highlightAlpha = bodyAlpha;
         if (!frameOnly)
         {
             paint.SetStyle(Paint.Style.Fill);
@@ -377,6 +398,11 @@ internal class LiquidGlassSurfaceDrawable : Drawable
         }
 
         paint.SetStyle(Paint.Style.Stroke);
+        if (edgeRefraction is not null)
+        {
+            paint.Alpha = highlightAlpha;
+            Stroke(edgeRefraction, 2.3f, 2.2f);
+        }
         paint.Alpha = bodyAlpha;
         Stroke(meniscus, 1.5f, 1.25f);
         if (variant == LiquidGlassVariant.ThemeSwatch && focused)
@@ -424,7 +450,8 @@ internal class LiquidGlassSurfaceDrawable : Drawable
         meniscus?.Dispose();
         rim?.Dispose();
         bevel?.Dispose();
-        body = grazingSheen = meniscus = rim = bevel = null;
+        edgeRefraction?.Dispose();
+        body = grazingSheen = meniscus = rim = bevel = edgeRefraction = null;
     }
 
     protected override void Dispose(bool disposing)
@@ -445,35 +472,41 @@ internal sealed class LiquidOverlayGlassDrawable : LiquidGlassSurfaceDrawable
 {
     private readonly OverlayAppearance appearance;
     private readonly Color tint, accent;
-    private readonly float density, opacity;
-    private readonly bool backdropBlurActive;
+    private readonly float density, bodyOpacity, effectOpacity;
+    private readonly bool backdropBlurActive, hasRefractionLens;
 
     public LiquidOverlayGlassDrawable(OverlayAppearance appearance, Color tint, Color accent, float density,
-        float opacity, bool backdropBlurActive = false)
+        float bodyOpacity, float effectOpacity, bool backdropBlurActive = false, bool hasRefractionLens = false)
         : base(0, LiquidGlassVariant.FloatingIsland, tint, accent, accent, density, backdropActive: backdropBlurActive,
-            alphaScale: opacity, focused: false, overlayIntensity: (float)appearance.GlassIntensity, border: appearance.Border)
+            alphaScale: effectOpacity, focused: false, overlayIntensity: (float)appearance.GlassIntensity,
+            border: appearance.Border, overlayBodyOpacity: bodyOpacity, overlayHasRefractionLens: hasRefractionLens)
     {
         this.appearance = appearance;
         this.tint = tint;
         this.accent = accent;
         this.density = density;
-        this.opacity = opacity;
+        this.bodyOpacity = bodyOpacity;
+        this.effectOpacity = effectOpacity;
         this.backdropBlurActive = backdropBlurActive;
+        this.hasRefractionLens = hasRefractionLens;
     }
 
     protected override float ResolveRadius(Rect bounds) =>
         (float)appearance.ResolveCornerRadius(bounds.Width(), bounds.Height());
 
     public override ConstantState GetConstantState() =>
-        new OverlayConstantState(appearance, tint, accent, density, opacity, backdropBlurActive);
+        new OverlayConstantState(appearance, tint, accent, density, bodyOpacity, effectOpacity, backdropBlurActive,
+            hasRefractionLens);
 
     private sealed class OverlayConstantState(OverlayAppearance appearance, Color tint, Color accent,
-        float density, float opacity, bool backdropBlurActive) : ConstantState
+        float density, float bodyOpacity, float effectOpacity, bool backdropBlurActive = false,
+        bool hasRefractionLens = false) : ConstantState
     {
         public override ConfigChanges ChangingConfigurations => 0;
 
         public override Drawable NewDrawable() =>
-            new LiquidOverlayGlassDrawable(appearance, tint, accent, density, opacity, backdropBlurActive);
+            new LiquidOverlayGlassDrawable(appearance, tint, accent, density, bodyOpacity, effectOpacity,
+                backdropBlurActive, hasRefractionLens);
     }
 }
 

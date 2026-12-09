@@ -2,6 +2,13 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-09 · Android v1.3.28 (versionCode 29)：液态玻璃悬浮歌词质感对齐主界面 Dock
+
+- **光学层级解耦与 Dock 质感对齐（`AndroidLiquidGlass.cs`、`AndroidOverlayCard.cs`、`MainActivity.cs`）**：将悬浮底色不透明度与光学高光强度解耦，仅在极低不透明度区间（`Opacity` 0–10%）随 `BackgroundEffectOpacity()` 连续淡出；在默认低底色档位保持与主界面底部 Dock 一致的 315°→135° 定向高光镜面描边、顶部掠射高光、内倒角亮环与底部暗弯月面，并采用 Dock 冷白基色与悬浮强调色融合。非悬浮变体（`Dock`、`Card` 等）与其余悬浮材质、1.3.26 中文对比描边均保持不变。
+- **实时悬浮窗内缘折射补光与锐利微模糊（`AndroidLiquidGlass.cs`、`LyricsOverlayService.cs`）**：无法运行 AGSL 实景折射镜片的系统悬浮窗额外绘制细窄内缘折射光带（设置页预览在 `LiquidGlassLensView` 启用时自动省略）；将 `"liquid"` 跨窗口系统模糊半径由 `BlurRadius(10f, 14f, 28f)` 下调为 `BlurRadius(3.5f, 6.5f, 12f)`，使底纹透出更接近 Dock 的清透微模糊。
+- **构建与共享测试**：共享单测 `LumaLyrics.slnx` Release 共 1,625 项通过（Core 528、Infrastructure 1,097，0 失败/跳过）；`android-x64` 与 `android-arm64` Release 构建均为 0 警告、0 错误并通过 JNI marshal 符号检查；`artifacts/LumaLyrics-android-arm64-v1.3.28-Signed.apk`（32,517,821 字节）经 `aapt2` 确认 `versionName='1.3.28'`、`versionCode='29'` 及 `apksigner` 签名校验通过。
+- **API 37 模拟器视觉实测（`Moment_API_37`）**：安装 `x64` Release 包实测，主界面 Dock、设置页深色/浅色/彩色桌面预览，以及配合已安装测试媒体会话 `batch2fixture` 挂载的实时系统悬浮窗（主界面上方、Android 桌面斜向明暗壁纸边界、浅灰背景之上）均呈现清透微模糊与立体高光边缘，圆角外无方角溢出现象，`logcat` 无异常。真机及 OEM 键盘叠加合成场景仍待物理设备复测。
+
 ## 2026-12-09 · Android v1.3.27 (versionCode 28)：恢复实时玻璃与沉浸字体一致性
 
 - 撤销 1.3.26 对圆角液态玻璃禁用系统模糊的降级。支持系统模糊时，透明原生圆角背景单独提供模糊轮廓；玻璃颜色、边缘及高光由原卡片绘制。在窗口附着、尺寸有效后才提交模糊，并跟随圆角和窗口尺寸更新。不采集屏幕。

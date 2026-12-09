@@ -14,6 +14,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
     private OverlayAppearance appearance = OverlayThemes.All[0].Appearance;
     private float windowAlpha = 1;
     private bool backdropBlurActive, drawSurfaceOnSelf = true;
+    private bool refractionLensActive;
     private Java.Lang.Runnable? surfaceUpdate;
     private bool surfaceUpdateQueued;
     private Drawable? hostedSurface;
@@ -52,11 +53,13 @@ internal sealed class AndroidOverlayCard : LinearLayout
     }
 
     public void Apply(OverlayAppearance appearance, string dataRoot, float windowAlpha = 1,
-        string chineseScript = "original", bool backdropBlurActive = false, bool drawSurfaceOnSelf = true)
+        string chineseScript = "original", bool backdropBlurActive = false, bool drawSurfaceOnSelf = true,
+        bool refractionLensActive = false)
     {
         if (this.appearance == appearance && this.dataRoot == dataRoot &&
             this.windowAlpha == windowAlpha && this.chineseScript == chineseScript &&
-            this.backdropBlurActive == backdropBlurActive && this.drawSurfaceOnSelf == drawSurfaceOnSelf) return;
+            this.backdropBlurActive == backdropBlurActive && this.drawSurfaceOnSelf == drawSurfaceOnSelf &&
+            this.refractionLensActive == refractionLensActive) return;
         if (this.appearance.Font != appearance.Font || this.appearance.Weight != appearance.Weight ||
             this.appearance.FontLanguage != appearance.FontLanguage || this.appearance.LanguageFonts != appearance.LanguageFonts ||
             this.dataRoot != dataRoot || this.chineseScript != chineseScript) renderedLines.Clear();
@@ -66,6 +69,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
         this.windowAlpha = windowAlpha;
         this.backdropBlurActive = backdropBlurActive;
         this.drawSurfaceOnSelf = drawSurfaceOnSelf;
+        this.refractionLensActive = refractionLensActive;
         int padding = Dp((float)appearance.Padding);
         if (PaddingLeft != padding || PaddingTop != padding || PaddingRight != padding || PaddingBottom != padding)
             SetPadding(padding, padding, padding, padding);
@@ -317,7 +321,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
     internal void ApplySurface()
     {
         var surface = Surface(appearance, Width, Height, Dp(1), Resources!.DisplayMetrics!.Density,
-            windowAlpha, backdropBlurActive);
+            windowAlpha, backdropBlurActive, refractionLensActive);
         if (drawSurfaceOnSelf)
         {
             hostedSurface = null;
@@ -355,14 +359,16 @@ internal sealed class AndroidOverlayCard : LinearLayout
     }
 
     internal static Drawable Surface(OverlayAppearance appearance, int width, int height, int stroke, float density,
-        float windowAlpha = 1, bool backdropBlurActive = false)
+        float windowAlpha = 1, bool backdropBlurActive = false, bool refractionLensActive = false)
     {
         float effect = (float)appearance.BackgroundEffectOpacity();
-        float opacity = Math.Clamp((float)appearance.Opacity / windowAlpha, 0, 1) * effect;
+        float bodyOpacity = Math.Clamp((float)appearance.Opacity / windowAlpha, 0, 1);
+        float opacity = bodyOpacity * effect;
         var bottom = Color.ParseColor(appearance.Background);
         var accent = Color.ParseColor(appearance.Accent);
-        if (appearance.Material == "liquid" && !appearance.Transparent && opacity > 0)
-            return new LiquidOverlayGlassDrawable(appearance, bottom, accent, density, opacity, backdropBlurActive);
+        if (appearance.Material == "liquid" && !appearance.Transparent && effect > 0)
+            return new LiquidOverlayGlassDrawable(appearance, bottom, accent, density, bodyOpacity, effect,
+                backdropBlurActive, refractionLensActive);
         float light = .26f * (float)appearance.GlassIntensity;
         var top = Color.Rgb(
             (int)(bottom.R + (accent.R - bottom.R) * light),

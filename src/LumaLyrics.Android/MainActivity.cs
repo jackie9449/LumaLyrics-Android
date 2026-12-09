@@ -2594,7 +2594,7 @@ public sealed partial class MainActivity : Activity
             bool lensActive = previewHost?.CaptureEnabled == true &&
                 previewLens is { Visibility: ViewStates.Visible, IsRealBackdropActive: true };
             preview.Apply(appearance, runtime.DataRoot, chineseScript: runtime.Settings.ChineseScript,
-                backdropBlurActive: lensActive);
+                backdropBlurActive: lensActive, refractionLensActive: lensActive);
         }
     }
 
