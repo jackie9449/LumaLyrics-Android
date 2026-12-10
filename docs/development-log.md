@@ -2,6 +2,13 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-10 · Android v1.3.30 (31) 液态玻璃悬浮歌词
+
+- 系统悬浮窗保留有界的原生背景模糊。Android 13 起按圆角轮廓的法线和距边缘的距离绘制定向反光、倒角阴影，中央透出背景；设置预览仍可折射应用内的图像，表面光带与实时窗共用绘制。较早的系统及着色器不可用时沿用渐变边缘。
+- 原词、译文和下一句复用各自已经排版的字形绘制对比轮廓。自适应对比度开启时，外文细描边随字号缩放，启用字影时再柔化边缘；液态主题背景完全透明时仍保留文字保护。
+- API 37 x64 Release 在独立测试媒体会话上叠加真实的锁定悬浮窗。用相同的英文原词、中文译文与下一句检查浅色、深色和高反差棋盘格；与隐藏悬浮窗的底图对照，三组四角共 12 个采样点一致。针对第一轮棋盘格干扰下一句的问题调整了系统模糊强度。另检查了系统模糊关闭、完全透明背景及应用内浅色预览。截图仅使用合成测试数据，放在本地 `artifacts/LumaLyrics-android-v1.3.30-overlay.png`。
+- 共享 Release 单测 1,633/1,633 通过（Core 528、Infrastructure 1,105）。x64、ARM64 Release 构建与 JNI 检查通过；ARM64 版本包为 `artifacts/LumaLyrics-android-arm64-v1.3.30-Signed.apk`。本轮没有物理设备，厂商 ROM 叠加键盘时的玻璃合成及 Android 12 以下的外观尚待实机确认。
+
 ## 2026-12-10 · Android v1.3.29 (versionCode 30)：沉浸歌词字体按应用主题独立保存
 
 - **分主题沉浸字体模型与迁移（`ImmersiveFontSettings.cs`、`AndroidImmersiveFonts.cs`、`AndroidAppRuntime.cs`）**：将 `ImmersiveFontSettings` 迁入 `LumaLyrics.Infrastructure` 并新增 `ImmersiveFontProfiles` 与 `AndroidSettings.ImmersiveFontProfiles`，使 6 套应用外观主题各自独立保存基础字体、各语种字体（含系统默认语种）、字重与字号（`22–52 sp`）。启动时一次性将旧版单份平铺配置或 `1.3.25` 关联来源迁入当前激活的应用主题，切换 `UiTheme` 时同步切换对应主题的沉浸字体与字号而不互相覆盖。

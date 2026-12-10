@@ -105,20 +105,21 @@ internal sealed class AndroidOverlayCard : LinearLayout
     {
         float density = Resources!.DisplayMetrics!.Density;
         float strength = appearance.Shadow ? (float)appearance.ShadowStrength : 0;
-        bool liquid = appearance.Material == "liquid" && !appearance.Transparent && appearance.Opacity > 0;
-        bool outline = liquid && view.HasChineseText;
+        bool liquid = appearance.Material == "liquid";
+        bool outline = liquid && (view.HasChineseText || appearance.AdaptiveContrast);
         var contrast = RelativeLuminance(color) > .179f ? Color.Black : Color.White;
-        view.SetContrastOutline(outline ? (2.4f + .5f * strength) * density : 0,
+        // The fill covers the inner half of the stroke. Scale the remaining edge to
+        // the actual glyph size so small secondary lines keep their counters open.
+        float stroke = view.HasChineseText ? (2.4f + .5f * strength) * density
+            : Math.Clamp(view.TextSize * .105f, 1.25f * density, 2.65f * density);
+        view.SetContrastOutline(outline ? stroke : 0,
             WithOpacity(contrast, (.91f + .09f * strength) * MathF.Sqrt(alpha)));
         if (outline)
         {
-            // A solid glyph outline is clearer than a blurred shadow on dense Han strokes.
-            view.SetShadowLayer(0, 0, 0, Color.Transparent);
-        }
-        else if (liquid && appearance.AdaptiveContrast)
-        {
-            view.SetShadowLayer((1.35f + .55f * strength) * density, 0, 0,
-                WithOpacity(contrast, (.86f + .14f * strength) * alpha));
+            // Feather the glyph edge against intricate wallpapers. Both the outline
+            // and this halo follow the text, leaving the rest of the glass clear.
+            float halo = appearance.AdaptiveContrast ? strength : 0;
+            view.SetShadowLayer(2f * density * halo, 0, 0, WithOpacity(contrast, .42f * halo * alpha));
         }
         else
         {

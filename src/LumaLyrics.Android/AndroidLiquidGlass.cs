@@ -183,6 +183,8 @@ internal class LiquidGlassSurfaceDrawable : Drawable
     private readonly bool overlayHasRefractionLens;
     private Shader? body, grazingSheen, meniscus, rim, bevel;
     private Shader? edgeRefraction;
+    private RuntimeShader? overlayBevel;
+    private bool bevelUnavailable;
     private float rimWidth;
     private int opacity = 255, intrinsicWidth = -1, intrinsicHeight = -1, horizontalPadding;
     private bool frameOnly;
@@ -308,15 +310,15 @@ internal class LiquidGlassSurfaceDrawable : Drawable
             {
                 top = LiquidOptics.Mix(accent, Color.White, .38f);
                 bottom = tint;
-                topAlpha = Math.Clamp(.03f + .55f * bodyLift, 0f, .65f);
-                bottomAlpha = Math.Clamp(.065f + .68f * bodyLift, 0f, .80f);
+                topAlpha = .025f + .55f * bodyLift;
+                bottomAlpha = .05f + .68f * bodyLift;
             }
             else
             {
                 top = LiquidOptics.Mix(tint, accent, .26f * finish);
                 bottom = tint;
-                topAlpha = Math.Clamp(.22f + .52f * bodyLift, 0f, .82f);
-                bottomAlpha = Math.Clamp(.32f + .56f * bodyLift, 0f, .90f);
+                topAlpha = .12f + .64f * bodyLift;
+                bottomAlpha = .19f + .67f * bodyLift;
             }
         }
         body = Gradient(x, y, x + w * (variant == LiquidGlassVariant.ThemeSwatch ? .84f : .16f), y + h,
@@ -372,6 +374,60 @@ internal class LiquidGlassSurfaceDrawable : Drawable
                     LiquidOptics.Alpha(Color.White, .03f * finish), LiquidOptics.Alpha(secondary, .11f * finish)],
                 [0f, .24f, .64f, 1f]);
         }
+        if (overlayIntensity is > 0 && !bevelUnavailable && OperatingSystem.IsAndroidVersionAtLeast(33))
+            ConfigureOverlayBevel(r);
+    }
+
+    // The compositor supplies cross-window blur. This shader lights the curved glass edge
+    // using its rounded-rectangle normal, without needing pixels from the app underneath.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    [SupportedOSPlatform("android33.0")]
+    private void ConfigureOverlayBevel(float corner)
+    {
+        try
+        {
+            var shader = overlayBevel ??= new RuntimeShader("""
+                uniform float2 center;
+                uniform float2 extent;
+                uniform float corner;
+                uniform float band;
+                uniform float strength;
+                uniform float3 highlight;
+                half4 main(float2 xy) {
+                    float2 p = xy - center;
+                    float2 q = abs(p) - extent + corner;
+                    float2 outer = max(q, float2(0));
+                    float d = length(outer) + min(max(q.x, q.y), 0.0) - corner;
+                    if (d <= -band) return half4(0);
+                    float depth = clamp(-d / band, 0.0, 1.0);
+                    float2 axis = length(outer) > 0.001 ? outer / max(length(outer), 0.001)
+                        : (q.x > q.y ? float2(1, 0) : float2(0, 1));
+                    float facing = dot(sign(p) * axis, float2(-0.64, -0.768));
+                    float light = max(facing, 0.0);
+                    float reflected = max(-facing, 0.0);
+                    float lip = 1.0 - smoothstep(0.0, 0.37, depth);
+                    float inner = smoothstep(0.08, 0.46, depth) * (1.0 - smoothstep(0.46, 1.0, depth));
+                    float bright = lip * (0.12 + 0.52 * light) + inner * reflected * 0.35;
+                    float dark = lip * reflected * 0.37 + inner * light * 0.26;
+                    float alpha = (bright + dark) * strength;
+                    return half4((highlight * bright + float3(0.045, 0.08, 0.12) * dark) * strength, alpha);
+                }
+                """);
+            shader.SetFloatUniform("center", box.CenterX(), box.CenterY());
+            shader.SetFloatUniform("extent", box.Width() * .5f, box.Height() * .5f);
+            shader.SetFloatUniform("corner", corner);
+            shader.SetFloatUniform("band", Math.Max(1f, Math.Min(6f * density, box.Height() * .13f)));
+            shader.SetFloatUniform("strength", overlayIntensity!.Value * (overlayHasRefractionLens ? .6f : 1f));
+            var highlight = LiquidOptics.Mix(Color.White, accent, .28f);
+            shader.SetFloatUniform("highlight", highlight.R / 255f, highlight.G / 255f, highlight.B / 255f);
+        }
+        catch (Java.Lang.RuntimeException error)
+        {
+            global::Android.Util.Log.Warn("LumaLiquidGlass", $"Overlay bevel unavailable: {error.Message}");
+            bevelUnavailable = true;
+            overlayBevel?.Dispose();
+            overlayBevel = null;
+        }
     }
 
     private static LinearGradient Gradient(float x0, float y0, float x1, float y1, Color[] colors, float[]? stops = null) =>
@@ -397,8 +453,16 @@ internal class LiquidGlassSurfaceDrawable : Drawable
             }
         }
 
+        bool drawBevel = overlayBevel is not null && canvas.IsHardwareAccelerated;
+        if (drawBevel)
+        {
+            paint.SetStyle(Paint.Style.Fill);
+            paint.SetShader(overlayBevel);
+            paint.Alpha = highlightAlpha;
+            canvas.DrawPath(outline, paint);
+        }
         paint.SetStyle(Paint.Style.Stroke);
-        if (edgeRefraction is not null)
+        if (!drawBevel && edgeRefraction is not null)
         {
             paint.Alpha = highlightAlpha;
             Stroke(edgeRefraction, 2.3f, 2.2f);
@@ -459,6 +523,7 @@ internal class LiquidGlassSurfaceDrawable : Drawable
         if (disposing)
         {
             ClearShaders();
+            overlayBevel?.Dispose();
             paint.Dispose();
             box.Dispose();
             inset.Dispose();

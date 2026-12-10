@@ -2565,8 +2565,10 @@ public sealed partial class MainActivity : Activity
             var appearance = Current();
             if (previewLens is { } lens && previewHost is { } host)
             {
-                bool useLens = appearance.Material == "liquid" && !appearance.Transparent &&
-                    appearance.BackgroundEffectOpacity() > 0 && appearance.Opacity > 0;
+                float optics = (float)appearance.BackgroundEffectOpacity();
+                bool useLens = appearance.Material == "liquid" && appearance.SystemBlur &&
+                    !appearance.Transparent && optics > 0;
+                lens.Alpha = optics;
                 lens.Visibility = useLens ? ViewStates.Visible : ViewStates.Invisible;
                 host.CaptureEnabled = useLens && resumed;
                 if (host.CaptureEnabled)
