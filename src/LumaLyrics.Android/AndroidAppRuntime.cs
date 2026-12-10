@@ -47,7 +47,7 @@ public sealed partial record AndroidSettings
     public int BatchMaxPerRun { get; init; }
     public bool VerboseDiagnostics { get; init; }
     public string ImmersiveLayout { get; init; } = "split";
-    public int ImmersiveFontSizeSp { get; init; } = 32;
+    public int ImmersiveFontSizeSp { get; init; } = AndroidImmersiveFonts.DefaultSize;
     public bool AutoImmersiveOnLandscape { get; init; }
 }
 
@@ -186,10 +186,10 @@ public sealed class AndroidAppRuntime
                 TwoLines = Settings.OverlayTwoLines
             });
         }
-        var detachedImmersive = AndroidImmersiveFonts.DetachLegacyTheme(Settings);
-        if (!ReferenceEquals(detachedImmersive, Settings))
+        var initialized = AndroidImmersiveFonts.Initialize(Settings);
+        if (!ReferenceEquals(initialized, Settings))
         {
-            Settings = detachedImmersive;
+            Settings = initialized;
             PersistSettings();
         }
         history = new(DataRoot, Log);
@@ -370,6 +370,7 @@ public sealed class AndroidAppRuntime
     {
         var old = Settings;
         var next = update(old);
+        next = AndroidImmersiveFonts.SyncUiTheme(old, next);
         Settings = NormalizeDisplaySettings(next);
         if (persist) PersistSettings();
         if (old == Settings) return;

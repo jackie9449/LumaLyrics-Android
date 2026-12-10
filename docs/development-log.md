@@ -2,6 +2,13 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-10 · Android v1.3.29 (versionCode 30)：沉浸歌词字体按应用主题独立保存
+
+- **分主题沉浸字体模型与迁移（`ImmersiveFontSettings.cs`、`AndroidImmersiveFonts.cs`、`AndroidAppRuntime.cs`）**：将 `ImmersiveFontSettings` 迁入 `LumaLyrics.Infrastructure` 并新增 `ImmersiveFontProfiles` 与 `AndroidSettings.ImmersiveFontProfiles`，使 6 套应用外观主题各自独立保存基础字体、各语种字体（含系统默认语种）、字重与字号（`22–52 sp`）。启动时一次性将旧版单份平铺配置或 `1.3.25` 关联来源迁入当前激活的应用主题，切换 `UiTheme` 时同步切换对应主题的沉浸字体与字号而不互相覆盖。
+- **设置页与沉浸视图交互（`MainActivity.ImmersiveFonts.cs`、`MainActivity.cs`、`AndroidImmersiveLyricsView.cs`）**：设置页「沉浸歌词」支持选择要配置的应用主题（标记当前主题与已自定义状态）、从其他已自定义的沉浸配置 / 主界面主题标题 / 悬浮歌词主题复制、调节单主题字号滑条及仅重置所选主题；多语言选字、扩展字体下载回填与本地字体导入均写入所选目标主题；沉浸视图 `A−`/`A+` 仅修改当前应用主题的字号。
+- **单测与构建验证**：新增 `ImmersiveFontProfilesTests.cs` 覆盖分主题隔离、JSON 往返、旧版迁移、跨主题复制与单主题重置；`LumaLyrics.slnx` Release 全量单测 `1,633/1,633` 通过（Core `528`、Infrastructure `1,105`，0 失败/跳过）。`android-x64` 与 `android-arm64` Release 构建均为 `0` 警告、`0` 错误并通过 JNI marshal 校验；`artifacts/LumaLyrics-android-arm64-v1.3.29-Signed.apk`（`32,526,013` 字节）经 `aapt2` 确认 `versionName='1.3.29'`、`versionCode='30'`，`apksigner` 校验通过。
+- **API 37 模拟器实测（`Moment_API_37`）**：安装 `x64` Release 包实测设置页「配置主题」弹窗、复制「主界面主题 · 纸间」并调整字号至 `44 sp` 后，切回「液态玻璃」仍保留默认「按语言自动 / 半粗 / 32 sp」且「重置此主题字体」保持禁用，「从主题复制字体」可见「沉浸歌词 · 纸间」，单主题重置恢复默认，横屏沉浸视图加载正常，`logcat` 无致命异常。真机实机播放下的沉浸歌词实时切主题与 `A−`/`A+` 视觉表现仍待真机确认。
+
 ## 2026-12-09 · Android v1.3.28 (versionCode 29)：液态玻璃悬浮歌词质感对齐主界面 Dock
 
 - **光学层级解耦与 Dock 质感对齐（`AndroidLiquidGlass.cs`、`AndroidOverlayCard.cs`、`MainActivity.cs`）**：将悬浮底色不透明度与光学高光强度解耦，仅在极低不透明度区间（`Opacity` 0–10%）随 `BackgroundEffectOpacity()` 连续淡出；在默认低底色档位保持与主界面底部 Dock 一致的 315°→135° 定向高光镜面描边、顶部掠射高光、内倒角亮环与底部暗弯月面，并采用 Dock 冷白基色与悬浮强调色融合。非悬浮变体（`Dock`、`Card` 等）与其余悬浮材质、1.3.26 中文对比描边均保持不变。

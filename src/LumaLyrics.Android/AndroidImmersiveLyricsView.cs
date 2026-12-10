@@ -972,8 +972,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         artFrame.LayoutParameters = dimensions;
     }
 
-    private void ChangeFontSize(int delta) => runtime.UpdateSettings(s => s with
-        { ImmersiveFontSizeSp = Math.Clamp(s.ImmersiveFontSizeSp + delta, AndroidImmersiveFonts.MinimumSize, AndroidImmersiveFonts.MaximumSize) });
+    private void ChangeFontSize(int delta) => runtime.UpdateSettings(s => AndroidImmersiveFonts.ChangeFontSize(s, delta));
 
     private void CycleScript() => runtime.UpdateSettings(s => s with
     {

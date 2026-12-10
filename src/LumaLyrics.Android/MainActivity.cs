@@ -70,7 +70,8 @@ public sealed partial class MainActivity : Activity
     private int? savedSystemBarsBehavior;
     private string desktopPath = "", batchPath = "";
     private string? pendingFontLanguage;
-    private bool pendingImmersiveFont;
+    private string? immersiveFontThemeId;
+    private string? pendingImmersiveFontThemeId;
     private Action<string>? pendingFontPreview;
 
     private bool IsLandscape => Resources!.Configuration!.Orientation == global::Android.Content.Res.Orientation.Landscape ||
@@ -97,7 +98,9 @@ public sealed partial class MainActivity : Activity
         desktopPath = state?.GetString("desktopPath") ?? "";
         batchPath = state?.GetString("batchPath") ?? "";
         pendingFontLanguage = state?.GetString("pendingFontLanguage");
-        pendingImmersiveFont = state?.GetBoolean("pendingImmersiveFont") == true;
+        immersiveFontThemeId = state?.GetString("immersiveFontThemeId");
+        pendingImmersiveFontThemeId = state?.GetString("pendingImmersiveFontThemeId") ??
+            (state?.GetBoolean("pendingImmersiveFont") == true ? ImmersiveFontProfiles.CanonicalThemeId(runtime.Settings.UiTheme) : null);
         overlayEditorTab = state?.GetInt("overlayEditorTab") ?? 0;
         previewDesktop = state?.GetInt("previewDesktop") ?? 0;
         if (state?.GetIntArray("positions") is { Length: 3 } savedPos) Array.Copy(savedPos, positions, 3);
@@ -182,7 +185,8 @@ public sealed partial class MainActivity : Activity
         state.PutString("desktopPath", desktopPath);
         state.PutString("batchPath", batchPath);
         state.PutString("pendingFontLanguage", pendingFontLanguage);
-        state.PutBoolean("pendingImmersiveFont", pendingImmersiveFont);
+        state.PutString("immersiveFontThemeId", immersiveFontThemeId);
+        state.PutString("pendingImmersiveFontThemeId", pendingImmersiveFontThemeId);
         state.PutInt("overlayEditorTab", overlayEditorTab);
         state.PutInt("previewDesktop", previewDesktop);
         state.PutIntArray("positions", positions);
@@ -471,6 +475,7 @@ public sealed partial class MainActivity : Activity
 
     private void Render(bool animate, bool themeChange = false)
     {
+        if (themeChange) immersiveFontThemeId = null;
         CancelLibraryReads();
         cacheLogs = null;
         pendingCacheRead = reloadCache = null;
@@ -2694,18 +2699,18 @@ public sealed partial class MainActivity : Activity
         fontPackRefresh(runtime.FontPacks.Progress);
     }
 
-    private void ShowFontPickerDialog(string languageTag, Action<string> onFontSelected, bool adding = false, bool immersive = false)
+    private void ShowFontPickerDialog(string languageTag, Action<string> onFontSelected, bool adding = false, string? immersiveThemeId = null)
     {
         fontPickerDialog?.Dismiss();
         var language = LyricFontLanguages.Get(languageTag);
-        OverlayAppearance CurrentAppearance() => immersive
-            ? AndroidImmersiveFonts.Resolve(runtime.Settings).Appearance : runtime.EffectiveOverlayAppearance;
+        OverlayAppearance CurrentAppearance() => immersiveThemeId is not null
+            ? AndroidImmersiveFonts.Resolve(runtime.Settings, immersiveThemeId).Appearance : runtime.EffectiveOverlayAppearance;
         void SelectFont(string id)
         {
-            if (immersive) SetImmersiveLanguageFont(language.Tag, id);
+            if (immersiveThemeId is not null) SetImmersiveLanguageFont(immersiveThemeId, language.Tag, id);
             else runtime.SetFontForLanguage(language.Tag, id);
         }
-        string CurrentFontId() => immersive ? AndroidImmersiveFonts.Resolve(runtime.Settings).FontId(language.Tag)
+        string CurrentFontId() => immersiveThemeId is not null ? AndroidImmersiveFonts.Resolve(runtime.Settings, immersiveThemeId).FontId(language.Tag)
             : AndroidOverlayFonts.EffectiveFontId(CurrentAppearance(), language.Tag);
         var appearance = CurrentAppearance();
         string? selected = adding ? null : CurrentFontId();
@@ -2727,7 +2732,7 @@ public sealed partial class MainActivity : Activity
         Button(panel, "导入本地字体", () =>
         {
             dialog.Dismiss();
-            ChooseFontFile(language.Tag, onFontSelected, immersive);
+            ChooseFontFile(language.Tag, onFontSelected, immersiveThemeId);
         }, tone: ButtonTone.Tonal, trackTheme: false);
         var lifetime = new CancellationTokenSource();
         var token = lifetime.Token;
@@ -2864,12 +2869,12 @@ public sealed partial class MainActivity : Activity
                     downloadButtons.Add(Button(row, $"{font.ApproxBytes / 1_000_000d:F1} MB 下载", () =>
                     {
                         var before = CurrentAppearance();
-                        var immersivePreference = runtime.Settings.ImmersiveFont;
+                        var immersivePreference = immersiveThemeId is null ? null : AndroidImmersiveFonts.GetProfile(runtime.Settings, immersiveThemeId);
                         string previous = CurrentFontId();
                         runtime.FontPacks.StartDownloadSingle(font.Id, id =>
                         {
                             var current = CurrentAppearance();
-                            if ((!immersive || immersivePreference == runtime.Settings.ImmersiveFont) &&
+                            if ((immersiveThemeId is null || immersivePreference == AndroidImmersiveFonts.GetProfile(runtime.Settings, immersiveThemeId)) &&
                                 current.Preset == before.Preset && CurrentFontId() == previous)
                             {
                                 SelectFont(id);
@@ -2949,11 +2954,11 @@ public sealed partial class MainActivity : Activity
         ShowDialog(dialog);
     }
 
-    private void ChooseFontFile(string language, Action<string> onFontSelected, bool immersive)
+    private void ChooseFontFile(string language, Action<string> onFontSelected, string? immersiveThemeId = null)
     {
         pendingFontLanguage = language;
         pendingFontPreview = onFontSelected;
-        pendingImmersiveFont = immersive;
+        pendingImmersiveFontThemeId = immersiveThemeId;
         Choose(FontDocument);
     }
 
@@ -3039,8 +3044,8 @@ public sealed partial class MainActivity : Activity
         {
             string? language = pendingFontLanguage;
             var onFontSelected = pendingFontPreview;
-            bool immersive = pendingImmersiveFont;
-            pendingImmersiveFont = false;
+            var immersiveThemeId = pendingImmersiveFontThemeId;
+            pendingImmersiveFontThemeId = null;
             pendingFontLanguage = null;
             pendingFontPreview = null;
             if (resultCode != Result.Ok || data is null) return;
@@ -3055,7 +3060,7 @@ public sealed partial class MainActivity : Activity
                 }
             }
             if (sources.Count == 0 && data.Data?.ToString() is { } single) sources.Add(single);
-            if (sources.Count > 0) ImportOverlayFonts(sources, language, onFontSelected, immersive);
+            if (sources.Count > 0) ImportOverlayFonts(sources, language, onFontSelected, immersiveThemeId);
             return;
         }
         if (resultCode != Result.Ok || data?.Data is not { } uri) return;
@@ -3077,17 +3082,17 @@ public sealed partial class MainActivity : Activity
         Refresh();
     }
 
-    private async void ImportOverlayFonts(IReadOnlyList<string> pathsOrUris, string? language, Action<string>? onFontSelected, bool immersive)
+    private async void ImportOverlayFonts(IReadOnlyList<string> pathsOrUris, string? language, Action<string>? onFontSelected, string? immersiveThemeId = null)
     {
         try
         {
-            var imported = immersive
+            var imported = immersiveThemeId is not null
                 ? await Task.Run(() => AndroidOverlayFonts.ImportBatchAsync(this, runtime.DataRoot, pathsOrUris))
                 : await runtime.ImportFontFilesAsync(pathsOrUris, language);
-            if (immersive)
+            if (immersiveThemeId is not null)
             {
                 AndroidOverlayFonts.InvalidateCache();
-                SetImmersiveLanguageFont(language ?? LyricFontLanguages.SystemLanguage, imported[0]);
+                SetImmersiveLanguageFont(immersiveThemeId, language ?? LyricFontLanguages.SystemLanguage, imported[0]);
             }
             if (language is not null) onFontSelected?.Invoke(language);
             string appliedDisplayName = AndroidOverlayFontCatalog.DisplayName(imported[0]);
