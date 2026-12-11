@@ -24,8 +24,7 @@ public sealed class AndroidBatchPrefetchController
     private readonly Func<Track?> currentTrack;
     private readonly AppleAlbumCatalog albumCatalog;
     private readonly LibraryPrefetcher prefetcher;
-    private readonly TranslationWorkflow workflow;
-    private readonly AndroidAnchoredAlbumLookup anchoredAlbum;
+    private readonly AndroidTranslationLookup translationLookup;
     private readonly Func<bool> foregroundBusy;
     private readonly Func<bool> wifiOnly;
     private readonly Func<bool> prefetchTranslations;
@@ -42,7 +41,7 @@ public sealed class AndroidBatchPrefetchController
     public event Action<Track>? TranslationCached;
 
     internal AndroidBatchPrefetchController(Context context, string database, ILyricsProvider provider,
-        PlaybackHistoryStore history, AppLog log, Func<bool> foregroundBusy, TranslationWorkflow workflow, AndroidAnchoredAlbumLookup anchoredAlbum,
+        PlaybackHistoryStore history, AppLog log, Func<bool> foregroundBusy, AndroidTranslationLookup translationLookup, AndroidAnchoredAlbumLookup anchoredAlbum,
         Func<bool> wifiOnly, Func<bool> prefetchTranslations, Func<Track?> currentTrack)
     {
         this.context = context;
@@ -51,8 +50,7 @@ public sealed class AndroidBatchPrefetchController
         this.log = log;
         this.currentTrack = currentTrack;
         albumCatalog = new(log: log);
-        this.workflow = workflow;
-        this.anchoredAlbum = anchoredAlbum;
+        this.translationLookup = translationLookup;
         this.foregroundBusy = foregroundBusy;
         this.wifiOnly = wifiOnly;
         this.prefetchTranslations = prefetchTranslations;
@@ -440,15 +438,9 @@ public sealed class AndroidBatchPrefetchController
             try
             {
                 var track = tracks[index];
-                var result = await workflow.PrepareAsync(lyrics, translations, track,
-                    onlineLookup: true, createTaskIfMissing: false, token: token, allowReplaceAutomaticOriginal: true);
-                if (result.Lookup.State is TranslationLookupState.NotFound or TranslationLookupState.Mismatch &&
-                    await anchoredAlbum.TrySaveTranslationAsync(lyrics, translations, track, token))
-                    result = new(new(track, TranslationLookupState.Found, "采用专辑位置核验译文。"), null);
+                var result = await translationLookup.PrepareAsync(lyrics, translations, track, token);
                 states[result.Lookup.State]++;
-                if (result.Lookup.State == TranslationLookupState.Found &&
-                    (result.Lookup.Message.Contains("来源", StringComparison.Ordinal) ||
-                     result.Lookup.Message.Contains("采用", StringComparison.Ordinal)))
+                if (result.Saved)
                 {
                     translatedCount++;
                     main.Post(() => TranslationCached?.Invoke(track));

@@ -1,0 +1,176 @@
+using Android.Graphics;
+using Android.Views;
+using Android.Widget;
+using LumaLyrics.Core;
+using LumaLyrics.Infrastructure;
+
+namespace LumaLyrics.Android;
+
+public sealed partial class MainActivity
+{
+    private void OpenManualTranslationDialog(Track target)
+    {
+        manualLyricsDialog?.Dismiss();
+        var content = Column();
+        content.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
+        content.FocusableInTouchMode = true;
+        Label(content, "手动搜译文", 18, title: true).AccessibilityHeading = true;
+        Label(content, $"{target.Title} · {target.Artist}", 12, muted: true);
+        var titleInput = Input(content, "歌名", target.Title, trackTheme: false);
+        var artistInput = Input(content, "歌手 / 关键词", target.Artist, trackTheme: false);
+        var actions = Row(content);
+        var search = Button(actions, "搜索", null, tone: ButtonTone.Tonal, trackTheme: false);
+        var sourceButton = Button(actions, "全部来源", null, trackTheme: false);
+        var close = Button(actions, "关闭", null, trackTheme: false);
+        var sources = Column();
+        content.AddView(sources, -1, -2);
+        Show(sources, false);
+        var searchStatus = Label(content, "", 12, muted: true);
+        var candidates = Column();
+        var candidateScroll = new MaxHeightDetailScrollView(this, Math.Min(Dp(340), Resources!.DisplayMetrics!.HeightPixels / 2));
+        content.AddView(candidateScroll, ViewGroup.LayoutParams.MatchParent, ViewGroup.LayoutParams.WrapContent);
+        candidateScroll.AddView(candidates, -1, -2);
+        Show(candidateScroll, false);
+        var scroll = new ScrollView(this) { FillViewport = true };
+        scroll.AddView(content, -1, -2);
+        using var builder = CreateDialogBuilder();
+        var dialog = manualLyricsDialog = builder.SetView(scroll)!.Create()!;
+        var lifetime = new CancellationTokenSource();
+        CancellationTokenSource? searchCts = null;
+        CommunityTranslationSource? selectedSource = null;
+        bool dismissed = false, saving = false;
+        search.Click += (_, _) => _ = RunSearch();
+        close.Click += (_, _) => dialog.Dismiss();
+        sourceButton.Click += (_, _) => Show(sources, sources.Visibility != ViewStates.Visible);
+        CommunityTranslationSource?[] options = [null, .. Enum.GetValues<CommunityTranslationSource>()];
+        foreach (var option in options)
+        {
+            string name = option is { } source ? CommunityTranslationLookup.SourceName(source) : "全部来源";
+            Button(Row(sources), name, () =>
+            {
+                if (dismissed || saving) return;
+                selectedSource = option;
+                Set(sourceButton, name);
+                Show(sources, false);
+                _ = RunSearch();
+            }, trackTheme: false);
+        }
+
+        dialog.DismissEvent += (_, _) =>
+        {
+            dismissed = true;
+            CancelSearch();
+            lifetime.Cancel();
+            lifetime.Dispose();
+            if (manualLyricsDialog == dialog) manualLyricsDialog = null;
+            dialog.Dispose();
+        };
+        ShowDialog(dialog, hasInput: true);
+        content.RequestFocus();
+        _ = RunSearch();
+
+        async Task RunSearch()
+        {
+            if (dismissed || saving) return;
+            CancelSearch();
+            Show(candidateScroll, false);
+            candidates.RemoveAllViews();
+            string title = titleInput.Text?.Trim() ?? "", artist = artistInput.Text?.Trim() ?? "";
+            if (title.Length == 0 && artist.Length == 0)
+            {
+                Set(searchStatus, "请输入歌名或关键词");
+                return;
+            }
+            var request = searchCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+            var token = request.Token;
+            Set(searchStatus, "正在查找中文译文…");
+            try
+            {
+                var query = target with { Title = title, Artist = artist };
+                var lookup = await runtime.SearchManualTranslationAsync(target, query, selectedSource, token);
+                if (dismissed || IsDestroyed || searchCts != request) return;
+                var result = lookup.Results;
+                string message = result.Candidates.Count > 0 ? $"找到 {result.Candidates.Count} 项 · 选择要采用的译文"
+                    : result.HasUnalignedCandidates ? "候选译文与当前原词无法逐行对应" : "未找到可用的中文译文";
+                if (result.UnavailableSources.Count > 0)
+                    message += "\n暂不可用：" + string.Join("、", result.UnavailableSources.Select(CommunityTranslationLookup.SourceName));
+                Set(searchStatus, message);
+                foreach (var candidate in result.Candidates) AddCandidate(lookup, candidate);
+                Show(candidateScroll, result.Candidates.Count > 0);
+                candidateScroll.ScrollTo(0, 0);
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (InvalidDataException error)
+            {
+                if (!dismissed && !IsDestroyed && searchCts == request) Set(searchStatus, error.Message);
+            }
+            catch (Exception error)
+            {
+                runtime.Log.Warn("AndroidLyrics", $"Manual translation search failed ({error.GetType().Name}).");
+                if (!dismissed && !IsDestroyed && searchCts == request) Set(searchStatus, "暂时无法搜索译文，请重试");
+            }
+            finally
+            {
+                if (searchCts == request)
+                {
+                    searchCts = null;
+                    request.Dispose();
+                }
+            }
+        }
+
+        void AddCandidate(AndroidManualTranslationSearch lookup, CommunityTranslationCandidate candidate)
+        {
+            var card = DetailFrame(candidates);
+            Label(card, $"{candidate.Track.Title} · {candidate.Track.Artist}", 14).SetTypeface(null, TypefaceStyle.Bold);
+            var details = new[] { CommunityTranslationLookup.SourceName(candidate.Source), candidate.Track.Album,
+                candidate.Track.DurationMs is > 0 ? Time(candidate.Track.DurationMs) : "", $"{candidate.Translation.Lines.Count} 组译文" };
+            Label(card, string.Join(" · ", details.Where(item => item.Length > 0)), 12, muted: true);
+            foreach (var line in candidate.Translation.Lines.Take(3))
+            {
+                Label(card, lookup.Original.Groups[line.GroupIndex].Text, 12, muted: true);
+                Label(card, line.Text, 13);
+            }
+            CompactButton(Row(card), "采用此译文", () => _ = Save(lookup, candidate), trackTheme: false, tone: ButtonTone.Tonal);
+        }
+
+        async Task Save(AndroidManualTranslationSearch lookup, CommunityTranslationCandidate candidate)
+        {
+            if (dismissed || saving) return;
+            saving = true;
+            CancelSearch();
+            Show(sources, false);
+            Enable(search, false);
+            Enable(sourceButton, false);
+            Set(searchStatus, "正在保存…");
+            var token = lifetime.Token;
+            try
+            {
+                await runtime.ApplyManualTranslationAsync(lookup, candidate, token);
+                if (!dismissed && !IsDestroyed)
+                {
+                    ToastText(runtime.Settings.ShowChineseTranslation ? "已保存中文译文" : "已保存中文译文，开启译文后显示");
+                    dialog.Dismiss();
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception error) when (IsManualWriteFailure(error))
+            {
+                if (dismissed || IsDestroyed) return;
+                Set(searchStatus, error is InvalidDataException ? error.Message : "无法保存译文，请重试");
+                if (error is InvalidDataException) Show(candidateScroll, false);
+                Enable(search, true);
+                Enable(sourceButton, true);
+                saving = false;
+            }
+        }
+
+        void CancelSearch()
+        {
+            var request = searchCts;
+            searchCts = null;
+            request?.Cancel();
+            request?.Dispose();
+        }
+    }
+}

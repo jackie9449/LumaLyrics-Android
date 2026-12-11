@@ -1111,6 +1111,10 @@ public sealed partial class MainActivity : Activity
         {
             if (runtime.CurrentTrack is { } current) OpenManualLyricsDialog(current);
         });
+        var manualTranslation = Button(manualRow, "手动搜译文", () =>
+        {
+            if (runtime.CurrentTrack is { } current) OpenManualTranslationDialog(current);
+        });
         var prefetchAlbum = Button(manualRow, "预缓存本专辑", StartAlbumPrefetch);
         pageMotionCleanup.Add(() =>
         {
@@ -1167,6 +1171,7 @@ public sealed partial class MainActivity : Activity
             Enable(play, media?.Status == PlayState.Playing ? media.CanPause : media?.CanPlay == true);
             Enable(next, media?.CanNext == true);
             Enable(manualSearch, track is not null);
+            Enable(manualTranslation, track is not null);
             RefreshAlbumButton();
             string playLabel = media?.Status == PlayState.Playing ? "暂停" : "播放";
             if (play.ContentDescription != playLabel)
@@ -1460,11 +1465,13 @@ public sealed partial class MainActivity : Activity
             if (!string.IsNullOrWhiteSpace(row.Detail)) Label(card, row.Detail, 12, muted: true);
             var edit = Row(card);
             var search = CompactButton(edit, "手动搜词", () => OpenManualLyricsDialog(row.Track, row.Manual), trackTheme: false);
+            var translation = CompactButton(edit, "手动搜译文", () => OpenManualTranslationDialog(row.Track), trackTheme: false);
             Button action = null!;
             action = CompactButton(edit, row.Manual ? "恢复自动" : "标记纯音乐", async () =>
             {
                 Enable(action, false);
                 Enable(search, false);
+                Enable(translation, false);
                 try
                 {
                     if (row.Manual) await runtime.RestoreAutomaticLyricsAsync(row.Track);
@@ -1476,12 +1483,14 @@ public sealed partial class MainActivity : Activity
                     ReportManualWriteFailure(e);
                     Enable(action, true);
                     Enable(search, true);
+                    Enable(translation, true);
                 }
             }, trackTheme: false);
             void ApplyStyle()
             {
                 card.Background = theme.Shape(theme.DetailSurface, theme.InputCorner);
                 theme.StyleButton(search, ButtonTone.Ghost);
+                theme.StyleButton(translation, ButtonTone.Ghost);
                 theme.StyleButton(action, ButtonTone.Ghost);
             }
             rowStyles.Add(ApplyStyle);

@@ -54,6 +54,18 @@ public sealed class TranslationRepository : IDisposable
     public void Save(Track input,ChineseTranslation translation,bool manual=false)
         => SaveCore(input,translation,manual,skipIdentical:false);
 
+    public bool SaveManualSelection(Track track,LyricsDocument original,ChineseTranslation translation,string? expectedRevision)
+    {
+        if(!original.IsSynced || original.Instrumental || translation.SourceHash!=TranslationAlignment.Hash(original.Raw) ||
+            translation.Lines.Any(line=>line.GroupIndex<0 || line.GroupIndex>=original.Groups.Count ||
+                !TranslationAlignment.IsLyricText(original.Groups[line.GroupIndex].Text)))return false;
+        using var transaction=db.BeginTransaction(deferred:false);
+        if(FindActive(track,original)?.Revision!=expectedRevision)return false;
+        SaveCore(track,translation,manual:true,skipIdentical:true);
+        transaction.Commit();
+        return true;
+    }
+
     internal bool MergeDesktop(Track track,ChineseTranslation translation,bool manual)
         => SaveCore(track,translation,manual,skipIdentical:true);
 

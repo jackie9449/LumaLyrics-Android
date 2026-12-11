@@ -61,7 +61,8 @@ public static partial class TranslationAlignment
         int han=line.Count(c=>c is >= '\u3400' and <= '\u9fff');int other=line.Count(c=>char.IsLetter(c) && c is not (>= '\u3400' and <= '\u9fff'));
         return !(han>=2 && han>other*2);
     }
-    public static ChineseTranslation? Align(LyricsDocument local,LyricsDocument original,LyricsDocument translated,string source,string url)
+    public static ChineseTranslation? Align(LyricsDocument local,LyricsDocument original,LyricsDocument translated,string source,string url,
+        bool exactSourceTimes=false,double? maximumOriginalTimeDifferenceMs=null,bool allowUntranslatedSourceLines=false)
     {
         if(local.Instrumental || !local.IsSynced || !original.IsSynced || !translated.IsSynced || Placeholder().IsMatch(translated.Raw))return null;
         var a=local.Groups.Select((g,i)=>(Group:g,Index:i)).Where(x=>IsLyricText(x.Group.Text)).ToArray();
@@ -73,6 +74,7 @@ public static partial class TranslationAlignment
         if(a.Length<1 || b.Length<3 || tText.Length<3 || !ContainsHan(string.Join("\n",tText.Select(g=>g.Text))))return null;
         var paired=new string[b.Length];var used=new HashSet<int>();
         int substantiveCount=0,translatedSubstantiveCount=0,hanLineCount=0;
+        double sourceTolerance=exactSourceTimes?0:250;
         for(int i=0;i<b.Length;i++)
         {
             // The provider pair must agree on time before its translation can be mapped
@@ -80,11 +82,12 @@ public static partial class TranslationAlignment
             double time=b[i].TimeMs+original.FileOffsetMs;
             bool vocalization=IsVocalization(b[i].Text);
             if(!vocalization)substantiveCount++;
-            var matches=tText.Select((g,j)=>(g,j)).Where(x=>Math.Abs(x.g.TimeMs+translated.FileOffsetMs-time)<=250).ToArray();
+            var matches=tText.Select((g,j)=>(g,j)).Where(x=>Math.Abs(x.g.TimeMs+translated.FileOffsetMs-time)<=sourceTolerance).ToArray();
             if(matches.Length>1)return null;
             if(matches.Length==0)
             {
-                if(!vocalization && tBlank.Count(g=>Math.Abs(g.TimeMs+translated.FileOffsetMs-time)<=250)!=1)return null;
+                if(!vocalization && !allowUntranslatedSourceLines &&
+                    tBlank.Count(g=>Math.Abs(g.TimeMs+translated.FileOffsetMs-time)<=sourceTolerance)!=1)return null;
                 paired[i]="";
                 continue;
             }
@@ -107,6 +110,8 @@ public static partial class TranslationAlignment
         var lines=new List<TranslationLine>();int position=0;
         foreach(var item in a)
         {
+            if(maximumOriginalTimeDifferenceMs is { } limit && (position>=b.Length ||
+                Math.Abs(item.Group.TimeMs+local.FileOffsetMs-b[position].TimeMs-original.FileOffsetMs)>limit))return null;
             string expected=MatchRules.Normalize(item.Group.Text),actual="";var translatedLines=new List<string>();
             while(position<b.Length && actual.Length<expected.Length)
             {
