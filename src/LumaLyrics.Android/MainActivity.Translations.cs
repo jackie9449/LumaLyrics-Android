@@ -90,13 +90,30 @@ public sealed partial class MainActivity
                 var lookup = await runtime.SearchManualTranslationAsync(target, query, selectedSource, token);
                 if (dismissed || IsDestroyed || searchCts != request) return;
                 var result = lookup.Results;
-                string message = result.Candidates.Count > 0 ? $"找到 {result.Candidates.Count} 项 · 选择要采用的译文"
-                    : result.HasUnalignedCandidates ? "候选译文与当前原词无法逐行对应" : "未找到可用的中文译文";
+                var summary = new List<string>();
+                if (result.Candidates.Count > 0) summary.Add($"找到 {result.Candidates.Count} 项对应译文");
+                int available = result.PairedCandidates.Count(candidate => lookup.BlockReason(candidate) is null);
+                if (available > 0) summary.Add($"有 {available} 项原词版本不同的双语可切换");
+                if (result.PairedCandidates.Count > available)
+                    summary.Add($"另有 {result.PairedCandidates.Count - available} 项原词版本受保护，无法切换");
+                if (summary.Count == 0)
+                    summary.Add(result.HasUnalignedCandidates ? "候选译文与当前原词无法逐行对应" : "未找到可用的中文译文");
+                string message = string.Join("\n", summary);
                 if (result.UnavailableSources.Count > 0)
                     message += "\n暂不可用：" + string.Join("、", result.UnavailableSources.Select(CommunityTranslationLookup.SourceName));
                 Set(searchStatus, message);
-                foreach (var candidate in result.Candidates) AddCandidate(lookup, candidate);
-                Show(candidateScroll, result.Candidates.Count > 0);
+                if (result.Candidates.Count > 0)
+                {
+                    Label(candidates, "与当前原词对应", 15, title: true).AccessibilityHeading = true;
+                    foreach (var candidate in result.Candidates) AddCandidate(lookup, candidate);
+                }
+                if (result.PairedCandidates.Count > 0)
+                {
+                    Label(candidates, "原词版本不同 · 可同时切换", 15, title: true).AccessibilityHeading = true;
+                    Label(candidates, "切换后将使用所选来源的原词、时间轴和译文。", 12, muted: true);
+                    foreach (var candidate in result.PairedCandidates) AddPairedCandidate(lookup, candidate);
+                }
+                Show(candidateScroll, result.Candidates.Count + result.PairedCandidates.Count > 0);
                 candidateScroll.ScrollTo(0, 0);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
@@ -124,17 +141,44 @@ public sealed partial class MainActivity
             var card = DetailFrame(candidates);
             Label(card, $"{candidate.Track.Title} · {candidate.Track.Artist}", 14).SetTypeface(null, TypefaceStyle.Bold);
             var details = new[] { CommunityTranslationLookup.SourceName(candidate.Source), candidate.Track.Album,
-                candidate.Track.DurationMs is > 0 ? Time(candidate.Track.DurationMs) : "", $"{candidate.Translation.Lines.Count} 组译文" };
+                candidate.Track.DurationMs is > 0 ? Time(candidate.Track.DurationMs) : "", $"{candidate.Translation.Lines.Count} 组译文",
+                candidate.MatchedLineCount is int matched && candidate.TotalLineCount is int total ? $"局部对应 {matched}/{total} 组" : "" };
             Label(card, string.Join(" · ", details.Where(item => item.Length > 0)), 12, muted: true);
-            foreach (var line in candidate.Translation.Lines.Take(3))
+            if (candidate.IsPlatformMachine) Label(card, "平台机翻来源", 12, muted: true);
+            foreach (var line in candidate.Translation.Lines.Where(line => line.Text.Length > 0).Take(3))
             {
                 Label(card, lookup.Original.Groups[line.GroupIndex].Text, 12, muted: true);
                 Label(card, line.Text, 13);
             }
-            CompactButton(Row(card), "采用此译文", () => _ = Save(lookup, candidate), trackTheme: false, tone: ButtonTone.Tonal);
+            CompactButton(Row(card), "采用此译文", () => _ = Save(
+                token => runtime.ApplyManualTranslationAsync(lookup, candidate, token), false), trackTheme: false, tone: ButtonTone.Tonal);
         }
 
-        async Task Save(AndroidManualTranslationSearch lookup, CommunityTranslationCandidate candidate)
+        void AddPairedCandidate(AndroidManualTranslationSearch lookup, CommunityPairedTranslationCandidate candidate)
+        {
+            var card = DetailFrame(candidates);
+            Label(card, $"{candidate.Track.Title} · {candidate.Track.Artist}", 14).SetTypeface(null, TypefaceStyle.Bold);
+            string duration = candidate.Track.DurationMs is > 0 ? Time(candidate.Track.DurationMs) : "来源未提供音频时长";
+            string album = string.IsNullOrWhiteSpace(candidate.Track.Album) ? "专辑未知" : candidate.Track.Album;
+            Label(card, $"{CommunityTranslationLookup.SourceName(candidate.Source)} · {album} · {duration}", 12, muted: true);
+            Label(card, $"原词：来源 {candidate.CandidateLineCount} 组 / 当前 {candidate.LocalLineCount} 组 · 译文 {candidate.Translation.Lines.Count} 组", 12);
+            if (candidate.IsPlatformMachine) Label(card, "平台机翻来源", 12, muted: true);
+            if (candidate.HasSignificantTruncation)
+                Label(card, "注意：该来源原词较当前原词明显缺段。", 13).SetTypeface(null, TypefaceStyle.Bold);
+            foreach (var line in candidate.Translation.Lines.Where(line => line.Text.Length > 0).Take(3))
+            {
+                Label(card, candidate.OriginalDocument.Groups[line.GroupIndex].Text, 12, muted: true);
+                Label(card, line.Text, 13);
+            }
+            string? reason = lookup.BlockReason(candidate);
+            if (reason is not null) Label(card, reason, 12);
+            var button = CompactButton(Row(card), "改用此来源原词与译文", () => _ = Save(
+                token => runtime.ApplyManualPairedTranslationAsync(lookup, candidate, token), true),
+                trackTheme: false, tone: ButtonTone.Tonal);
+            if (reason is not null) Enable(button, false);
+        }
+
+        async Task Save(Func<CancellationToken, Task> apply, bool paired)
         {
             if (dismissed || saving) return;
             saving = true;
@@ -142,14 +186,15 @@ public sealed partial class MainActivity
             Show(sources, false);
             Enable(search, false);
             Enable(sourceButton, false);
-            Set(searchStatus, "正在保存…");
+            Set(searchStatus, paired ? "正在切换原词与译文…" : "正在保存…");
             var token = lifetime.Token;
             try
             {
-                await runtime.ApplyManualTranslationAsync(lookup, candidate, token);
+                await apply(token);
                 if (!dismissed && !IsDestroyed)
                 {
-                    ToastText(runtime.Settings.ShowChineseTranslation ? "已保存中文译文" : "已保存中文译文，开启译文后显示");
+                    string saved = paired ? "已切换原词与译文" : "已保存中文译文";
+                    ToastText(runtime.Settings.ShowChineseTranslation ? saved : saved + "，开启译文后显示");
                     dialog.Dismiss();
                 }
             }

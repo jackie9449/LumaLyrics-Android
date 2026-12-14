@@ -593,6 +593,13 @@ public sealed class AndroidAppRuntime
         finally { Interlocked.Decrement(ref foregroundLookup); }
     }
 
+    internal async Task ApplyManualPairedTranslationAsync(AndroidManualTranslationSearch search,
+        CommunityPairedTranslationCandidate candidate, CancellationToken token)
+    {
+        await Task.Run(() => translationLookup.ApplyManualPaired(search, candidate, token), token).ConfigureAwait(false);
+        RefreshAfterManualChange(search.Track);
+    }
+
     internal async Task ApplyManualTranslationAsync(AndroidManualTranslationSearch search,
         CommunityTranslationCandidate candidate, CancellationToken token)
     {

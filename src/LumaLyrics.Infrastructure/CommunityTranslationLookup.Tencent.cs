@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using LumaLyrics.Core;
 
+using static LumaLyrics.Infrastructure.CommunityTranslationFailureReason;
 namespace LumaLyrics.Infrastructure;
 
 public sealed partial class CommunityTranslationLookup
@@ -15,6 +16,7 @@ public sealed partial class CommunityTranslationLookup
     private static readonly byte[] KrcMask = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105];
 
     private async IAsyncEnumerable<SourcePair> ReadQqAsync(Track target, Track query,
+        HashSet<CommunityTranslationFailureReason> failures,
         [EnumeratorCancellation] CancellationToken token)
     {
         const CommunityTranslationSource source = CommunityTranslationSource.QqMusic;
@@ -29,11 +31,11 @@ public sealed partial class CommunityTranslationLookup
             string artist = string.Join("、", Items(Field(row, "singer")).Select(credit => String(credit, "name")));
             return (Id: Id(row, "songid"), Mid: String(row, "songmid"), Track: new Track(String(row, "songname"),
                 artist, String(row, "albumname"), Number(row, "interval") * 1000));
-        }).Where(row => row.Mid.Length is > 0 and <= 40 && row.Mid.All(char.IsAsciiLetterOrDigit) &&
-            CatalogMatches(target, row.Track)).DistinctBy(row => row.Id).Take(MaximumLyricCandidates);
+        }).Where(row => Accept(row.Mid.Length is > 0 and <= 40 && row.Mid.All(char.IsAsciiLetterOrDigit), failures, ParseFailed) &&
+            Accept(CatalogMatches(target, row.Track), failures, RecordingMismatch)).DistinctBy(row => row.Id).Take(MaximumLyricCandidates);
         foreach (var entry in recordings)
         {
-            if (!long.TryParse(entry.Id, NumberStyles.None, Invariant, out long numericId) || numericId <= 0) continue;
+            if (!Accept(long.TryParse(entry.Id, NumberStyles.None, Invariant, out long numericId) && numericId > 0, failures, ParseFailed)) continue;
             var payload = JsonSerializer.Serialize(new
             {
                 comm = new { ct = 24, cv = 0 },
@@ -49,23 +51,33 @@ public sealed partial class CommunityTranslationLookup
             RequireStatus(lyrics.RootElement, "code", 0);
             var response = Field(lyrics.RootElement, "lyric");
             var pair = Field(response, "data");
-            if (Number(response, "code") != 0 || Id(pair, "songID") != entry.Id || Number(pair, "crypt") != 0) continue;
+            if (!Accept(Number(response, "code") == 0 && Number(pair, "crypt") == 0, failures, ParseFailed) ||
+                !Accept(Id(pair, "songID") == entry.Id, failures, RecordingMismatch)) continue;
             string original, translated;
             try
             {
                 original = ReadQqLrc(String(pair, "lyric"));
-                translated = ReadQqLrc(String(pair, "trans"));
+                translated = QqBlank().Replace(ReadQqLrc(String(pair, "trans")), "$1");
             }
-            catch (Exception error) when (error is FormatException or DecoderFallbackException) { continue; }
+            catch (Exception error) when (error is FormatException or DecoderFallbackException) { failures.Add(ParseFailed); continue; }
             if (FromLrc(entry.Track, entry.Id, $"https://y.qq.com/n/ryqq/songDetail/{entry.Mid}",
                 original, translated) is { } candidate) yield return candidate;
+            else failures.Add(ParseFailed);
         }
     }
 
-    private static string ReadQqLrc(string text) => WebUtility.HtmlDecode(
-        text.StartsWith('[') ? text : StrictUtf8.GetString(Convert.FromBase64String(text)));
+    private static string ReadQqLrc(string text)
+    {
+        text = text.TrimStart().TrimStart('\uFEFF').TrimStart();
+        if (!text.StartsWith('[')) text = StrictUtf8.GetString(Convert.FromBase64String(text)).TrimStart('\uFEFF');
+        return WebUtility.HtmlDecode(text);
+    }
+
+    [GeneratedRegex(@"(?m)^([ \t]*(?:\[\d+:\d+(?:[.:]\d+)?\])+)[ \t]*//[ \t]*(?=\r?$)")]
+    private static partial Regex QqBlank();
 
     private async IAsyncEnumerable<SourcePair> ReadKugouAsync(Track target, Track query,
+        HashSet<CommunityTranslationFailureReason> failures,
         [EnumeratorCancellation] CancellationToken token)
     {
         const CommunityTranslationSource source = CommunityTranslationSource.Kugou;
@@ -78,7 +90,8 @@ public sealed partial class CommunityTranslationLookup
         var recordings = catalog.Select(row => (Hash: String(row, "hash"),
             Track: new Track(String(row, "songname"), String(row, "singername"), String(row, "album_name"),
                 Number(row, "duration") * 1000)))
-            .Where(row => row.Hash.Length == 32 && row.Hash.All(char.IsAsciiHexDigit) && CatalogMatches(target, row.Track))
+            .Where(row => Accept(row.Hash.Length == 32 && row.Hash.All(char.IsAsciiHexDigit), failures, ParseFailed) &&
+                Accept(CatalogMatches(target, row.Track), failures, RecordingMismatch))
             .DistinctBy(row => row.Hash, StringComparer.OrdinalIgnoreCase).Take(MaximumLyricCandidates);
         foreach (var recording in recordings)
         {
@@ -92,9 +105,10 @@ public sealed partial class CommunityTranslationLookup
             {
                 string id = Id(row, "id"), key = String(row, "accesskey");
                 var time = Number(row, "duration");
-                if (id.Length is 0 or > 30 || !id.All(char.IsAsciiDigit) || key.Length is 0 or > 300 ||
-                    time is not > 0 || Math.Abs(time.Value - recording.Track.DurationMs.Value) > 1200 ||
-                    !CatalogMatches(target, recording.Track with { DurationMs = time })) continue;
+                if (!Accept(id.Length is > 0 and <= 30 && id.All(char.IsAsciiDigit) && key.Length is > 0 and <= 300, failures, ParseFailed) ||
+                    !Accept(time is > 0 && Math.Abs(time.Value - recording.Track.DurationMs.Value) <= 1200 &&
+                    CatalogMatches(target, recording.Track with { DurationMs = time }) &&
+                    KugouCreditsMatch(row, recording.Track), failures, RecordingMismatch)) continue;
                 JsonDocument details;
                 try
                 {
@@ -102,11 +116,12 @@ public sealed partial class CommunityTranslationLookup
                         $"https://lyrics.kugou.com/download?ver=1&client=pc&id={id}&accesskey={Uri.EscapeDataString(key)}&fmt=krc&charset=utf8",
                         token).ConfigureAwait(false);
                 }
-                catch (LyricsProviderException error) when (error.StatusCode == 404) { continue; }
+                catch (LyricsProviderException error) when (error.StatusCode == 404) { failures.Add(SourceUnavailable); continue; }
                 using (details)
                 {
                     var result = details.RootElement;
-                    if (Number(result, "status") != 200 || Id(result, "id") != id || String(result, "fmt") != "krc") continue;
+                    if (!Accept(Number(result, "status") == 200 && String(result, "fmt") == "krc", failures, ParseFailed) ||
+                        !Accept(Id(result, "id") == id && KugouCreditsMatch(result, recording.Track), failures, RecordingMismatch)) continue;
                     SourcePair? candidate;
                     try
                     {
@@ -115,12 +130,28 @@ public sealed partial class CommunityTranslationLookup
                     }
                     catch (Exception error) when (error is FormatException or DecoderFallbackException or InvalidDataException or JsonException)
                     {
-                        continue;
+                        candidate = null;
                     }
                     if (candidate is not null) yield return candidate;
+                    else failures.Add(ParseFailed);
                 }
             }
         }
+    }
+
+    private static bool KugouCreditsMatch(JsonElement row, Track recording)
+    {
+        foreach (string field in new[] { "song", "songname", "songName", "title" })
+        {
+            var title = String(row, field).Trim();
+            if (title.Length > 0 && !CatalogRecordingMatch.SameName(recording.Title, title)) return false;
+        }
+        foreach (string field in new[] { "singer", "singername", "singerName", "artist" })
+        {
+            var artist = String(row, field).Trim();
+            if (artist.Length > 0 && !MatchRules.ArtistCreditsCover(recording.Artist, artist, 0)) return false;
+        }
+        return true;
     }
 
     private static SourcePair? ReadKrcPair(Track track, string id, string url, string content, CancellationToken token)
@@ -141,7 +172,7 @@ public sealed partial class CommunityTranslationLookup
             text.Append(buffer, 0, count);
         }
 
-        string[] lines = text.ToString().Split('\n', StringSplitOptions.TrimEntries);
+        string[] lines = text.ToString().ReplaceLineEndings("\n").Split('\n', StringSplitOptions.TrimEntries);
         string? language = lines.FirstOrDefault(line => line.StartsWith("[language:", StringComparison.Ordinal) && line.EndsWith(']'));
         if (language is null) return null;
         using var metadata = JsonDocument.Parse(Convert.FromBase64String(language[10..^1]));
@@ -152,14 +183,17 @@ public sealed partial class CommunityTranslationLookup
         double offset = 0;
         foreach (string line in lines)
         {
-            if (line.StartsWith("[offset:", StringComparison.Ordinal) && line.EndsWith(']') &&
-                double.TryParse(line[8..^1], NumberStyles.Integer, Invariant, out double value) && Math.Abs(value) <= 3_600_000)
+            if (line.StartsWith("[offset:", StringComparison.Ordinal))
+            {
+                if (!line.EndsWith(']') || !double.TryParse(line[8..^1], NumberStyles.Integer, Invariant, out double value) ||
+                    Math.Abs(value) > 3_600_000) return null;
                 offset = -value;
+            }
             var stamp = KrcLineStamp().Match(line);
             if (!stamp.Success) continue;
             if (original.Count == 2000 || !long.TryParse(stamp.Groups[1].Value, NumberStyles.None, Invariant, out long time) ||
                 time > track.DurationMs + 1000) return null;
-            string words = KrcWordStamp().Replace(line[stamp.Length..], "").Trim();
+            string words = WebUtility.HtmlDecode(KrcWordStamp().Replace(line[stamp.Length..], "").Trim());
             original.Add((time, words));
         }
         // The provider's translation array follows physical KRC lines, including credits and blank lines.
@@ -170,8 +204,9 @@ public sealed partial class CommunityTranslationLookup
         {
             if (translations[index].ValueKind != JsonValueKind.Array ||
                 translations[index].EnumerateArray().Any(word => word.ValueKind != JsonValueKind.String)) return null;
-            string translation = string.Concat(translations[index].EnumerateArray().Select(word => word.GetString())).Trim();
+            string translation = WebUtility.HtmlDecode(string.Concat(translations[index].EnumerateArray().Select(word => word.GetString())).Trim());
             var line = original[index];
+            if (line.TimeMs + offset < 0 || line.TimeMs + offset > track.DurationMs + 1000) return null;
             if (line.Text.Length > 4000 || translation.Length > 4000) return null;
             rows.Add(new(line.TimeMs, line.Text, translation));
         }

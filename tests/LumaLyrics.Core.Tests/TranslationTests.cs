@@ -3,6 +3,40 @@ namespace LumaLyrics.Core.Tests;
 
 public class TranslationTests
 {
+    [Fact]
+    public void PlatformMachineIsOptionalInOldTranslationJson()
+    {
+        var translation = Align()!;
+        var legacy = System.Text.Json.JsonSerializer.Serialize(translation);
+        Assert.DoesNotContain("PlatformMachine", legacy);
+        Assert.False(System.Text.Json.JsonSerializer.Deserialize<ChineseTranslation>(legacy)!.PlatformMachine);
+        var marked = System.Text.Json.JsonSerializer.Serialize(translation with { PlatformMachine = true });
+        Assert.True(System.Text.Json.JsonSerializer.Deserialize<ChineseTranslation>(marked)!.PlatformMachine);
+    }
+
+    [Theory]
+    [InlineData(" (Bonus Track Version)", true)]
+    [InlineData(" [Bonus Track Edition]", true)]
+    [InlineData(" (Bonus Track)", false)]
+    [InlineData(" Bonus Track Version", false)]
+    [InlineData(" (Bonus Track Version) Part II", false)]
+    public void OnlyExplicitTrailingBonusEditionsMatch(string suffix, bool expected)
+    {
+        Assert.Equal(expected, MatchRules.AlbumMatches("The Pier", "The Pier" + suffix));
+        Assert.Equal(expected, MatchRules.CatalogAlbumMatches("The Pier", "The Pier" + suffix));
+    }
+
+    [Theory]
+    [InlineData("Live")]
+    [InlineData("Demo")]
+    [InlineData("Re-Recorded")]
+    public void BonusEditionDoesNotOverrideDifferentRecording(string version)
+    {
+        var target = new Track("Harbor Lights", "Sample Artist", "The Pier (Bonus Track Version)", 120000);
+        var other = target with { Title = $"Harbor Lights ({version})", Album = "The Pier" };
+        Assert.False(MatchRules.Score(target, new(1, other, null, null, false)).Eligible);
+    }
+
     const string Original="[00:01]We sail home\n[00:03]Across the quiet bay\n[00:05]The stars will guide us";
     const string Chinese="[00:01]我们驶向家乡\n[00:03]穿过宁静海湾\n[00:05]星光为我们引路";
     const string JapaneseOriginal="[00:01]家へ帰ろう\n[00:03]静かな湾を渡る\n[00:05]星が道を照らす\n[00:07]グッバイ";

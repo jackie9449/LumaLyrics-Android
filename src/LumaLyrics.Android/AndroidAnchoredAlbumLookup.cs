@@ -31,20 +31,22 @@ internal sealed class AndroidAnchoredAlbumLookup(NetEaseTranslationProvider prov
             !binding.Manual && !LibraryPrefetcher.QualityOf(binding, track)) return false;
         var parser = new LrcParser();
         var original = parser.Parse(binding.Raw);
-        if (!original.IsSynced || translations.FindActive(track, original) is not null ||
+        if (!original.IsSynced || KeepActive() ||
             !original.Groups.Any(group => TranslationAlignment.NeedsChineseTranslation(original, group.Text)) ||
             TranslationAlignment.IsChinese(string.Join("\n", original.Groups.Select(group => group.Text)))) return false;
         if (!lyrics.HasManualNetEaseAlbumAnchor(track)) return false;
         var found = await provider.LookupAnchoredAlbumAsync(track, lyrics.FindReadOnly, token);
         if (found is not { Translated.Length: > 0 }) return false;
-        var aligned = TranslationAlignment.Align(original, parser.Parse(found.Original), parser.Parse(found.Translated),
-            "网易云音乐社区译文 #" + found.Id + " · 专辑位置核验", found.SourceUrl);
+        var aligned = TranslationWorkflow.AlignAnchored(track, original, found);
         if (aligned is null) return false;
         token.ThrowIfCancellationRequested();
         // The stored translation is keyed to the exact selected original, not to the catalog fallback.
         var latest = lyrics.FindReadOnly(track);
-        if (latest?.Id != binding.Id || latest.Raw != binding.Raw || translations.FindActive(track, original) is not null)
+        if (latest?.Id != binding.Id || latest.Raw != binding.Raw || KeepActive())
             return false;
-        return translations.SaveMissing(track, aligned, replaceMachine: false);
+        return translations.SaveMissing(track, aligned);
+
+        bool KeepActive() => translations.FindActive(track, original) is { } active &&
+            (active.Record.Manual || !OfflineTranslationWorkflow.IsMachine(active.Record.Translation));
     }
 }

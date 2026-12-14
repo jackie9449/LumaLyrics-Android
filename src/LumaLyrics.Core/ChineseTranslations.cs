@@ -1,4 +1,5 @@
 using System.Security.Cryptography;
+using System.Text.Json.Serialization;
 using System.Text;
 using System.Text.RegularExpressions;
 namespace LumaLyrics.Core;
@@ -6,8 +7,13 @@ namespace LumaLyrics.Core;
 public sealed record TranslationLine(int GroupIndex,string Text);
 public sealed record ChineseTranslation(string SourceHash,IReadOnlyList<TranslationLine> Lines,string Source,string SourceUrl,string Review,DateTimeOffset PreparedUtc,bool Draft=false)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PlatformMachine { get; init; }
+
     public string TextAt(int groupIndex)=>Lines.FirstOrDefault(l=>l.GroupIndex==groupIndex)?.Text??"";
 }
+
+public enum TranslationAlignmentFailure { None, InvalidDocument, Timing, Coverage, Text, AmbiguousRepetition, TruncatedOriginal }
 
 public static partial class TranslationAlignment
 {
@@ -32,7 +38,7 @@ public static partial class TranslationAlignment
     private static partial Regex Credits();
     [GeneratedRegex(@"\A[\s\p{P}]*" + VocalizationToken + @"(?:[\s\p{P}]+" + VocalizationToken + @")*[\s\p{P}]*\z", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex Vocalizations();
-    private static bool IsVocalization(string text) => Vocalizations().IsMatch(text);
+    public static bool IsVocalization(string text) => Vocalizations().IsMatch(text);
     [GeneratedRegex(@"(?i)暂无|暫無|没有翻译|無翻譯|纯音乐|純音樂|lyrics?\s+(?:unavailable|not available)|translation\s+(?:unavailable|not available)|<html|<!doctype")]
     private static partial Regex Placeholder();
     public static string Hash(string raw)=>Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(raw))).ToLowerInvariant();
@@ -63,8 +69,15 @@ public static partial class TranslationAlignment
     }
     public static ChineseTranslation? Align(LyricsDocument local,LyricsDocument original,LyricsDocument translated,string source,string url,
         bool exactSourceTimes=false,double? maximumOriginalTimeDifferenceMs=null,bool allowUntranslatedSourceLines=false)
+        => Align(local,original,translated,source,url,out _,exactSourceTimes,maximumOriginalTimeDifferenceMs,allowUntranslatedSourceLines);
+
+    public static ChineseTranslation? Align(LyricsDocument local,LyricsDocument original,LyricsDocument translated,string source,string url,
+        out TranslationAlignmentFailure failure,bool exactSourceTimes=false,double? maximumOriginalTimeDifferenceMs=null,bool allowUntranslatedSourceLines=false)
     {
-        if(local.Instrumental || !local.IsSynced || !original.IsSynced || !translated.IsSynced || Placeholder().IsMatch(translated.Raw))return null;
+        failure=TranslationAlignmentFailure.InvalidDocument;
+        if(local.Instrumental || !local.IsSynced || !original.IsSynced || !translated.IsSynced)return null;
+        failure=TranslationAlignmentFailure.Coverage;
+        if(Placeholder().IsMatch(translated.Raw))return null;
         var a=local.Groups.Select((g,i)=>(Group:g,Index:i)).Where(x=>IsLyricText(x.Group.Text)).ToArray();
         var b=original.Groups.Where(g=>IsLyricText(g.Text)).ToArray();
         var oBlank=original.Groups.Where(g=>string.IsNullOrWhiteSpace(g.Text)).ToArray();
@@ -75,6 +88,7 @@ public static partial class TranslationAlignment
         var paired=new string[b.Length];var used=new HashSet<int>();
         int substantiveCount=0,translatedSubstantiveCount=0,hanLineCount=0;
         double sourceTolerance=exactSourceTimes?0:250;
+        failure=TranslationAlignmentFailure.Timing;
         for(int i=0;i<b.Length;i++)
         {
             // The provider pair must agree on time before its translation can be mapped
@@ -93,16 +107,18 @@ public static partial class TranslationAlignment
             }
             if(!used.Add(matches[0].j))return null;
             var text=matches[0].g.Text.Trim();
-            if(text.Length>4000)return null;
+            if(text.Length>4000){failure=TranslationAlignmentFailure.InvalidDocument;return null;}
             bool hasHan=ContainsHan(text);
             if(!hasHan && MatchRules.Normalize(text)!=MatchRules.Normalize(b[i].Text)
                 && !(text.Length<=80 && ContainsKanaOrHangul(b[i].Text) && !ContainsKanaOrHangul(text)
-                    && text.Any(MatchRules.IsLatinLetter)))return null;
+                    && text.Any(MatchRules.IsLatinLetter))){failure=TranslationAlignmentFailure.Coverage;return null;}
             paired[i]=text;
             if(hasHan)hanLineCount++;
             if(!vocalization)translatedSubstantiveCount++;
         }
-        if(used.Count!=tText.Length || translatedSubstantiveCount<3 || translatedSubstantiveCount*100<substantiveCount*85
+        if(used.Count!=tText.Length)return null;
+        failure=TranslationAlignmentFailure.Coverage;
+        if(translatedSubstantiveCount<3 || translatedSubstantiveCount*100<substantiveCount*85
             || hanLineCount<3 || hanLineCount*100<tText.Length*70)return null;
         // Providers may break one local multiline group into several timed lines.
         // Only merge complete source groups after every original character agrees;
@@ -110,7 +126,8 @@ public static partial class TranslationAlignment
         var lines=new List<TranslationLine>();int position=0;
         foreach(var item in a)
         {
-            if(maximumOriginalTimeDifferenceMs is { } limit && (position>=b.Length ||
+            failure=TranslationAlignmentFailure.Timing;
+            if(maximumOriginalTimeDifferenceMs is { } limit && (position<b.Length &&
                 Math.Abs(item.Group.TimeMs+local.FileOffsetMs-b[position].TimeMs-original.FileOffsetMs)>limit))return null;
             string expected=MatchRules.Normalize(item.Group.Text),actual="";var translatedLines=new List<string>();
             while(position<b.Length && actual.Length<expected.Length)
@@ -119,11 +136,26 @@ public static partial class TranslationAlignment
                 if(paired[position].Length>0)translatedLines.Add(paired[position]);
                 position++;
             }
-            if(actual!=expected)return null;
+            if(actual!=expected){failure=ContentFailure();return null;}
             if(translatedLines.Count>0)lines.Add(new(item.Index,string.Join(Environment.NewLine,translatedLines)));
         }
-        if(position!=b.Length || lines.Count<1)return null;
+        if(position!=b.Length || lines.Count<1){failure=ContentFailure();return null;}
+        failure=TranslationAlignmentFailure.None;
         return new(Hash(local.Raw),lines,source,url,"社区译文 · 原文及逐行对应已检查 · 语义未人工逐首校对",DateTimeOffset.UtcNow);
+
+        // Diagnose a missing contiguous block without choosing between repeated occurrences.
+        TranslationAlignmentFailure ContentFailure()
+        {
+            if(a.Length==b.Length)return TranslationAlignmentFailure.Text;
+            var left=a.Select(x=>MatchRules.Normalize(x.Group.Text)).ToArray();
+            var right=b.Select(x=>MatchRules.Normalize(x.Text)).ToArray();
+            int common=Math.Min(left.Length,right.Length),prefix=0,suffix=0;
+            while(prefix<common && left[prefix]==right[prefix])prefix++;
+            while(suffix<common && left[^(suffix+1)]==right[^(suffix+1)])suffix++;
+            if(prefix+suffix>common)return TranslationAlignmentFailure.AmbiguousRepetition;
+            if(left.Length>right.Length && (prefix==common || suffix==common))return TranslationAlignmentFailure.TruncatedOriginal;
+            return TranslationAlignmentFailure.Text;
+        }
 
         bool IsDuplicateAtOriginalBlank(int index)
         {

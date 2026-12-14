@@ -2,6 +2,13 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-14 · Android v1.3.32 (33) 社区译文清洗、手动成对切换与局部精确对应
+
+- **片头清洗与失败分类（`CommunityTranslationPreprocessing.cs`、`CommunityTranslationLookup*.cs`、`TranslationWorkflow.cs`、`MatchRules.cs`）**：社区检索与网易云直接/自对齐入口共用片头预处理（支持正/倒序 `Title - Artist` / `Artist - Title` 署名、有限 Remaster 装饰白名单，以及文曲大模型/微信翻译等平台机翻声明识别，保留同时间戳正常正文并保持原词 `Raw` 与组索引不变）；修复 QQ 前导 BOM/空白明文识别与 `//` 占位、酷狗 KRC HTML 实体解码、`offset` 轴校验及单曲字段核验；`MatchRules.AlbumEditionLabel` 有限支持带括号结尾的 `Bonus Track Version / Edition`；新增八类结构化失败原因。
+- **契约补强与平台机翻分级（`ChineseTranslations.cs`、`OfflineTranslationWorkflow.cs`、`TranslationRepository.cs`、`TranslationWorkflow.cs`、`AndroidTranslationLookup.cs`、`PairedLyricsCommit.cs`）**：新增向后兼容 `PlatformMachine` 属性，允许非机翻社区译文升级自动（`Manual=0`）平台机翻并保护用户手选记录；重排安卓自动查找顺序，优先保留当前原词（QQ/酷狗/AMLL 精确对齐优先于网易云替换原词），补充 `SaveMissing()` 返回值检查、显著缺段与跨源正文锚点门禁；实现 KRC/AMLL 标准 LRC 往返序列化验证与双库 `ATTACH` 单事务原子成对提交（含旧原词快照、`OffsetMs`、新旧译文 revision 核对与异常回滚）。
+- **手动成对切换与安全局部对应（`ChineseTranslations.PartialAlignment.cs`、`MainActivity.Translations.cs`）**：在「手动搜译文」分区展示「与当前原词对应」与「原词版本不同 · 可同时切换」（使用新原词自身组预览，标明来源行数对比、缺段提示与平台机翻来源，并校验不可切换保护状态）；保持 `TranslationAlignment.Align` 严格 L1 行为，新增独立 `AlignPartial` 支持无歧义有限头尾/孤立单行缺口留空、全最优路径重复副歌歧义拒绝、严格部分星号遮挡（`b******t` ↔ `bullshit`，拒绝整词 `***`）及极小英美拼写白名单，并校验双向匹配率、最终有效中文行覆盖率与字符覆盖率门槛。
+- **实测与构建验证**：`LumaLyrics.slnx` Release 全量单测 1,739/1,739 通过（Core 567、Infrastructure 1,172，0 失败/跳过）；通过临时跨项目探针实测《Operation: Mindcrime (Bonus Track Version)》11 首人声线上接口，`I Don't Believe in Love` 直接局部精确对应（44/47 组保留 LRCLIB 原词），8 首通过跨源锚点校验提供成对切换候选（`I Remember Now` 正确提示明显缺段），网易云串歌 `#22056224` 被严格拒绝；桌面端（`./scripts/build.ps1`）及 Android `x64` / `arm64` Release 构建均为 0 警告 0 错误且通过 JNI 符号校验，产出 `artifacts/LumaLyrics-android-arm64-v1.3.32-Signed.apk`（32,579,261 字节，`1.3.32` / `versionCode 33`）。物理手机真机界面交互（成对切换后播放刷新、缺段提示排版）及弱网/限流场景待实测。
+
 ## 2026-12-11 · Android v1.3.31 (32) 多来源中文译文与手动搜索
 
 - 播放和词库批量预取共用译文查找。现有可用缓存优先，网易云及其专辑补查之后依次尝试 AMLL TTML、QQ 音乐、酷狗音乐。AMLL 核对曲名、艺人、专辑及当前原词的逐行时间。QQ 和酷狗核对录音时长、版本与完整原词。QQ 有明确时间戳的译文逐行对齐，缺译行保持空白，仍须达到现有覆盖率要求。

@@ -39,6 +39,8 @@ public sealed class CommunityTranslationLookupTests
         var found = await lookup.FindAlternateAsync(Song, original, CancellationToken.None);
 
         Assert.Equal([CommunityTranslationSource.Amll], found.UnavailableSources);
+        Assert.Contains(CommunityTranslationFailureReason.SourceUnavailable, found.FailureReasons!);
+        Assert.Contains(CommunityTranslationFailureReason.RecordingMismatch, found.FailureReasons!);
         Assert.Equal(CommunityTranslationSource.QqMusic, Assert.Single(found.Candidates).Source);
         Assert.Equal(TranslationAlignment.Hash(original.Raw), found.Candidates[0].Translation.SourceHash);
         Assert.Equal(Chinese, found.Candidates[0].Translation.Lines.Select(line => line.Text));
@@ -52,10 +54,10 @@ public sealed class CommunityTranslationLookupTests
         string local = Lrc(Original) + "\n[00:12.000]A star shines through the cloudy sky\n[00:15.000]We turn to face the open sea" +
             "\n[00:18.000]The lighthouse burns until the dawn\n[00:21.000]A shadow moves across the shore";
         string source = $"[00:00.000]{Song.Title} - {Song.Artist}\n{local}";
-        string translated = Lrc(Chinese) + "\n[00:12.000]一颗星照亮阴云\n[00:15.000]我们转身望向大海\n[00:18.000]灯塔亮到天明";
+        string translated = Lrc(Chinese) + "\n[00:12.000]一颗星照亮阴云\n[00:15.000]我们转身望向大海\n[00:18.000]灯塔亮到天明\n[00:21.000]//";
         var handler = new StubHandler(request => request.Host == "c.y.qq.com"
             ? Json(new { code = 0, data = new { song = new { list = new[] { QqSong(42, Song.Title) } } } })
-            : Json(new { code = 0, lyric = new { code = 0, data = new { songID = 42, crypt = 0, lyric = Base64(source), trans = Base64(translated) } } }));
+            : Json(new { code = 0, lyric = new { code = 0, data = new { songID = 42, crypt = 0, lyric = " \uFEFF \t" + source, trans = "\uFEFF  " + translated } } }));
         using var lookup = new CommunityTranslationLookup(new EmptyNetEase(), handler);
         var original = new LrcParser().Parse(local);
 
@@ -85,6 +87,7 @@ public sealed class CommunityTranslationLookupTests
         {
             Assert.Empty(found.Candidates);
             Assert.True(found.HasUnalignedCandidates);
+            Assert.Contains(CommunityTranslationFailureReason.SourceTimingMismatch, found.FailureReasons!);
             return;
         }
         var match = Assert.Single(found.Candidates);
@@ -93,9 +96,11 @@ public sealed class CommunityTranslationLookupTests
     }
 
     [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task KugouChecksPhysicalRowsBeforePairingTranslation(bool complete)
+    [InlineData(true, 0)]
+    [InlineData(false, 0)]
+    [InlineData(true, 500)]
+    [InlineData(true, -120000)]
+    public async Task KugouChecksPhysicalRowsBeforePairingTranslation(bool complete, int offset)
     {
         const string hash = "0123456789ABCDEF0123456789ABCDEF";
         var handler = new StubHandler(request => request.Host switch
@@ -106,16 +111,20 @@ public sealed class CommunityTranslationLookupTests
                 data = new { info = new[] { new { hash, songname = Song.Title, singername = Song.Artist, album_name = Song.Album, duration = 120 } } }
             }),
             "krcs.kugou.com" => Json(new { status = 200, candidates = new[] { new { id = "12", accesskey = "fixture", duration = 120_200 } } }),
-            "lyrics.kugou.com" => Json(new { status = 200, id = "12", fmt = "krc", content = Krc(complete) }),
+            "lyrics.kugou.com" => Json(new { status = 200, id = "12", fmt = "krc", content = Krc(complete, offset) }),
             _ => throw new InvalidOperationException(request.Host)
         });
         using var lookup = new CommunityTranslationLookup(new EmptyNetEase(), handler);
-        var original = new LrcParser().Parse(Lrc(Original));
+        var original = new LrcParser().Parse(Lrc(Original).Replace("We wait", "We can't wait"));
 
         var found = await lookup.SearchAsync(Song, original, Song, CommunityTranslationSource.Kugou,
             CancellationToken.None);
 
-        if (!complete) Assert.Empty(found.Candidates);
+        if (!complete || offset != 0)
+        {
+            Assert.Empty(found.Candidates);
+            Assert.Contains(CommunityTranslationFailureReason.ParseFailed, found.FailureReasons!);
+        }
         else
         {
             var match = Assert.Single(found.Candidates);
@@ -150,6 +159,123 @@ public sealed class CommunityTranslationLookupTests
         finally { root.Delete(recursive: true); }
     }
 
+    private static async Task<CommunityTranslationSearchResult> Qq(string source, string translation, string? local = null)
+    {
+        var handler = new StubHandler(request => request.Host == "c.y.qq.com"
+            ? Json(new { code = 0, data = new { song = new { list = new[] { QqSong(42, Song.Title) } } } })
+            : Json(new { code = 0, lyric = new { code = 0, data = new { songID = 42, crypt = 0, lyric = source, trans = translation } } }));
+        using var lookup = new CommunityTranslationLookup(new EmptyNetEase(), handler);
+        return await lookup.SearchAsync(Song, new LrcParser().Parse(local ?? Lrc(Original)), Song,
+            CommunityTranslationSource.QqMusic, default);
+    }
+
+    [Theory]
+    [InlineData("Harbor Lights (2003 Digital Remaster) - Sample Artist", "文曲大模型")]
+    [InlineData("Sample Artist — Harbor Lights (Remastered 2003)", "微信翻译")]
+    [InlineData("Sample Artist - Harbor Lights", "微信翻译")]
+    public async Task RemovesOnlyOpeningCreditsAndPreservesLocalIndexes(string credit, string engine)
+    {
+        string local = "[00:00]Sample Artist - Harbor Lights\n" + Lrc(Original);
+        var result = await Qq($"[00:00]{credit}\n" + Lrc(Original), $"[00:00]以下歌词翻译由{engine}提供\n" + Lrc(Chinese), local);
+        var candidate = Assert.Single(result.Candidates);
+        Assert.True(candidate.IsPlatformMachine);
+        Assert.True(candidate.Translation.PlatformMachine);
+        Assert.Contains($"QQ 音乐机翻（{engine}）", candidate.Translation.Review);
+        Assert.Equal(engine, candidate.MachineEngine);
+        Assert.Equal(TranslationAlignment.Hash(local), candidate.Translation.SourceHash);
+        Assert.Equal([1, 2, 3], candidate.Translation.Lines.Select(row => row.GroupIndex));
+        Assert.Equal(Chinese, candidate.Translation.Lines.Select(row => row.Text));
+    }
+
+    [Fact]
+    public async Task CreditAndTranslatedTitleUseEffectiveOpeningTime()
+    {
+        var source = "[offset:6000]\n[00:06]Sample Artist - Harbor Lights (Digital Remaster)\n" +
+            Lrc(Original, ["00:07", "00:10", "00:14"]);
+        var result = await Qq(source, "[00:00]Sample Artist - 港湾灯火\n" + Lrc(Chinese));
+        Assert.Equal(Chinese, Assert.Single(result.Candidates).Translation.Lines.Select(line => line.Text));
+
+        var middle = await Qq(Lrc(Original).Replace(Original[1], "Sample Artist - Harbor Lights"), Lrc(Chinese),
+            Lrc(Original).Replace(Original[1], "Sample Artist - Harbor Lights"));
+        Assert.Equal(Chinese[1], Assert.Single(middle.Candidates).Translation.TextAt(1));
+    }
+
+    [Fact]
+    public async Task DoesNotDropRealChineseAtCreditTimeOrDeclarationsAfterLyrics()
+    {
+        string source = "[00:00]Harbor Lights - Sample Artist\n" + Lrc(Original);
+        var extra = await Qq(source, "[00:00]不能删除的正文\n" + Lrc(Chinese));
+        Assert.Empty(extra.Candidates);
+        Assert.Contains(CommunityTranslationFailureReason.SourceTimingMismatch, extra.FailureReasons!);
+        var middle = await Qq(source, Lrc(Chinese).Replace(Chinese[1], "歌词翻译由微信翻译提供"));
+        var kept = Assert.Single(middle.Candidates);
+        Assert.False(kept.IsPlatformMachine);
+        Assert.Equal("歌词翻译由微信翻译提供", kept.Translation.TextAt(1));
+    }
+
+    [Theory]
+    [InlineData("Harbor Lights (Live) - Sample Artist")]
+    [InlineData("Harbor Lights (Demo) - Sample Artist")]
+    [InlineData("Harbor Lights Sample - Artist")]
+    public async Task RejectsUnsafeCreditRemoval(string credit)
+    {
+        var result = await Qq($"[00:00]{credit}\n" + Lrc(Original), Lrc(Chinese));
+        Assert.Empty(result.Candidates);
+    }
+
+    [Fact]
+    public async Task ClassifiesRejectedSourcePairsWithoutLooseningAlignment()
+    {
+        var original = Lrc(Original);
+        var chinese = Lrc(Chinese);
+        var cases = new (string Source, string Translation, string Local, CommunityTranslationFailureReason Reason)[]
+        {
+            ("[ar:Unknown]", chinese, original, CommunityTranslationFailureReason.ParseFailed),
+            (original, chinese.Replace(Chinese[0], "//"), original, CommunityTranslationFailureReason.InsufficientTranslationCoverage),
+            (original, chinese, original.Replace("wait", "leave"), CommunityTranslationFailureReason.TextMismatch),
+            (original, chinese, original + "\n[00:09]The final verse", CommunityTranslationFailureReason.TruncatedOriginal),
+            (original, chinese, original + "\n[00:09]" + Original[2], CommunityTranslationFailureReason.AmbiguousRepetition)
+        };
+        foreach (var item in cases)
+        {
+            var result = await Qq(item.Source, item.Translation, item.Local);
+            Assert.Empty(result.Candidates);
+            Assert.Contains(item.Reason, result.FailureReasons!);
+            Assert.Equal(item.Reason != CommunityTranslationFailureReason.ParseFailed, result.HasUnalignedCandidates);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NetEaseWorkflowUsesSameHeaderRulesForDirectAndReplacement(bool replace)
+    {
+        var root = Directory.CreateTempSubdirectory("luma-header-test");
+        try
+        {
+            var track = Song with { DurationMs = 10000 };
+            string local = replace ? Lrc(Original).Replace("We wait", "We\n[00:02]wait") : Lrc(Original);
+            string source = "[00:00]Sample Artist - Harbor Lights\n" + Lrc(Original);
+            var candidate = new TranslationCandidate(42, track, source, (replace ? "" : "[00:00]歌词翻译由微信翻译提供\n") + Lrc(Chinese),
+                "https://example.org/own");
+            using var lyrics = new LyricsRepository(Path.Combine(root.FullName, "lyrics.db"));
+            using var translations = new TranslationRepository(root.FullName);
+            lyrics.Save(track, local, "own automatic", false);
+            var workflow = new TranslationWorkflow(root.FullName, new EmptyNetEase());
+            var result = await workflow.PrepareAsync(lyrics, translations, track, true, false, default,
+                previousLookup: [candidate], allowReplaceAutomaticOriginal: replace);
+            Assert.Equal(TranslationLookupState.Found, result.Lookup.State);
+            var saved = lyrics.FindReadOnly(track)!;
+            Assert.Equal(replace ? source : local, saved.Raw);
+            var translation = translations.FindActive(track, new LrcParser().Parse(saved.Raw))!.Record.Translation;
+            Assert.Equal(TranslationAlignment.Hash(saved.Raw), translation.SourceHash);
+            Assert.Equal(Chinese[0], translation.TextAt(replace ? 1 : 0));
+            if (!replace) Assert.Contains("微信翻译", translation.Source);
+            Assert.Equal(!replace, translation.PlatformMachine);
+        }
+        finally { Microsoft.Data.Sqlite.SqliteConnection.ClearAllPools(); root.Delete(recursive: true); }
+    }
+
     private static object QqSong(int id, string title) => new
     {
         songid = id, songmid = $"QQ{id}", songname = title, albumname = Song.Album, singer = new[] { new { name = Song.Artist } }, interval = 120
@@ -174,12 +300,216 @@ public sealed class CommunityTranslationLookupTests
         </tt>
         """;
 
-    private static string Krc(bool complete)
+    [Fact]
+    public async Task AutomaticSearchContinuesPastMachineToCommunityTranslation()
     {
-        string[][] rows = complete ? [[], .. Chinese.Select(line => new[] { line })] : Chinese.Select(line => new[] { line }).ToArray();
+        const string hash = "0123456789ABCDEF0123456789ABCDEF";
+        var local = Lrc(Original).Replace("We wait", "We can't wait");
+        var handler = new StubHandler(request => request.Host switch
+        {
+            "api.amll.dev" => Json(new { status = 200, data = new { items = Array.Empty<object>() } }),
+            "c.y.qq.com" => Json(new { code = 0, data = new { song = new { list = new[] { QqSong(42, Song.Title) } } } }),
+            "u.y.qq.com" => Json(new { code = 0, lyric = new { code = 0, data = new { songID = 42, crypt = 0,
+                lyric = local, trans = "[00:00]以下歌词翻译由文曲大模型提供\n" + Lrc(Chinese) } } }),
+            "mobiles.kugou.com" => Json(new { status = 1, data = new { info = new[] {
+                new { hash, songname = Song.Title, singername = Song.Artist, album_name = Song.Album, duration = 120 } } } }),
+            "krcs.kugou.com" => Json(new { status = 200, candidates = new[] { new { id = "12", accesskey = "fixture", duration = 120_200 } } }),
+            "lyrics.kugou.com" => Json(new { status = 200, id = "12", fmt = "krc", content = Krc(true, 0) }),
+            _ => throw new InvalidOperationException(request.Host)
+        });
+        using var lookup = new CommunityTranslationLookup(new EmptyNetEase(), handler);
+        var result = await lookup.FindAlternateAsync(Song, new LrcParser().Parse(local), default);
+        var selected = Assert.Single(result.Candidates);
+        Assert.Equal(CommunityTranslationSource.Kugou, selected.Source);
+        Assert.False(selected.Translation.PlatformMachine);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task PartialQqRetainsLocalHashMachineProvenanceAndMissingOutro(bool automatic)
+    {
+        var stamps = Enumerable.Range(1,44).Select(i=>$"00:{i:00}.000").ToArray();
+        string source = Lrc(stamps.Select((_,i)=>$"Walking through the streets at midnight number {i}").ToArray(), stamps);
+        string translation = "[00:00]以下歌词翻译由文曲大模型提供\n" +
+            Lrc(stamps.Select((_,i)=>$"深夜走在街头第{i}行").ToArray(), stamps);
+        var local = new LrcParser().Parse(source + "\n[00:45]Feel\n[00:46]Feel\n[00:47]Feel");
+        var handler = new StubHandler(request => request.Host switch
+        {
+            "api.amll.dev" => Json(new { status = 200, data = new { items = Array.Empty<object>() } }),
+            "c.y.qq.com" => Json(new { code = 0, data = new { song = new { list = new[] { QqSong(42, Song.Title) } } } }),
+            "u.y.qq.com" => Json(new { code = 0, lyric = new { code = 0, data = new { songID = 42, crypt = 0,
+                lyric = source, trans = translation } } }),
+            "mobiles.kugou.com" => Json(new { status = 1, data = new { info = Array.Empty<object>() } }),
+            _ => throw new InvalidOperationException()
+        });
+        using var lookup = new CommunityTranslationLookup(new EmptyNetEase(), handler);
+        var result = automatic ? await lookup.FindAlternateAsync(Song, local, default)
+            : await lookup.SearchAsync(Song, local, Song, CommunityTranslationSource.QqMusic, default);
+        Assert.Empty(result.PairedCandidates);
+        Assert.False(result.HasUnalignedCandidates);
+        var match = Assert.Single(result.Candidates);
+        Assert.Equal(44, match.MatchedLineCount);
+        Assert.Equal(47, match.TotalLineCount);
+        Assert.True(match.Translation.PlatformMachine);
+        Assert.Contains("文曲大模型", match.Translation.Review);
+        Assert.DoesNotContain("社区译文", match.Translation.Review);
+        Assert.Contains("局部对应", match.Translation.Review);
+        Assert.Contains("44/47", match.Translation.Review);
+        Assert.Equal(TranslationAlignment.Hash(local.Raw), match.Translation.SourceHash);
+        Assert.Equal(44, match.Translation.Lines.Count);
+        Assert.Equal("", match.Translation.TextAt(44));
+    }
+
+    private sealed class NetEaseFixture(TranslationCandidate candidate) : ITranslationProvider
+    {
+        public Task<IReadOnlyList<TranslationCandidate>> LookupAsync(Track track, CancellationToken token) =>
+            Task.FromResult<IReadOnlyList<TranslationCandidate>>([candidate]);
+    }
+
+    private static CommunityPairedTranslationCandidate CheckPair(CommunityTranslationSearchResult result)
+    {
+        Assert.Empty(result.Candidates);
+        var pair = Assert.Single(result.PairedCandidates);
+        Assert.False(string.IsNullOrWhiteSpace(pair.OriginalRaw));
+        Assert.Equal(pair.OriginalRaw, pair.OriginalDocument.Raw);
+        Assert.Equal(TranslationAlignment.Hash(pair.OriginalRaw), pair.Translation.SourceHash);
+        var parsed = new LrcParser().Parse(pair.OriginalRaw);
+        Assert.Equal(parsed.FileOffsetMs, pair.OriginalDocument.FileOffsetMs);
+        Assert.Equal(parsed.Groups.Select(g => (g.TimeMs, g.Text)), pair.OriginalDocument.Groups.Select(g => (g.TimeMs, g.Text)));
+        Assert.All(pair.Translation.Lines, line => Assert.InRange(line.GroupIndex, 0, parsed.Groups.Count - 1));
+        return pair;
+    }
+
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("otherRecording")]
+    [InlineData("duration")]
+    [InlineData("noAnchors")]
+    [InlineData("oneRepeatedAnchor")]
+    [InlineData("missingTranslation")]
+    public async Task NetEasePairedRequiresRecordingAndDistinctAnchors(string scenario)
+    {
+        var track = Song with { DurationMs = 10000 };
+        var recording = scenario switch
+        {
+            "otherRecording" => track with { Title = "I Remember", Artist = "Keyshia Cole" },
+            "duration" => track with { DurationMs = 233000 },
+            _ => track
+        };
+        string[] source = scenario switch
+        {
+            "noAnchors" => ["Once more", "Another morning", "A different song"],
+            "oneRepeatedAnchor" => [Original[0], Original[0], Original[0]],
+            _ => ["We watch the harbor", Original[1], Original[2]]
+        };
+        var candidate = new TranslationCandidate(22056224, recording, Lrc(source),
+            scenario == "missingTranslation" ? Lrc(Chinese[..2]) : Lrc(Chinese), "https://example.org/song");
+        using var lookup = new CommunityTranslationLookup(new NetEaseFixture(candidate));
+        var result = await lookup.SearchAsync(track, new LrcParser().Parse(Lrc(Original)), track,
+            CommunityTranslationSource.NetEase, default);
+        if (scenario != "valid")
+        {
+            Assert.Empty(result.PairedCandidates);
+            return;
+        }
+        var pair = CheckPair(result);
+        Assert.Equal(2, pair.MatchedAnchorCount);
+        Assert.Equal(candidate.OriginalCandidate.RawJson, pair.OriginalProviderJson);
+        Assert.False(pair.HasSignificantTruncation);
+    }
+
+    [Theory]
+    [InlineData(2000, true)]
+    [InlineData(2001, false)]
+    public async Task AmllPairedRequiresTwoTimedAnchorsWithOffsets(int shift, bool accepted)
+    {
+        var track = Song with { DurationMs = 10000 };
+        var handler = new StubHandler(request => request.AbsolutePath.EndsWith("/search", StringComparison.Ordinal)
+            ? Json(new { status = 200, data = new { items = new[] { AmllRecord() } } })
+            : Json(new { status = 200, data = AmllRecord(Ttml(shift)) }));
+        using var lookup = new CommunityTranslationLookup(new EmptyNetEase(), handler);
+        var local = new LrcParser().Parse("[offset:1000]\n" +
+            Lrc(["A different line", Original[1], Original[2]], ["00:02.000", "00:02.160", "00:02.320"]));
+        var result = await lookup.SearchAsync(track, local, track, CommunityTranslationSource.Amll, default);
+        if (!accepted) { Assert.Empty(result.PairedCandidates); return; }
+        var pair = CheckPair(result);
+        Assert.Equal(2, pair.MatchedAnchorCount);
+        Assert.Equal(CommunityTranslationSource.Amll, pair.Source);
+        Assert.Null(pair.Track.DurationMs);
+    }
+
+    [Theory]
+    [InlineData("valid")]
+    [InlineData("song")]
+    [InlineData("singer")]
+    public async Task KugouPairedChecksLyricCreditsAndNeverRetainsKey(string scenario)
+    {
+        var track = Song with { DurationMs = 10000 };
+        const string hash = "0123456789ABCDEF0123456789ABCDEF";
+        var handler = new StubHandler(request => request.Host switch
+        {
+            "mobiles.kugou.com" => Json(new { status = 1, data = new { info = new[] {
+                new { hash, songname = Song.Title, singername = Song.Artist, album_name = Song.Album, duration = 10 } } } }),
+            "krcs.kugou.com" => Json(new { status = 200, candidates = new[] { new { id = "12", accesskey = "private-fixture",
+                duration = 10000, song = scenario == "song" ? "Other" : Song.Title,
+                singer = scenario == "singer" ? "Other" : Song.Artist } } }),
+            "lyrics.kugou.com" => Json(new { status = 200, id = "12", fmt = "krc", content = Krc(true, -100) }),
+            _ => throw new InvalidOperationException()
+        });
+        using var lookup = new CommunityTranslationLookup(new EmptyNetEase(), handler);
+        var result = await lookup.SearchAsync(track, new LrcParser().Parse(Lrc(Original)), track,
+            CommunityTranslationSource.Kugou, default);
+        if (scenario != "valid")
+        {
+            Assert.Empty(result.PairedCandidates);
+            Assert.DoesNotContain(handler.Requests, request => request.Host == "lyrics.kugou.com");
+            return;
+        }
+        var pair = CheckPair(result);
+        Assert.Equal(100, pair.OriginalDocument.FileOffsetMs);
+        Assert.DoesNotContain("accesskey", JsonSerializer.Serialize(pair));
+        Assert.DoesNotContain("private-fixture", JsonSerializer.Serialize(pair));
+    }
+
+    [Fact]
+    public async Task ManualQqWarnsAboutMissingVerseAndAutomaticSkipsEarlierPair()
+    {
+        var track = Song with { DurationMs = 10000 };
+        string current = Lrc(Original) + "\n[00:08.20]The first missing verse\n[00:09]The second missing verse";
+        var handler = new StubHandler(request => request.Host switch
+        {
+            "api.amll.dev" when request.AbsolutePath.EndsWith("/search", StringComparison.Ordinal) =>
+                Json(new { status = 200, data = new { items = new[] { AmllRecord() } } }),
+            "api.amll.dev" => Json(new { status = 200, data = AmllRecord(Ttml(0)
+                .Replace("1160ms", "4000ms").Replace("1320ms", "8000ms").Replace(Original[0], "Another verse")) }),
+            "c.y.qq.com" => Json(new { code = 0, data = new { song = new { list = new[] {
+                new { songid = 42, songmid = "QQ42", songname = Song.Title, albumname = Song.Album,
+                    singer = new[] { new { name = Song.Artist } }, interval = 10 } } } } }),
+            "u.y.qq.com" => Json(new { code = 0, lyric = new { code = 0, data = new { songID = 42, crypt = 0,
+                lyric = Lrc(Original), trans = "[00:00]以下歌词翻译由文曲大模型提供\n" + Lrc(Chinese) } } }),
+            "mobiles.kugou.com" => Json(new { status = 1, data = new { info = Array.Empty<object>() } }),
+            _ => throw new InvalidOperationException()
+        });
+        using var lookup = new CommunityTranslationLookup(new EmptyNetEase(), handler);
+        var pair = CheckPair(await lookup.SearchAsync(track, new LrcParser().Parse(current), track, CommunityTranslationSource.QqMusic, default));
+        Assert.True(pair.HasSignificantTruncation);
+        Assert.True(pair.IsPlatformMachine);
+        Assert.Equal((5, 3, 3), (pair.LocalLineCount, pair.CandidateLineCount, pair.MatchedAnchorCount));
+        var original = new LrcParser().Parse(Lrc(Original));
+        CheckPair(await lookup.SearchAsync(track, original, track, CommunityTranslationSource.Amll, default));
+        var automatic = await lookup.FindAlternateAsync(track, original, default);
+        Assert.Empty(automatic.PairedCandidates);
+        Assert.Equal(CommunityTranslationSource.QqMusic, Assert.Single(automatic.Candidates).Source);
+    }
+
+    private static string Krc(bool complete, int offset)
+    {
+        string[][] rows = complete ? [[], .. Chinese.Select(line => new[] { line.Replace("我", "&#25105;") })] : Chinese.Select(line => new[] { line }).ToArray();
         var languages = JsonSerializer.Serialize(new { content = new[] { new { type = 1, lyricContent = rows } } });
-        string payload = $"[language:{Base64(languages)}]\n[0,400]<0,300,0>Lyrics by: Sample\n" +
+        string payload = $"[offset:{offset}]\r[language:{Base64(languages)}]\n[0,400]<0,300,0>Lyrics by: Sample\n" +
             string.Join("\n", Original.Select((line, index) => $"[{new[] { 1000, 4000, 8000 }[index]},500]<0,500,0>{line}"));
+        payload = payload.Replace("We wait", "We can&apos;t wa&#105;t").Replace('\n', '\r');
         using var buffer = new MemoryStream();
         buffer.Write("krc1"u8);
         using (var compressed = new ZLibStream(buffer, CompressionLevel.Fastest, leaveOpen: true))

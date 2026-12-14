@@ -12,7 +12,7 @@ public sealed record TranslationProgress(int Total,int Prepared,int Chinese,int 
 }
 public sealed record StoredTranslation(Track Track,ChineseTranslation Translation,bool Manual);
 
-public sealed class TranslationRepository : IDisposable
+public sealed partial class TranslationRepository : IDisposable
 {
     readonly SqliteConnection db;
     public TranslationRepository(string root,bool readOnly=false)
@@ -44,10 +44,11 @@ public sealed class TranslationRepository : IDisposable
     {
         if(document.Instrumental || !document.IsSynced)return null;
         var track=TrackMetadata.FromAppleSession(input);
-        using var c=Command("SELECT Content FROM Translations WHERE Fingerprint=$f AND SourceHash=$h AND ($d IS NULL OR Duration IS NULL OR ABS(Duration-$d)<=5000)",("$f",track.Fingerprint),("$h",precomputedHash??TranslationAlignment.Hash(document.Raw)),("$d",track.DurationMs));
+        var hash=precomputedHash??TranslationAlignment.Hash(document.Raw);
+        using var c=Command("SELECT Content FROM Translations WHERE Fingerprint=$f AND SourceHash=$h AND ($d IS NULL OR Duration IS NULL OR ABS(Duration-$d)<=5000)",("$f",track.Fingerprint),("$h",hash),("$d",track.DurationMs));
         if(c.ExecuteScalar() is not string content)return null;
         var translation=Read(content);
-        return translation.Lines.All(l=>l.GroupIndex<document.Groups.Count && TranslationAlignment.IsLyricText(document.Groups[l.GroupIndex].Text))?translation:null;
+        return translation.SourceHash==hash && translation.Lines.All(l=>l.GroupIndex<document.Groups.Count && TranslationAlignment.IsLyricText(document.Groups[l.GroupIndex].Text))?translation:null;
     }
     internal static ChineseTranslation Read(string content)
     {if(content.Length>4*1024*1024)throw new InvalidDataException("中文译文记录过大。");var t=JsonSerializer.Deserialize<ChineseTranslation>(content)??throw new InvalidDataException("中文译文为空。");Validate(t);return t;}
@@ -76,6 +77,7 @@ public sealed class TranslationRepository : IDisposable
             INSERT INTO Translations(Fingerprint,SourceHash,Duration,Title,Artist,Album,Content,Manual) VALUES($f,$h,$d,$t,$a,$al,$c,$m)
             ON CONFLICT(Fingerprint,SourceHash) DO UPDATE SET Content=excluded.Content,Manual=excluded.Manual,Duration=excluded.Duration
             WHERE (Translations.Manual=0 OR excluded.Manual=1)
+              AND (excluded.Manual=1 OR COALESCE(json_extract(excluded.Content,'$.PlatformMachine'),0)=0)
               AND (NOT $skip OR Translations.Manual<>excluded.Manual OR Translations.Content<>excluded.Content)
             """,("$f",track.Fingerprint),("$h",translation.SourceHash),("$d",track.DurationMs),("$t",track.Title),("$a",track.Artist),("$al",track.Album),("$c",JsonSerializer.Serialize(translation)),("$m",manual),("$skip",skipIdentical));
         return command.ExecuteNonQuery()==1;
@@ -83,7 +85,7 @@ public sealed class TranslationRepository : IDisposable
     public bool SaveMissing(Track input,ChineseTranslation translation,bool replaceMachine=true)
     {
         Validate(translation);var track=TrackMetadata.FromAppleSession(input);
-        using var command=Command($"INSERT INTO Translations(Fingerprint,SourceHash,Duration,Title,Artist,Album,Content,Manual) VALUES($f,$h,$d,$t,$a,$al,$c,0) ON CONFLICT(Fingerprint,SourceHash) DO UPDATE SET Content=excluded.Content WHERE $replaceMachine AND Translations.Manual=0 AND json_extract(Translations.Content,'$.SourceUrl') IN {ArgosLanguages.MachineUrlsSql} AND json_extract(excluded.Content,'$.SourceUrl') NOT IN {ArgosLanguages.MachineUrlsSql}",("$f",track.Fingerprint),("$h",translation.SourceHash),("$d",track.DurationMs),("$t",track.Title),("$a",track.Artist),("$al",track.Album),("$c",JsonSerializer.Serialize(translation)),("$replaceMachine",replaceMachine));
+        using var command=Command($"INSERT INTO Translations(Fingerprint,SourceHash,Duration,Title,Artist,Album,Content,Manual) VALUES($f,$h,$d,$t,$a,$al,$c,0) ON CONFLICT(Fingerprint,SourceHash) DO UPDATE SET Content=excluded.Content,Duration=excluded.Duration WHERE $replaceMachine AND Translations.Manual=0 AND (json_extract(Translations.Content,'$.SourceUrl') IN {ArgosLanguages.MachineUrlsSql} OR COALESCE(json_extract(Translations.Content,'$.PlatformMachine'),0)=1)",("$f",track.Fingerprint),("$h",translation.SourceHash),("$d",track.DurationMs),("$t",track.Title),("$a",track.Artist),("$al",track.Album),("$c",JsonSerializer.Serialize(translation)),("$replaceMachine",replaceMachine && !OfflineTranslationWorkflow.IsMachine(translation)));
         return command.ExecuteNonQuery()==1;
     }
     public void MarkPrepared(Track track,ChineseTranslation translation)=>Execute("UPDATE PreparationQueue SET State='Prepared',Detail=$review,OriginalHash=$h,RetryUtc=NULL WHERE Active=1 AND Fingerprint=$f AND ($d IS NULL OR Duration IS NULL OR ABS(Duration-$d)<=5000)",("$review",translation.Review),("$f",track.Fingerprint),("$h",translation.SourceHash),("$d",track.DurationMs));
@@ -152,8 +154,9 @@ public sealed class TranslationRepository : IDisposable
     public ActiveTranslationRevision? FindActive(Track track,LyricsDocument document)
     {
         if(document.Instrumental||!document.IsSynced)return null;track=TrackMetadata.FromAppleSession(track);
-        using var c=Command("SELECT Content,Revision,Manual FROM Translations WHERE Fingerprint=$f AND SourceHash=$h AND ($d IS NULL OR Duration IS NULL OR abs(Duration-$d)<=5000)",("$f",track.Fingerprint),("$h",TranslationAlignment.Hash(document.Raw)),("$d",track.DurationMs));
-        using var r=c.ExecuteReader();if(!r.Read())return null;var translation=Read(r.GetString(0));return translation.Lines.All(l=>l.GroupIndex<document.Groups.Count&&TranslationAlignment.IsLyricText(document.Groups[l.GroupIndex].Text))?new(r.GetString(1),new(track,translation,r.GetBoolean(2))):null;
+        var hash=TranslationAlignment.Hash(document.Raw);
+        using var c=Command("SELECT Content,Revision,Manual FROM Translations WHERE Fingerprint=$f AND SourceHash=$h AND ($d IS NULL OR Duration IS NULL OR abs(Duration-$d)<=5000)",("$f",track.Fingerprint),("$h",hash),("$d",track.DurationMs));
+        using var r=c.ExecuteReader();if(!r.Read())return null;var translation=Read(r.GetString(0));return translation.SourceHash==hash && translation.Lines.All(l=>l.GroupIndex<document.Groups.Count&&TranslationAlignment.IsLyricText(document.Groups[l.GroupIndex].Text))?new(r.GetString(1),new(track,translation,r.GetBoolean(2))):null;
     }
 
     public IReadOnlyList<TranslationHistoryEntry> ReadHistory(Track track,string hash)

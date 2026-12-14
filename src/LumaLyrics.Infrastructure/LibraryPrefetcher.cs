@@ -315,6 +315,10 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
                         && expected.DurationMs is { } duration && Math.Abs(duration-saved.Track.DurationMs!.Value)<=1000
                         && AutomaticLyricsMatcher.Assess(new(0,saved.Track,binding.Raw,null,false)).Accepted;
                 }
+                if(json.RootElement.TryGetProperty("Provider",out var community) &&
+                    community.GetString() is "QqMusic" or "Kugou" or "Amll")
+                    return System.Text.Json.JsonSerializer.Deserialize<CommunityOriginal>(binding.ProviderJson)
+                        ?.Matches(binding,TrackMetadata.FromAppleSession(track))==true;
                 var original=LrclibProvider.Parse(json.RootElement);
                 if(json.RootElement.TryGetProperty("Provider",out var source) && source.GetString()=="NetEase")
                 {

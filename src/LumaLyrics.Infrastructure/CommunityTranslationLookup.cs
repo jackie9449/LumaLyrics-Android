@@ -8,13 +8,38 @@ namespace LumaLyrics.Infrastructure;
 
 public enum CommunityTranslationSource { NetEase, Amll, QqMusic, Kugou }
 
+public enum CommunityTranslationFailureReason
+{
+    RecordingMismatch, ParseFailed, SourceTimingMismatch, InsufficientTranslationCoverage,
+    TextMismatch, AmbiguousRepetition, TruncatedOriginal, SourceUnavailable
+}
+
 public sealed record CommunityTranslationCandidate(
-    CommunityTranslationSource Source, Track Track, ChineseTranslation Translation);
+    CommunityTranslationSource Source, Track Track, ChineseTranslation Translation)
+{
+    public string? MachineEngine { get; init; }
+    public bool IsPlatformMachine => MachineEngine is not null;
+    public int? MatchedLineCount { get; init; }
+    public int? TotalLineCount { get; init; }
+}
+
+public sealed record CommunityPairedTranslationCandidate(
+    CommunityTranslationSource Source, Track Track, string OriginalRaw, LyricsDocument OriginalDocument,
+    string OriginalSourceLabel, string OriginalProviderJson, ChineseTranslation Translation,
+    int LocalLineCount, int CandidateLineCount, int MatchedAnchorCount, bool HasSignificantTruncation)
+{
+    public bool IsPlatformMachine => Translation.PlatformMachine;
+}
 
 public sealed record CommunityTranslationSearchResult(
     IReadOnlyList<CommunityTranslationCandidate> Candidates,
     IReadOnlyList<CommunityTranslationSource> UnavailableSources,
-    bool HasUnalignedCandidates);
+    bool HasUnalignedCandidates,
+    IReadOnlyList<CommunityTranslationFailureReason>? FailureReasons = null,
+    IReadOnlyList<CommunityPairedTranslationCandidate>? PairedCandidates = null)
+{
+    public IReadOnlyList<CommunityPairedTranslationCandidate> PairedCandidates { get; init; } = PairedCandidates ?? [];
+}
 
 public sealed partial class CommunityTranslationLookup : IDisposable
 {
@@ -63,12 +88,13 @@ public sealed partial class CommunityTranslationLookup : IDisposable
             var query = TrackMetadata.FromAppleSession(target);
             foreach (var source in AlternateSources)
             {
-                var result = await SearchSourceAsync(query, original, query, source, limit: 1, token).ConfigureAwait(false);
+                var result = await SearchSourceAsync(query, original, query, source, manual: false, token).ConfigureAwait(false);
                 results.Add(result);
-                if (result.Candidates.Count != 0) break;
+                if (result.Candidates.Any(item => !item.IsPlatformMachine)) break;
             }
         }
-        return Combine(results);
+        var combined = Combine(results);
+        return combined with { Candidates = combined.Candidates.OrderBy(item => item.IsPlatformMachine).Take(1).ToArray() };
     }
 
     public async Task<CommunityTranslationSearchResult> SearchAsync(Track target, LyricsDocument original, Track query,
@@ -78,7 +104,7 @@ public sealed partial class CommunityTranslationLookup : IDisposable
         CommunityTranslationSource[] sources = source is { } selected ? [selected] : [CommunityTranslationSource.NetEase, .. AlternateSources];
         target = TrackMetadata.FromAppleSession(target);
         var results = await Task.WhenAll(sources.Select(option =>
-            SearchSourceAsync(target, original, query, option, MaximumLyricCandidates, token))).ConfigureAwait(false);
+            SearchSourceAsync(target, original, query, option, manual: true, token))).ConfigureAwait(false);
         return Combine(results);
     }
 
@@ -87,16 +113,20 @@ public sealed partial class CommunityTranslationLookup : IDisposable
         var batch = results.ToArray();
         return new(batch.SelectMany(result => result.Candidates).ToArray(),
             batch.SelectMany(result => result.UnavailableSources).ToArray(),
-            batch.Any(result => result.HasUnalignedCandidates));
+            batch.Any(result => result.HasUnalignedCandidates),
+            batch.SelectMany(result => result.FailureReasons ?? []).Distinct().ToArray(),
+            batch.SelectMany(result => result.PairedCandidates).ToArray());
     }
 
     private async Task<CommunityTranslationSearchResult> SearchSourceAsync(Track target, LyricsDocument original, Track query,
-        CommunityTranslationSource source, int limit, CancellationToken token)
+        CommunityTranslationSource source, bool manual, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         var matches = new List<CommunityTranslationCandidate>();
+        var paired = new List<CommunityPairedTranslationCandidate>();
         bool unaligned = false, unavailable = false;
-        var local = WithoutTrackCredit(original, target);
+        var failures = new HashSet<CommunityTranslationFailureReason>();
+        LyricsDocument? local = null;
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(15));
         var sourceToken = budget.Token;
@@ -104,42 +134,100 @@ public sealed partial class CommunityTranslationLookup : IDisposable
         {
             var results = source switch
             {
-                CommunityTranslationSource.NetEase => ReadNetEaseAsync(target, query, sourceToken),
-                CommunityTranslationSource.Amll => ReadAmllAsync(target, query, sourceToken),
-                CommunityTranslationSource.QqMusic => ReadQqAsync(target, query, sourceToken),
-                CommunityTranslationSource.Kugou => ReadKugouAsync(target, query, sourceToken),
+                CommunityTranslationSource.NetEase => ReadNetEaseAsync(target, query, failures, sourceToken),
+                CommunityTranslationSource.Amll => ReadAmllAsync(target, query, failures, sourceToken),
+                CommunityTranslationSource.QqMusic => ReadQqAsync(target, query, failures, sourceToken),
+                CommunityTranslationSource.Kugou => ReadKugouAsync(target, query, failures, sourceToken),
                 _ => throw new ArgumentOutOfRangeException(nameof(source))
             };
             await foreach (var pair in results.ConfigureAwait(false))
             {
                 sourceToken.ThrowIfCancellationRequested();
-                var providerOriginal = WithoutTrackCredit(pair.Original, pair.Track);
+                local ??= CommunityTranslationPreprocessing.Local(original, target);
+                var prepared = CommunityTranslationPreprocessing.Prepare(pair.Track, pair.Original, pair.Translation);
                 bool qq = source == CommunityTranslationSource.QqMusic;
-                var aligned = TranslationAlignment.Align(local, providerOriginal, pair.Translation,
-                    $"{SourceName(source)}社区译文 #{pair.Id}", pair.Url, exactSourceTimes: pair.ExactTimes || qq,
-                    maximumOriginalTimeDifferenceMs: source == CommunityTranslationSource.Amll ? 2000 : null,
-                    allowUntranslatedSourceLines: qq);
+                string label = $"{SourceName(source)}社区译文 #{pair.Id}";
+                double? timeLimit = source == CommunityTranslationSource.Amll ? 2000 : null;
+                var aligned = TranslationAlignment.Align(local, prepared.Original, prepared.Translation,
+                    label, pair.Url, out var failure, pair.ExactTimes || qq, timeLimit, qq);
+                PartialTranslationAlignment? partial = null;
+                if (aligned is null && failure is TranslationAlignmentFailure.Text or TranslationAlignmentFailure.TruncatedOriginal)
+                {
+                    sourceToken.ThrowIfCancellationRequested();
+                    string partialLabel = prepared.IsPlatformMachine
+                        ? $"{SourceName(source)}机翻（{prepared.Engine}） #{pair.Id}" : label;
+                    partial = TranslationAlignment.AlignPartial(local, prepared.Original, prepared.Translation,
+                        partialLabel, pair.Url, pair.ExactTimes || qq, timeLimit, qq);
+                    aligned = partial?.Translation;
+                }
                 if (aligned is null)
                 {
                     unaligned = true;
+                    failures.Add(failure switch
+                    {
+                        TranslationAlignmentFailure.Timing => CommunityTranslationFailureReason.SourceTimingMismatch,
+                        TranslationAlignmentFailure.Coverage => CommunityTranslationFailureReason.InsufficientTranslationCoverage,
+                        TranslationAlignmentFailure.Text => CommunityTranslationFailureReason.TextMismatch,
+                        TranslationAlignmentFailure.AmbiguousRepetition => CommunityTranslationFailureReason.AmbiguousRepetition,
+                        TranslationAlignmentFailure.TruncatedOriginal => CommunityTranslationFailureReason.TruncatedOriginal,
+                        _ => CommunityTranslationFailureReason.ParseFailed
+                    });
+                    if (manual && paired.Count < MaximumLyricCandidates &&
+                        CreatePaired(target, original, source, pair, prepared) is { } replacement)
+                    {
+                        paired.Add(replacement);
+                        if (replacement.HasSignificantTruncation)
+                            failures.Add(CommunityTranslationFailureReason.TruncatedOriginal);
+                    }
                     continue;
                 }
-                matches.Add(new(source, pair.Track, aligned));
-                if (matches.Count == limit) break;
+                aligned = prepared.MarkOrigin(aligned, source, partial is not null);
+                matches.Add(new(source, pair.Track, aligned)
+                {
+                    MachineEngine = prepared.Engine, MatchedLineCount = partial?.MatchedLineCount,
+                    TotalLineCount = partial?.TotalLineCount
+                });
+                if (manual ? matches.Count == MaximumLyricCandidates : !prepared.IsPlatformMachine) break;
             }
         }
         catch (Exception error) when (!token.IsCancellationRequested &&
             error is LyricsProviderException or HttpRequestException or IOException or InvalidDataException or JsonException or OperationCanceledException)
         {
             unavailable = true;
+            failures.Add(error is JsonException or InvalidDataException
+                ? CommunityTranslationFailureReason.ParseFailed : CommunityTranslationFailureReason.SourceUnavailable);
             // Provider requests may contain catalog search text or a temporary lyric download key.
             log?.Warn("CommunityTranslations", $"{SourceName(source)} lookup unavailable ({error.GetType().Name}).");
         }
         token.ThrowIfCancellationRequested();
-        return new(matches, unavailable ? [source] : [], unaligned);
+        return new(matches, unavailable ? [source] : [], unaligned, failures.ToArray(), paired);
+    }
+
+    private static CommunityPairedTranslationCandidate? CreatePaired(Track target, LyricsDocument local,
+        CommunityTranslationSource source, SourcePair pair, CommunityTranslationPreprocessing prepared)
+    {
+        // FromLrc and FromRows both return a parsed view of the exact persistable original.
+        var document = pair.Original;
+        if (string.IsNullOrWhiteSpace(document.Raw) || document.Raw == local.Raw ||
+            !CanTranslate(prepared.Original) || pair.Url.Contains("accesskey", StringComparison.OrdinalIgnoreCase)) return null;
+        var evidence = TranslationWorkflow.CompareBodies(target, local, document, source == CommunityTranslationSource.Amll);
+        if (!evidence.EnoughAnchors) return null;
+        string label = $"{SourceName(source)} #{pair.Id}";
+        string? json = source == CommunityTranslationSource.NetEase ? pair.ProviderJson :
+            CommunityOriginal.Create(source, pair.Id, pair.Track, document.Raw, target.DurationMs);
+        if (string.IsNullOrWhiteSpace(json) || json.Contains("accesskey", StringComparison.OrdinalIgnoreCase) ||
+            !LibraryPrefetcher.QualityOf(new LyricsBinding("", "", document.Raw, label, true, 0, false, false, json), target))
+            return null;
+        var aligned = TranslationAlignment.Align(prepared.Original, prepared.Original, prepared.Translation,
+            $"{SourceName(source)}社区译文 #{pair.Id}", pair.Url,
+            exactSourceTimes: pair.ExactTimes || source == CommunityTranslationSource.QqMusic);
+        if (aligned is null) return null;
+        return new(source, pair.Track, document.Raw, document, label, json, prepared.MarkOrigin(aligned, source),
+            evidence.LocalCount, evidence.SourceCount, evidence.Anchors, evidence.Truncated);
     }
 
     private async IAsyncEnumerable<SourcePair> ReadNetEaseAsync(Track target, Track query,
+        HashSet<CommunityTranslationFailureReason> failures,
         [EnumeratorCancellation] CancellationToken token)
     {
         var manual = netEase is NetEaseTranslationProvider provider
@@ -148,17 +236,27 @@ public sealed partial class CommunityTranslationLookup : IDisposable
             : manual.TranslationCandidates ?? [];
         foreach (var candidate in candidates)
         {
-            if (string.IsNullOrWhiteSpace(candidate.Translated) || !NetEaseTranslationProvider.RecordingMatches(target, candidate) ||
-                !AutomaticLyricsMatcher.Assess(candidate.OriginalCandidate).Accepted) continue;
+            if (!NetEaseTranslationProvider.RecordingMatches(target, candidate))
+            {
+                failures.Add(CommunityTranslationFailureReason.RecordingMismatch);
+                continue;
+            }
+            if (string.IsNullOrWhiteSpace(candidate.Translated) || !AutomaticLyricsMatcher.Assess(candidate.OriginalCandidate).Accepted)
+            {
+                failures.Add(CommunityTranslationFailureReason.ParseFailed);
+                continue;
+            }
             if (FromLrc(candidate.Track, candidate.Id.ToString(Invariant), candidate.SourceUrl,
-                candidate.Original, candidate.Translated) is { } pair) yield return pair;
+                candidate.Original, candidate.Translated) is { } pair)
+                yield return pair with { ProviderJson = candidate.OriginalCandidate.RawJson };
+            else failures.Add(CommunityTranslationFailureReason.ParseFailed);
         }
         if (manual?.UnavailableSources.Count > 0) throw new LyricsProviderException("网易云译文查询未完整完成。");
     }
 
     private static string SearchText(Track query) => $"{query.Title.Trim()} {query.Artist.Trim()}".Trim();
 
-    private static bool CatalogMatches(Track target, Track candidate)
+    internal static bool CatalogMatches(Track target, Track candidate)
     {
         if (target.DurationMs is not > 0 || candidate.DurationMs is not > 0) return false;
         var difference = Math.Abs(target.DurationMs.Value - candidate.DurationMs.Value);
@@ -228,18 +326,14 @@ public sealed partial class CommunityTranslationLookup : IDisposable
         return source.IsSynced && translated.IsSynced ? new(track, id, url, source, translated) : null;
     }
 
-    private static LyricsDocument WithoutTrackCredit(LyricsDocument document, Track track)
+    private static bool Accept(bool valid, HashSet<CommunityTranslationFailureReason> failures,
+        CommunityTranslationFailureReason reason)
     {
-        if (string.IsNullOrWhiteSpace(track.Title) || string.IsNullOrWhiteSpace(track.Artist)) return document;
-        string credit = MatchRules.Normalize($"{track.Title} - {track.Artist}");
-        var groups = document.Groups.Select(group => group.TimeMs <= 5000 && group.Lines.Length == 1 &&
-            group.Lines[0].Contains(" - ", StringComparison.Ordinal) &&
-            MatchRules.Normalize(group.Lines[0]) == credit ? group with { Lines = [""] } : group).ToArray();
-        // Keep the exact raw original and group indexes used to bind the selected translation.
-        return document with { Groups = groups };
+        if (!valid) failures.Add(reason);
+        return valid;
     }
 
-    private static SourcePair? FromRows(Track track, string id, string url, List<SourceRow> rows, double offset = 0)
+    internal static SourcePair? FromRows(Track track, string id, string url, List<SourceRow> rows, double offset = 0)
     {
         if (rows.Count < 3) return null;
         var groups = rows.GroupBy(row => row.TimeMs).OrderBy(group => group.Key).ToArray();
@@ -247,13 +341,31 @@ public sealed partial class CommunityTranslationLookup : IDisposable
         var translated = groups.Select(g => new TimedLineGroup(g.Key,
             g.Select(row => row.Translation).Where(text => text.Length > 0).ToArray())).ToArray();
         if (translated.All(line => line.Lines.Length == 0)) return null;
-        return new(track, id, url, new("", source, offset, []),
+        var raw = new System.Text.StringBuilder();
+        if (offset != 0) raw.AppendLine(FormattableString.Invariant($"[offset:{-offset}]"));
+        foreach (var group in source)
+        {
+            if (!double.IsFinite(group.TimeMs) || group.TimeMs is < 0 or > 86400000 || group.TimeMs % 1 != 0) return null;
+            int ms = (int)group.TimeMs;
+            string stamp = FormattableString.Invariant($"[{ms / 60000:00}:{ms / 1000 % 60:00}.{ms % 1000:000}]");
+            foreach (string line in group.Lines)
+            {
+                if (line.Contains('\r') || line.Contains('\n')) return null;
+                raw.Append(stamp).Append(line).Append('\n');
+            }
+        }
+        if (raw.Length > MaximumDocumentSize) return null;
+        var parsed = new LrcParser().Parse(raw.ToString());
+        if (parsed.FileOffsetMs != offset || parsed.Groups.Count != source.Length ||
+            source.Where((group, i) => group.TimeMs != parsed.Groups[i].TimeMs ||
+                !group.Lines.SequenceEqual(parsed.Groups[i].Lines)).Any()) return null;
+        return new(track, id, url, parsed,
             new(string.Join("\n", translated.Select(g => g.Text)), translated, offset, []), ExactTimes: true);
     }
 
     public void Dispose() => http.Dispose();
 
-    private sealed record SourcePair(Track Track, string Id, string Url, LyricsDocument Original, LyricsDocument Translation,
-        bool ExactTimes = false);
-    private sealed record SourceRow(double TimeMs, string Original, string Translation);
+    internal sealed record SourcePair(Track Track, string Id, string Url, LyricsDocument Original, LyricsDocument Translation,
+        bool ExactTimes = false, string? ProviderJson = null);
+    internal sealed record SourceRow(double TimeMs, string Original, string Translation);
 }

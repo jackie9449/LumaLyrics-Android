@@ -6,8 +6,21 @@ namespace LumaLyrics.Android;
 
 internal sealed record AndroidTranslationPreparation(TranslationLookupResult Lookup, bool Saved);
 
+internal sealed record PairedTranslationState(string? ExpectedRevision, bool Manual);
+
 internal sealed record AndroidManualTranslationSearch(Track Track, LyricsBinding Binding, LyricsDocument Original,
-    string? ExpectedRevision, CommunityTranslationSearchResult Results);
+    string? ExpectedRevision, CommunityTranslationSearchResult Results, PairedOriginalSnapshot Snapshot,
+    IReadOnlyDictionary<CommunityPairedTranslationCandidate, PairedTranslationState> Targets)
+{
+    internal string? BlockReason(CommunityPairedTranslationCandidate candidate)
+    {
+        if (!Targets.TryGetValue(candidate, out var state)) return "候选已失效，请重新搜索。";
+        if (Snapshot.Source.StartsWith("Apple Music · 本机 TTML", StringComparison.Ordinal))
+            return "当前使用本机 TTML 原词，不能同时切换原词与译文。";
+        if (Snapshot.OffsetMs != 0) return "当前原词有时间偏移，请先重置偏移再搜索。";
+        return state.Manual ? "此版本已有手动选定的译文，不能覆盖。" : null;
+    }
+}
 
 internal sealed class AndroidTranslationLookup(string dataRoot, TranslationWorkflow netEase,
     AndroidAnchoredAlbumLookup anchoredAlbum, CommunityTranslationLookup community, AppLog log)
@@ -24,9 +37,11 @@ internal sealed class AndroidTranslationLookup(string dataRoot, TranslationWorkf
         TranslationLookupResult initial;
         try
         {
-            initial = (await netEase.PrepareAsync(lyrics, translations, track, onlineLookup: true,
+            var direct = await netEase.PrepareAsync(lyrics, translations, track, onlineLookup: true,
                 createTaskIfMissing: false, token: token, previousLookup: previousLookup,
-                allowReplaceAutomaticOriginal: true).ConfigureAwait(false)).Lookup;
+                allowReplaceAutomaticOriginal: false).ConfigureAwait(false);
+            initial = direct.Lookup;
+            previousLookup = direct.Candidates;
             if (initial.State == TranslationLookupState.Found)
             {
                 var after = ReadOriginal(lyrics, track);
@@ -35,14 +50,23 @@ internal sealed class AndroidTranslationLookup(string dataRoot, TranslationWorkf
             }
             if (initial.State is TranslationLookupState.NotRequired or TranslationLookupState.MissingOriginal)
                 return new(initial, false);
-            if (initial.State is TranslationLookupState.NotFound or TranslationLookupState.Mismatch &&
-                await anchoredAlbum.TrySaveTranslationAsync(lyrics, translations, track, token).ConfigureAwait(false))
-                return State(TranslationLookupState.Found, "采用专辑位置核验译文。", saved: true);
+
         }
         catch (Exception error) when (error is LyricsProviderException or HttpRequestException or IOException or JsonException)
         {
             log.Warn("AndroidLyrics", $"NetEase translation lookup unavailable ({error.GetType().Name}).");
             initial = new(track, TranslationLookupState.TransientError, "网易云译文暂不可用。");
+        }
+
+        try
+        {
+            if (await anchoredAlbum.TrySaveTranslationAsync(lyrics, translations, track, token).ConfigureAwait(false) &&
+                Keep(translations.FindActive(track, before.Value.Document)))
+                return State(TranslationLookupState.Found, "采用专辑位置核验译文。", saved: true);
+        }
+        catch (Exception error) when (error is LyricsProviderException or HttpRequestException or IOException or JsonException)
+        {
+            log.Warn("AndroidLyrics", $"Anchored translation lookup unavailable ({error.GetType().Name}).");
         }
 
         var current = ReadOriginal(lyrics, track);
@@ -61,6 +85,20 @@ internal sealed class AndroidTranslationLookup(string dataRoot, TranslationWorkf
             if (saved) return State(TranslationLookupState.Found, $"采用{CommunityTranslationLookup.SourceName(candidate.Source)}译文。", true);
             if (Keep(translations.FindActive(track, original.Document)))
                 return State(TranslationLookupState.Found, "沿用已有译文。");
+        }
+        var fresh = ReadOriginal(lyrics, track);
+        if (fresh is null || fresh.Value.Binding != before.Value.Binding)
+            return State(TranslationLookupState.MissingOriginal, "原词已变化，请重新查找译文。");
+        if (translations.FindActive(track, fresh.Value.Document) is { } remaining)
+            return State(TranslationLookupState.Found, "已有译文可用。", remaining.Revision != existing?.Revision);
+        if (previousLookup is { Count: > 0 })
+        {
+            var fallback = await netEase.PrepareAsync(lyrics, translations, track, onlineLookup: true,
+                createTaskIfMissing: false, token: token, previousLookup: previousLookup,
+                allowReplaceAutomaticOriginal: true).ConfigureAwait(false);
+            if (fallback.Lookup.State == TranslationLookupState.Found && ReadOriginal(lyrics, track) is { } updated &&
+                translations.FindActive(track, updated.Document) is { } active)
+                return new(fallback.Lookup, active.Revision != existing?.Revision);
         }
         if (initial.State == TranslationLookupState.TransientError || result.UnavailableSources.Count > 0)
             return State(TranslationLookupState.TransientError, "部分译文来源暂不可用。");
@@ -82,9 +120,29 @@ internal sealed class AndroidTranslationLookup(string dataRoot, TranslationWorkf
             throw new InvalidDataException("当前原词无需查找中文译文。");
 
         using var translations = new TranslationRepository(dataRoot);
+        var snapshot = PairedOriginalSnapshot.Capture(original.Binding);
         var expected = translations.FindActive(track, original.Document)?.Revision;
         var results = await community.SearchAsync(track, original.Document, query, source, token).ConfigureAwait(false);
-        return new(track, original.Binding, original.Document, expected, results);
+        var targets = new Dictionary<CommunityPairedTranslationCandidate, PairedTranslationState>(ReferenceEqualityComparer.Instance);
+        foreach (var candidate in results.PairedCandidates)
+        {
+            token.ThrowIfCancellationRequested();
+            var active = translations.FindActive(track, candidate.OriginalDocument);
+            targets.Add(candidate, new(active?.Revision, active?.Record.Manual == true));
+        }
+        return new(track, original.Binding, original.Document, expected, results, snapshot, targets);
+    }
+
+    internal void ApplyManualPaired(AndroidManualTranslationSearch search, CommunityPairedTranslationCandidate candidate,
+        CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        if (search.BlockReason(candidate) is { } reason) throw new InvalidDataException(reason);
+        using var translations = new TranslationRepository(dataRoot);
+        if (!translations.SaveManualPair(search.Track, search.Snapshot, search.ExpectedRevision,
+            candidate.OriginalRaw, candidate.OriginalSourceLabel, candidate.OriginalProviderJson, candidate.Translation,
+            search.Targets[candidate].ExpectedRevision, token))
+            throw new InvalidDataException("原词或译文已变化，或未通过核验。请重新搜索。");
     }
 
     internal void ApplyManual(AndroidManualTranslationSearch search, CommunityTranslationCandidate candidate, CancellationToken token)

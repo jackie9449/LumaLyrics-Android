@@ -9,7 +9,7 @@ public static partial class MatchRules
     const RegexOptions LabelOptions = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
     const string RemasterLabel = @"(?:[0-9]{4}\s+)?remaster(?:ed)?";
     const string AlbumEditionLabel = RemasterLabel
-        + @"|[0-9]+(?:st|nd|rd|th)\s+anniversary(?:\s*/\s*deluxe)?|deluxe(?:\s+(?:edition|version))?|(?:special|expanded)\s+edition|super\s+deluxe(?:\s+edition)?";
+        + @"|[0-9]+(?:st|nd|rd|th)\s+anniversary(?:\s*/\s*deluxe)?|bonus\s+track\s+(?:edition|version)|deluxe(?:\s+(?:edition|version))?|(?:special|expanded)\s+edition|super\s+deluxe(?:\s+edition)?";
     const string TitleRemasterLabel = "(?:" + RemasterLabel + "|リマスター|rimasutā|rimasuta)";
     const string FeatureMarker = @"(?:feat(?:uring)?|ft)(?:\.\s*|\s+)";
     const string BracketedFeatureMarker = @"(?:" + FeatureMarker + @"|(?:feat|ft)(?=[\p{IsCJKUnifiedIdeographs}\p{IsHiragana}\p{IsKatakana}]))";

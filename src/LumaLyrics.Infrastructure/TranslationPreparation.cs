@@ -64,11 +64,12 @@ public sealed class TranslationPreparation(string root,ITranslationProvider prov
                             string candidatePath=Path.Combine(cache,candidate.Id+".json"),temp=candidatePath+".tmp";
                             File.WriteAllText(temp,JsonSerializer.Serialize(candidate));File.Move(temp,candidatePath,true);
                             if(!NetEaseTranslationProvider.RecordingMatches(item.Track,candidate))continue;
-                            var original=parser.Parse(candidate.Original);
+                            var pair=CommunityTranslationPreprocessing.Prepare(candidate.Track,parser.Parse(candidate.Original),parser.Parse(candidate.Translated));
+                            var original=pair.Original;
                             if(!AutomaticLyricsMatcher.Assess(candidate.OriginalCandidate).Accepted)continue;
                             if(TranslationAlignment.IsChinese(string.Join("\n",original.Groups.Where(g=>TranslationAlignment.IsLyricText(g.Text)).Select(g=>g.Text)))){chinese=true;continue;}
-                            var local=document??original;
-                            var aligned=TranslationAlignment.Align(local,original,parser.Parse(candidate.Translated),$"网易云音乐社区译文 #{candidate.Id}",candidate.SourceUrl);
+                            var local=document is null?original:CommunityTranslationPreprocessing.Local(document,item.Track);
+                            var aligned=TranslationAlignment.Align(local,original,pair.Translation,$"网易云音乐社区译文 #{candidate.Id}",candidate.SourceUrl);
                             if(aligned is null)continue;
                             // A usable original and every manual original retain their exact text/offset.
                             if(document is null)
@@ -78,7 +79,14 @@ public sealed class TranslationPreparation(string root,ITranslationProvider prov
                                 document=parser.Parse(binding.Raw,binding.Plain) with{Instrumental=binding.Instrumental};
                                 if(TranslationAlignment.Hash(document.Raw)!=aligned.SourceHash)continue;
                             }
-                            translations.SaveMissing(item.Track,aligned);translations.SetState(item,"Prepared",aligned.Review,aligned.SourceHash);Prepared?.Invoke(item.Track);saved=true;break;
+                            aligned=pair.MarkOrigin(aligned,CommunityTranslationSource.NetEase);
+                            if(!translations.SaveMissing(item.Track,aligned))
+                            {
+                                var active=translations.FindActive(item.Track,document);
+                                if(active is null)continue;
+                                aligned=active.Record.Translation;
+                            }
+                            translations.SetState(item,"Prepared",aligned.Review,aligned.SourceHash);Prepared?.Invoke(item.Track);saved=true;break;
                         }
                         if(!saved)
                         {

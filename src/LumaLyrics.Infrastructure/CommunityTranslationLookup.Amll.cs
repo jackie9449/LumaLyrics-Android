@@ -13,6 +13,7 @@ public sealed partial class CommunityTranslationLookup
     private static readonly XNamespace Ttml = "http://www.w3.org/ns/ttml";
 
     private async IAsyncEnumerable<SourcePair> ReadAmllAsync(Track target, Track query,
+        HashSet<CommunityTranslationFailureReason> failures,
         [EnumeratorCancellation] CancellationToken token)
     {
         string keyword = Uri.EscapeDataString(SearchText(query));
@@ -20,24 +21,29 @@ public sealed partial class CommunityTranslationLookup
             $"{AmllApi}search?q={keyword}&pageSize={MaximumCatalogRows}", token).ConfigureAwait(false);
         RequireStatus(search.RootElement, "status", 200);
         var rows = Items(Field(Field(search.RootElement, "data"), "items"));
-        var ids = rows.Where(row => MatchAmllMetadata(target, row) is not null)
-            .Select(row => Id(row, "id")).Where(id => long.TryParse(id, NumberStyles.None, Invariant, out long value) && value > 0)
+        var ids = rows.Where(row => Accept(MatchAmllMetadata(target, row) is not null, failures, CommunityTranslationFailureReason.RecordingMismatch))
+            .Select(row => Id(row, "id")).Where(id => Accept(long.TryParse(id, NumberStyles.None, Invariant, out long value) && value > 0, failures, CommunityTranslationFailureReason.ParseFailed))
             .Distinct().Take(MaximumLyricCandidates);
         foreach (string id in ids)
         {
             string url = $"{AmllApi}get?id={id}";
             JsonDocument details;
             try { details = await GetAsync(CommunityTranslationSource.Amll, url, token).ConfigureAwait(false); }
-            catch (LyricsProviderException error) when (error.StatusCode == 404) { continue; }
+            catch (LyricsProviderException error) when (error.StatusCode == 404) { failures.Add(CommunityTranslationFailureReason.SourceUnavailable); continue; }
             using (details)
             {
                 RequireStatus(details.RootElement, "status", 200);
                 var record = Field(details.RootElement, "data");
-                if (Id(record, "id") != id || MatchAmllMetadata(target, record) is not { } recording) continue;
+                if (Id(record, "id") != id || MatchAmllMetadata(target, record) is not { } recording)
+                {
+                    failures.Add(CommunityTranslationFailureReason.RecordingMismatch);
+                    continue;
+                }
                 SourcePair? pair;
                 try { pair = ReadAmllPair(recording, id, url, String(record, "lyrics"), target.DurationMs); }
-                catch (XmlException) { continue; }
+                catch (XmlException) { pair = null; }
                 if (pair is not null) yield return pair;
+                else failures.Add(CommunityTranslationFailureReason.ParseFailed);
             }
         }
     }
