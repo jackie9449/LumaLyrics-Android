@@ -52,7 +52,7 @@ internal sealed partial class AppleReleaseCatalog : IDisposable
 
     sealed class Cache
     {
-        public readonly Dictionary<(string Artist,string Album),(AppleLocalizedRelease Release,DateTimeOffset Expires)> Releases=new();
+        public readonly Dictionary<((string Artist,string Album) Album,bool Chinese),(AppleLocalizedRelease Release,DateTimeOffset Expires)> Releases=new();
         public readonly Dictionary<(string Fingerprint,double? DurationMs,bool Chinese),DateTimeOffset> Misses=new();
     }
 
@@ -195,7 +195,7 @@ internal sealed partial class AppleReleaseCatalog : IDisposable
             var now=DateTimeOffset.UtcNow;
             if(current.Misses.TryGetValue(songKey,out var missUntil) && missUntil>now)return null;
             current.Misses.Remove(songKey);
-            if(current.Releases.TryGetValue(albumKey,out var cached) && cached.Expires>now)
+            if(current.Releases.TryGetValue((albumKey,chinese),out var cached) && cached.Expires>now)
             {
                 var matched=cached.Release.Published.Songs.Zip(cached.Release.Localized.Songs)
                     .Where(pair=>CatalogRecordingMatch.MatchesLocal(track,pair.First.Track,pair.Second.Track)).Take(2).ToArray();
@@ -216,9 +216,9 @@ internal sealed partial class AppleReleaseCatalog : IDisposable
             foreach(var key in new[]{albumKey,AlbumKey(release.Published.Artist,release.Published.Name),
                 AlbumKey(release.Localized.Artist,release.Localized.Name),AlbumKey(release.Published.Artist,release.Localized.Name)}.Distinct())
             {
-                if(current.Releases.Count>=ReleaseCacheCapacity && !current.Releases.ContainsKey(key))
+                if(current.Releases.Count>=ReleaseCacheCapacity && !current.Releases.ContainsKey((key,chinese)))
                     current.Releases.Remove(current.Releases.MinBy(pair=>pair.Value.Expires).Key);
-                current.Releases[key]=(release,expires);
+                current.Releases[(key,chinese)]=(release,expires);
             }
             return release;
         }

@@ -195,6 +195,25 @@ public sealed class ResilientLyricsProvider:ILyricsProvider,IManualLyricsSearch,
                 }
             }
         }
+        if (secondaryReached && secondary is NetEaseTranslationProvider { EnablePersonalLabelLookup: true } labelSource
+            && AutomaticLyricsMatcher.Select(track, found) is null && ExplicitInstrumentalMetadata.TryConfirm(track, found) is null)
+        {
+            try
+            {
+                if (await labelSource.FindPersonalLabelAsync(track, token) is { } related)
+                {
+                    found.Insert(0, related.OriginalCandidate);
+                    translationCandidates = [related, .. translationCandidates ?? []];
+                    catalogStatus = LyricsCatalogStatus.None;
+                }
+            }
+            catch (LyricsProviderException ex)
+            {
+                secondaryUnavailable = true;
+                unavailable.Add(Diagnostic("NetEase", ex));
+            }
+            token.ThrowIfCancellationRequested();
+        }
         var lookupResult=new LyricsLookupResult(found.DistinctBy(c=>(c.ProviderName,c.Id)),unavailable,translationCandidates,catalogStatus);
         var selected=AutomaticLyricsMatcher.Select(track,lookupResult,PreferredProvider);
         if (log?.VerboseEnabled == true)

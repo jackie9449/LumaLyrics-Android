@@ -185,6 +185,9 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
     public async Task<IReadOnlyList<TranslationCandidate>> LookupAsync(Track input,CancellationToken token)
     {
         var lookup=await LookupRecordingsAsync(input,token);
+        if (EnablePersonalLabelLookup && !lookup.Candidates.Any(c => c.Instrumental || AutomaticLyricsMatcher.Assess(c.Recording).Accepted)
+            && await FindPersonalLabelAsync(TrackMetadata.FromAppleSession(input), token) is { } related)
+            return [related, .. lookup.Candidates];
         if(lookup.CatalogUnavailable && lookup.Candidates.Count==0)throw new LyricsProviderException("发行目录暂不可用，稍后重试。");
         return lookup.Candidates;
     }

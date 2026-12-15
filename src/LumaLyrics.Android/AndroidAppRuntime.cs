@@ -193,7 +193,7 @@ public sealed class AndroidAppRuntime
             PersistSettings();
         }
         history = new(DataRoot, Log);
-        var community = new NetEaseTranslationProvider(log: Log);
+        var community = new NetEaseTranslationProvider(log: Log) { EnablePersonalLabelLookup = true };
         provider = new(secondary: community, log: Log, preferNetEase: true);
         anchoredAlbum = new(community);
         translationLookup = new(DataRoot, new TranslationWorkflow(DataRoot, community), anchoredAlbum,

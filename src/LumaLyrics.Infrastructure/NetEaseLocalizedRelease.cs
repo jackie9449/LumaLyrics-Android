@@ -32,6 +32,10 @@ public sealed partial record NetEaseReleaseEvidence(long AppleReleaseId,long App
             || !ValidNames(Published) || !ValidNames(Japanese) || !ValidNames(Source))return null;
         if(ApplePublished is { } apple && (apple.ReleaseId<=0 || apple.ReleaseId==AppleReleaseId || apple.SongId<=0
             || Published.DurationMs!=Japanese.DurationMs))return null;
+        if(PersonalLabel is {} label)
+            return ApplePublished is null && TranslatedTitle is null && CreditDisplay is null && LiveCast is null
+                && BilingualAlbum is null && FeaturedTrack is null && SoundtrackCast is null && label.Confirms(this)
+                ?new(candidate.ProviderName,candidate.Id,Source,Published,Japanese):null;
         bool namesMatch=(TranslatedTitle,CreditDisplay,LiveCast,BilingualAlbum,FeaturedTrack,SoundtrackCast) switch
         {
             (null,null,null,null,null,null)=>SameReleasedTrack(Japanese,Source),
