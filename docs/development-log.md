@@ -2,6 +2,11 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-15 · Android 1.3.32 自动搜词空结果复现
+
+- API 37 只读模拟器，Release x64 构建 0 警告、0 错误，JNI 校验通过。用测试 MediaSession 提供英文曲名、歌手、专辑与时长，沉浸页显示“暂无可用歌词”。同配置线上查询自动返回 0 项，手动返回 8 项。
+- 首项仅两组署名，改用日文元数据仍未通过 AutomaticLyricsMatcher.Assess。另一项有 52 组时间点，英文曲名匹配失败，手动选用后显示正文。未核验真机音频及逐句同步。仅复现，未改应用代码或版本。
+
 ## 2026-12-14 · Android v1.3.32 (33) 社区译文清洗、手动成对切换与局部精确对应
 
 - **片头清洗与失败分类（`CommunityTranslationPreprocessing.cs`、`CommunityTranslationLookup*.cs`、`TranslationWorkflow.cs`、`MatchRules.cs`）**：社区检索与网易云直接/自对齐入口共用片头预处理（支持正/倒序 `Title - Artist` / `Artist - Title` 署名、有限 Remaster 装饰白名单，以及文曲大模型/微信翻译等平台机翻声明识别，保留同时间戳正常正文并保持原词 `Raw` 与组索引不变）；修复 QQ 前导 BOM/空白明文识别与 `//` 占位、酷狗 KRC HTML 实体解码、`offset` 轴校验及单曲字段核验；`MatchRules.AlbumEditionLabel` 有限支持带括号结尾的 `Bonus Track Version / Edition`；新增八类结构化失败原因。
