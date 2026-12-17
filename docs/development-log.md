@@ -2,6 +2,18 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-17 · Android v1.3.34 (35)：Apple 公开目录跨区逐曲别名与 QQ 音乐原词补查
+
+- **严格录音版本与公开目录逐曲别名（`MatchRules.cs`、`AppleReleaseCatalog.cs`）**：新增 `MatchRules.SameStrictRecordingVersion`（区分 `Chinese/Japanese/English/Korean Ver.`、`中文版/国语版/日文版/韩文版/英文版` 等多语言版，以及 `TV Size`、`Short/Full Ver.`、`不插电`、`钢琴版`、`吉他版`、`合唱版`、`演唱会`、`DJ版` 等编曲/剪辑变体，并做繁简等价归一），保持原 `SameRecordingVersion` 不变。`AppleReleaseCatalog` 维持 `3.2` 秒全局限流且不使用 Apple Music API，补充汉字艺人配拉丁曲名走中文店面（`TW/HK/JP`）路由、非美区起点专辑支持、首区同名继续查后续店面、整碟校验失败时仅限同 ID 专辑的逐曲别名回退（`WholeAlbumVerified = false` + `VerifiedTrackAlias` 含同专折叠歌名去重）、独立锁同步的单店面专辑缓存（区分正常空/仅专辑头与畸形响应，异常与超时不污染 `Misses`），并将 `MaxBudget` 参数提供给手动检索控制时长。
+- **网易云逐曲本地化核验（`NetEaseTrackAliasEvidence.cs`、`NetEaseLocalizedRelease.cs`、`NetEaseTranslationProvider.cs`、`NetEaseManualLyricsSearch.cs`、`LibraryPrefetcher.cs`）**：在原有整碟互证之外新增 `NetEaseTrackAliasEvidence`（严格版本、同歌名、`ArtistCreditsCover`、`CatalogAlbumMatches`、`500 ms` 时差、双方有发行日时 `<= 30` 天，曲数相同时核对盘号曲序，拒绝专内折叠同名碰撞与多候选），整碟空缓存或未命中不再阻塞逐曲分支；`CheckedAlbumDetails` 与 `CheckedTrackAliases` 共享解析后专辑详情并覆盖 `api/album/{id}` 与 `api/v1/album/{id}`；强制 `TrackAlias` 与 `SameAudioEvidence`、`ArtistAliasEvidence` 互斥并禁止 `RecordingMatches` / `LibraryPrefetcher.QualityOf` 降级放行；手动搜词引入 10 秒 Apple 查询预算。
+- **QQ 音乐单语原词、统一离线凭证与安卓手动搜词 UI（`Models.cs`、`AutomaticLyricsMatcher.cs`、`PairedLyricsCommit.cs`、`CommunityTranslationLookup*.cs`、`LyricsLookupDiagnosis.cs`、`ResilientLyricsProvider.cs`、`AndroidAppRuntime.cs`、`MainActivity.cs`、`LumaLyrics.Android.csproj`）**：`PolicyVersion` 升至 `37`（保持 `55%` 长尾门槛不变）；扩展现有 `CommunityOriginal` 增加 `RecordingKey`（`songmid`）、`Automatic` 与 `AppleAliasEvidence`（保留旧手动凭证与非手动 `Kugou`/`Amll` 拒绝语义）；`CommunityTranslationLookup` 新增单语 QQ 自动原词检索（全量返回行截断前唯一性校验、跨区别名与繁简查询、纯音乐占位与纯署名拦截，以及与离线 `QualityOf` 一致的 `[0, target.DurationMs + 1000]` 线上闸门）及 `QqMusic`/`Amll` 手动原词搜索；`MatchRules.Score` 与 `CatalogRecordingMatch.Confirms` 拒绝未通过核验的 QQ 凭证降级放行；`ResilientLyricsProvider` 默认保持桌面端行为不变，Android 通过 `AndroidAppRuntime` 注入共享的 `CommunityTranslationLookup` 实例并在无已采信结果时启用 QQ 兜底，同步延后 `reachable == 0` 异常检查与空缓存防污染；`MainActivity.OpenManualLyricsDialog` 新增来源筛选（全部来源 / 网易云音乐 / QQ 音乐 / LRCLIB / AMLL TTML），且词条未改时自动合并已核验别名；Android 版本更新至 `1.3.34`（`versionCode 35`）。
+- **单测、构建与公开接口验证**：
+  - 共享单测 `./.tools/dotnet/dotnet.exe test LumaLyrics.slnx -c Release -p:NuGetAudit=false`：**1,818 项全部通过**（Core **582/582**、Infrastructure **1,236/1,236**，0 失败、0 跳过），含新增 `StrictRecordingVersionTests`、`QqOriginalLyricsTests` 及扩展的 `ChineseStorefrontReleaseTests`、`LyricsPolicyTests`。
+  - 桌面端 Release 构建（`restore --locked-mode` + `build -c Release --no-restore`）：0 警告、0 错误。
+  - Android `android-x64` Debug 与 `android-arm64` Release 构建均 0 警告、0 错误，通过 `lib/arm64-v8a/libxamarin-app.so` JNI marshal 符号校验，产出 `artifacts/LumaLyrics-android-arm64-v1.3.34-Signed.apk` 与 `artifacts/LumaLyrics-android-arm64-Signed.apk`（**32,607,933 字节**），`aapt2` 确认 `versionName='1.3.34'`、`versionCode='35'`，`apksigner verify` 通过（APK Signature Scheme v3，1 个签名者）。
+  - 临时探针实测《where is my mice?》Apple 美区 9 首英文曲目（与 `AndroidAppRuntime` 相同依赖配置，总耗时 `1m50s`）：第 4 首直接命中 `NetEase #3390246635`；第 3、7、8 首通过跨区别名命中网易云同步词（`#3390246350`、`#3390248978`、`#3390249176`）；第 1、5、6 首通过跨区别名与 QQ 补查命中 QQ 音乐同步词（`#686789301`、`#686789303`、`#686789307`）；第 9 首保留网易云静态回退（`#3390250162`）；上述 7 首同步词与 1 首静态词均通过数据库保存回读与 `LibraryPrefetcher.QualityOf`；第 2 首因尾段长且缺独立全文继续拒绝自动采信（手动搜索返回 14 项，含 `QQ 音乐 #686789299`），第 5 首手动搜索返回 14 项（含 `QQ 音乐 #686789303` 与 `NetEase #3390247896`）。
+  - 未验证范围：尚未安装到物理手机或使用 `AndroidAppRuntime` 在模拟器挂载实时 MediaSession 实测新版手动搜索与播放页 UI；未做人工听音逐句校对。
+
 ## 2026-12-17 · 多语言搜词方案评审入口
 
 - 根目录新增 [LYRICS-PLAN.md](../LYRICS-PLAN.md)，汇总免密优先、完整模式可选的建议、样本数据、来源接入顺序及待评审问题。已核对本地链接。仅文档，未改应用或运行构建测试。

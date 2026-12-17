@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using LumaLyrics.Core;
 
 namespace LumaLyrics.Infrastructure;
@@ -10,19 +11,50 @@ public sealed record PairedOriginalSnapshot(string BindingId, string RawHash, do
         TranslationAlignment.Hash(binding.Raw), binding.OffsetMs, binding.Manual, binding.Source, binding.Plain, binding.Instrumental);
 }
 
+public sealed record AppleAliasEvidence(long AlbumId, long SongId, Track Published, Track Localized);
+
 // Only stable catalog fields. Download URLs and temporary KRC credentials are not evidence.
 public sealed record CommunityOriginal(string Provider, string Id, Track Track, string RawHash, double? CheckedDurationMs)
 {
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RecordingKey { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool Automatic { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public AppleAliasEvidence? AppleAlias { get; init; }
+
+    public static string CreateAutomaticQq(long songId, string songMid, Track recording, string raw,
+        double? checkedDurationMs, AppleAliasEvidence? alias = null) =>
+        JsonSerializer.Serialize(new CommunityOriginal("QqMusic", songId.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            recording, TranslationAlignment.Hash(raw), checkedDurationMs)
+            { Automatic = true, RecordingKey = songMid, AppleAlias = alias });
+
+    internal static bool MatchesQqRecording(Track expected, Track candidate) =>
+        CatalogRecordingMatch.MatchesQqEdition(expected, candidate);
+
     public static string Create(CommunityTranslationSource provider, string id, Track recording, string raw, double? checkedDurationMs = null) =>
         JsonSerializer.Serialize(new CommunityOriginal(provider.ToString(), id, recording, TranslationAlignment.Hash(raw), checkedDurationMs));
 
     internal bool Matches(LyricsBinding binding, Track target)
     {
-        if (!binding.Manual || binding.Plain || binding.Instrumental || target.DurationMs is not > 0 ||
-            Id is not { Length: > 0 and <= 30 } || !Id.All(char.IsAsciiDigit) ||
-            Track is not { Title: not null, Artist: not null, Album: not null } ||
-            RawHash != TranslationAlignment.Hash(binding.Raw)) return false;
-        if (Provider == nameof(CommunityTranslationSource.Amll))
+        if (binding.Plain || binding.Instrumental || target.DurationMs is not > 0 ||
+            Id is not { Length: > 0 and <= 30 } || !Id.All(char.IsAsciiDigit) || !long.TryParse(Id, out long numericId) || numericId <= 0 ||
+            !Valid(Track) || RawHash != TranslationAlignment.Hash(binding.Raw) ||
+            NetEaseRecording.IsExplicitInstrumental(binding.Raw) || NetEaseRecording.HasOnlyCredits(binding.Raw)) return false;
+        if (RecordingKey is not null && (RecordingKey.Length is < 1 or > 40 || !RecordingKey.All(char.IsAsciiLetterOrDigit))) return false;
+        if (!binding.Manual && (Provider != "QqMusic" || !Automatic || RecordingKey is null)) return false;
+        if (AppleAlias is { } alias)
+        {
+            if (Provider != "QqMusic" || alias.AlbumId <= 0 || alias.SongId <= 0 ||
+                !Valid(alias.Published) || !Valid(alias.Localized)) return false;
+            var match = new CatalogRecordingMatch(Provider, numericId, Track, alias.Published, alias.Localized);
+            if (!match.Confirms(target, new(numericId, Track, binding.Raw, null, false) { ProviderName = Provider })) return false;
+        }
+        else if (!binding.Manual)
+        {
+            if (!MatchesQqRecording(target, Track)) return false;
+        }
+        else if (Provider == nameof(CommunityTranslationSource.Amll))
         {
             // AMLL has no independent audio duration. The caller also checks local timed anchors.
             if (Track.DurationMs != null || CheckedDurationMs is not > 0 ||
@@ -37,6 +69,9 @@ public sealed record CommunityOriginal(string Provider, string Id, Track Track, 
         return doc.IsSynced && doc.Groups.All(g => g.TimeMs + doc.FileOffsetMs >= 0 &&
             g.TimeMs + doc.FileOffsetMs <= target.DurationMs + 1000) &&
             AutomaticLyricsMatcher.Assess(new(0, target, binding.Raw, null, false)).Accepted;
+
+        static bool Valid(Track? t) => t is not null && !string.IsNullOrWhiteSpace(t.Title)
+            && !string.IsNullOrWhiteSpace(t.Artist) && !string.IsNullOrWhiteSpace(t.Album);
     }
 }
 

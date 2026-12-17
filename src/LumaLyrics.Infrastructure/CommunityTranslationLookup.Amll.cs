@@ -14,7 +14,7 @@ public sealed partial class CommunityTranslationLookup
 
     private async IAsyncEnumerable<SourcePair> ReadAmllAsync(Track target, Track query,
         HashSet<CommunityTranslationFailureReason> failures,
-        [EnumeratorCancellation] CancellationToken token)
+        [EnumeratorCancellation] CancellationToken token, bool allowMissingTranslation = false)
     {
         string keyword = Uri.EscapeDataString(SearchText(query));
         using var search = await GetAsync(CommunityTranslationSource.Amll,
@@ -40,7 +40,7 @@ public sealed partial class CommunityTranslationLookup
                     continue;
                 }
                 SourcePair? pair;
-                try { pair = ReadAmllPair(recording, id, url, String(record, "lyrics"), target.DurationMs); }
+                try { pair = ReadAmllPair(recording, id, url, String(record, "lyrics"), target.DurationMs, allowMissingTranslation); }
                 catch (XmlException) { pair = null; }
                 if (pair is not null) yield return pair;
                 else failures.Add(CommunityTranslationFailureReason.ParseFailed);
@@ -72,7 +72,8 @@ public sealed partial class CommunityTranslationLookup
         .Where(value => value.ValueKind == JsonValueKind.String)
         .Select(value => value.GetString()!.Trim()).Where(value => value.Length > 0).Take(12).ToArray();
 
-    private static SourcePair? ReadAmllPair(Track track, string id, string url, string raw, double? recordingDuration)
+    private static SourcePair? ReadAmllPair(Track track, string id, string url, string raw, double? recordingDuration,
+        bool allowMissingTranslation = false)
     {
         if (string.IsNullOrWhiteSpace(raw)) return null;
         using var reader = XmlReader.Create(new StringReader(raw), new XmlReaderSettings
@@ -113,7 +114,7 @@ public sealed partial class CommunityTranslationLookup
             if (original.Length > 4000 || translation.Length > 4000) return null;
             rows.Add(new(time, original, translation));
         }
-        return FromRows(track, id, url, rows);
+        return FromRows(track, id, url, rows, allowMissingTranslation: allowMissingTranslation);
     }
 
     private static string? AmllRole(XElement element) =>

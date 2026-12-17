@@ -73,7 +73,7 @@ public sealed partial class NetEaseTranslationProvider
             // Complete ordinary suggestions first so catalogue failures cannot hide them.
             if(!automatic && unavailable.Count==0 && !found.Any(lyric=>RecordingMatches(query,lyric)))
             {
-                var release=await FindLocalizedSongAsync(query,catalog,budget.Token);
+                var release=await FindLocalizedSongAsync(query,catalog,budget.Token,appleBudget:TimeSpan.FromSeconds(10));
                 if(release.Unavailable)unavailable.Add("Apple Music / NetEase");
                 if(release.Song is {} verified)
                 {

@@ -41,6 +41,8 @@ public sealed record CommunityTranslationSearchResult(
     public IReadOnlyList<CommunityPairedTranslationCandidate> PairedCandidates { get; init; } = PairedCandidates ?? [];
 }
 
+internal sealed record CommunityOriginalSearchResult(IReadOnlyList<LyricsCandidate> Candidates, IReadOnlyList<string> UnavailableSources);
+
 public sealed partial class CommunityTranslationLookup : IDisposable
 {
     private const int MaximumCatalogRows = 12, MaximumLyricCandidates = 4, MaximumDocumentSize = 2 * 1024 * 1024;
@@ -333,14 +335,53 @@ public sealed partial class CommunityTranslationLookup : IDisposable
         return valid;
     }
 
-    internal static SourcePair? FromRows(Track track, string id, string url, List<SourceRow> rows, double offset = 0)
+    internal Task<CommunityOriginalSearchResult> SearchManualOriginalAsync(Track query, CommunityTranslationSource source,
+        CancellationToken token) => SearchOriginalsAsync(query, source, false, null, token);
+
+    private static bool UsableOriginal(string raw) => !string.IsNullOrWhiteSpace(raw)
+        && !NetEaseRecording.IsExplicitInstrumental(raw) && !NetEaseRecording.HasOnlyCredits(raw);
+
+    private async Task<CommunityOriginalSearchResult> SearchOriginalsAsync(Track query, CommunityTranslationSource source,
+        bool automatic, AppleLocalizedRelease? release, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
+        budget.CancelAfter(TimeSpan.FromSeconds(15));
+        var found = new List<LyricsCandidate>();
+        try
+        {
+            if (source == CommunityTranslationSource.QqMusic)
+                await FindQqOriginalsAsync(query, release, automatic, found, budget.Token).ConfigureAwait(false);
+            else if (source == CommunityTranslationSource.Amll && !automatic)
+            {
+                await foreach (var pair in ReadAmllAsync(query, query, [], budget.Token, allowMissingTranslation: true))
+                {
+                    var raw = pair.Original.Raw;
+                    if (!UsableOriginal(raw)) continue;
+                    found.Add(new(long.Parse(pair.Id, Invariant), pair.Track, raw, null, false,
+                        CommunityOriginal.Create(source, pair.Id, pair.Track, raw, query.DurationMs)) { ProviderName = "Amll" });
+                }
+            }
+            budget.Token.ThrowIfCancellationRequested();
+            return new(found, []);
+        }
+        catch (Exception ex) when (ex is OperationCanceledException or HttpRequestException or IOException
+            or LyricsProviderException or JsonException or InvalidDataException or TimeoutException)
+        {
+            token.ThrowIfCancellationRequested();
+            return new(found, [SourceName(source)]);
+        }
+    }
+
+    internal static SourcePair? FromRows(Track track, string id, string url, List<SourceRow> rows, double offset = 0,
+        bool allowMissingTranslation = false)
     {
         if (rows.Count < 3) return null;
         var groups = rows.GroupBy(row => row.TimeMs).OrderBy(group => group.Key).ToArray();
         var source = groups.Select(g => new TimedLineGroup(g.Key, g.Select(row => row.Original).ToArray())).ToArray();
         var translated = groups.Select(g => new TimedLineGroup(g.Key,
             g.Select(row => row.Translation).Where(text => text.Length > 0).ToArray())).ToArray();
-        if (translated.All(line => line.Lines.Length == 0)) return null;
+        if (!allowMissingTranslation && translated.All(line => line.Lines.Length == 0)) return null;
         var raw = new System.Text.StringBuilder();
         if (offset != 0) raw.AppendLine(FormattableString.Invariant($"[offset:{-offset}]"));
         foreach (var group in source)

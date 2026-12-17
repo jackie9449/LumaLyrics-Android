@@ -65,6 +65,8 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
         public readonly Dictionary<(string Artist,string Album),(IReadOnlyList<CatalogSong> Songs,DateTimeOffset Expires)> AlbumDirectory=new();
         public readonly Dictionary<long,(IReadOnlyList<NetEaseArtistCredit> Credits,DateTimeOffset Expires)> AlbumArtistCredits=new();
         public readonly Dictionary<AppleLocalizedRelease,CachedRelease> CheckedReleases=new();
+        public readonly Dictionary<long,ParsedAlbumDetail> CheckedAlbumDetails=new();
+        public readonly Dictionary<(long AppleAlbumId,long AppleSongId),CachedTrackAlias> CheckedTrackAliases=new();
     }
     SessionCache sessionCache=new();
     readonly AppLog? log;
@@ -131,7 +133,7 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
     }
 
     async Task<JsonDocument> GetAlbumDetailAsync(long albumId,CancellationToken token,Action<JsonElement>? readIncompleteAlbum=null,
-        bool requireTrackPositions=false)
+        bool requireTrackPositions=false,Action? onV1=null)
     {
         try
         {
@@ -152,6 +154,7 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
         {
             log?.Warn("NetEase","Album detail returned code -462, falling back to api/v1/album/{id}.");
         }
+        onV1?.Invoke();
         return await GetAsync($"api/v1/album/{albumId}",token);
     }
 
@@ -159,7 +162,14 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
         =>RecordingMatches(local,new LyricsCandidate(0,candidate,null,null,false));
 
     internal static bool RecordingMatches(Track local,TranslationCandidate candidate)
-        =>RecordingMatches(local,candidate.CatalogCandidate,candidate.ArtistAliasEvidence,candidate.CatalogAlbumId);
+    {
+        if(candidate.SameAudioEvidence?.Reference?.TrackAlias is not null)return false;
+        var recording=candidate.CatalogCandidate;
+        if(candidate.ReleaseEvidence?.TrackAlias is not null)
+            return candidate.SameAudioEvidence is null && candidate.ArtistAliasEvidence is null
+                && recording.CatalogMatch?.Confirms(local,recording)==true;
+        return RecordingMatches(local,recording,candidate.ArtistAliasEvidence,candidate.CatalogAlbumId);
+    }
 
     internal static bool RecordingMatches(Track local,LyricsCandidate candidate,NetEaseArtistAliasEvidence? alias=null,long? albumId=null)
     {
@@ -179,6 +189,7 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
         NetEaseSameAudioEvidence? sameAudio=null)
     {
         var candidate=new LyricsCandidate(id,track,null,null,false){ProviderName="NetEase"};
+        if(evidence?.TrackAlias is not null && sameAudio is not null || sameAudio?.Reference?.TrackAlias is not null)return candidate;
         var match=sameAudio is null?evidence?.Confirm(candidate,albumId):sameAudio.Confirm(candidate,albumId);
         return match is null?candidate:candidate with{CatalogMatch=match};
     }
@@ -285,7 +296,7 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
             var localizedLyrics=await ReadVerifiedReleaseLyricsAsync(release);
             return localizedLyrics is {Candidates.Count:>0}?localizedLyrics:result with
             {
-                VerifiedRelease=release.VerifiedRelease,
+                VerifiedRelease=release.VerifiedRelease??result.VerifiedRelease,
                 CatalogUnavailable=result.CatalogUnavailable || release.Unavailable || localizedLyrics?.CatalogUnavailable==true
             };
         }
@@ -405,7 +416,8 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
             if(!preferTranslation || TranslationAlignment.ContainsHan(lyrics.Translated) || IsChineseOriginal(lyrics.Original))break;
         }
         bool incomplete=false;
-        if(!hasTimed && found.All(candidate=>!candidate.Instrumental) && matches is [{ReleaseEvidence:{ } reference}])
+        if(!hasTimed && found.All(candidate=>!candidate.Instrumental) && matches is [{ReleaseEvidence:{ } reference}]
+            && reference.TrackAlias is null)
         {
             long started=Environment.TickCount64;
             try

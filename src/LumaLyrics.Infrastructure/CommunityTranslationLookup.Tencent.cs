@@ -15,9 +15,9 @@ public sealed partial class CommunityTranslationLookup
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly byte[] KrcMask = [64, 71, 97, 119, 94, 50, 116, 71, 81, 54, 49, 45, 206, 210, 110, 105];
 
-    private async IAsyncEnumerable<SourcePair> ReadQqAsync(Track target, Track query,
-        HashSet<CommunityTranslationFailureReason> failures,
-        [EnumeratorCancellation] CancellationToken token)
+    private sealed record QqEntry(string Id, string Mid, Track Track, long NumericId);
+
+    private async Task<QqEntry[]> SearchQqAsync(Track query, HashSet<CommunityTranslationFailureReason> failures, CancellationToken token)
     {
         const CommunityTranslationSource source = CommunityTranslationSource.QqMusic;
         string keyword = Uri.EscapeDataString(SearchText(query));
@@ -26,43 +26,121 @@ public sealed partial class CommunityTranslationLookup
             token).ConfigureAwait(false);
         RequireStatus(search.RootElement, "code", 0);
         var catalog = Items(Field(Field(Field(search.RootElement, "data"), "song"), "list"));
-        var recordings = catalog.Select(row =>
+        var result = new List<QqEntry>();
+        foreach (var row in catalog)
         {
+            string id = Id(row, "songid"), mid = String(row, "songmid");
+            if (!Accept(long.TryParse(id, NumberStyles.None, Invariant, out long numeric) && numeric > 0
+                && mid.Length is > 0 and <= 40 && mid.All(char.IsAsciiLetterOrDigit), failures, ParseFailed)) continue;
             string artist = string.Join("、", Items(Field(row, "singer")).Select(credit => String(credit, "name")));
-            return (Id: Id(row, "songid"), Mid: String(row, "songmid"), Track: new Track(String(row, "songname"),
-                artist, String(row, "albumname"), Number(row, "interval") * 1000));
-        }).Where(row => Accept(row.Mid.Length is > 0 and <= 40 && row.Mid.All(char.IsAsciiLetterOrDigit), failures, ParseFailed) &&
-            Accept(CatalogMatches(target, row.Track), failures, RecordingMismatch)).DistinctBy(row => row.Id).Take(MaximumLyricCandidates);
-        foreach (var entry in recordings)
+            var track = new Track(String(row, "songname"), artist, String(row, "albumname"), Number(row, "interval") * 1000);
+            result.Add(new(id, mid, track, numeric));
+        }
+        return result.ToArray();
+    }
+
+    private async Task<(string Original, string Translation)?> ReadQqLyricsAsync(QqEntry entry,
+        HashSet<CommunityTranslationFailureReason> failures, CancellationToken token, bool translate)
+    {
+        const CommunityTranslationSource source = CommunityTranslationSource.QqMusic;
+        if (entry.Track.DurationMs is not > 0) return null;
+        var payload = JsonSerializer.Serialize(new
         {
-            if (!Accept(long.TryParse(entry.Id, NumberStyles.None, Invariant, out long numericId) && numericId > 0, failures, ParseFailed)) continue;
-            var payload = JsonSerializer.Serialize(new
+            comm = new { ct = 24, cv = 0 },
+            lyric = new
             {
-                comm = new { ct = 24, cv = 0 },
-                lyric = new
-                {
-                    module = "music.musichallSong.PlayLyricInfo",
-                    method = "GetPlayLyricInfo",
-                    param = new { songID = numericId, interval = (int)(entry.Track.DurationMs!.Value / 1000), qrc = 0, trans = 1, crypt = 0, type = 0 }
-                }
-            });
-            using var lyrics = await GetAsync(source,
-                $"https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data={Uri.EscapeDataString(payload)}", token).ConfigureAwait(false);
-            RequireStatus(lyrics.RootElement, "code", 0);
-            var response = Field(lyrics.RootElement, "lyric");
-            var pair = Field(response, "data");
-            if (!Accept(Number(response, "code") == 0 && Number(pair, "crypt") == 0, failures, ParseFailed) ||
-                !Accept(Id(pair, "songID") == entry.Id, failures, RecordingMismatch)) continue;
-            string original, translated;
-            try
-            {
-                original = ReadQqLrc(String(pair, "lyric"));
-                translated = QqBlank().Replace(ReadQqLrc(String(pair, "trans")), "$1");
+                module = "music.musichallSong.PlayLyricInfo",
+                method = "GetPlayLyricInfo",
+                param = new { songID = entry.NumericId, interval = (int)(entry.Track.DurationMs!.Value / 1000), qrc = 0, trans = 1, crypt = 0, type = 0 }
             }
-            catch (Exception error) when (error is FormatException or DecoderFallbackException) { failures.Add(ParseFailed); continue; }
+        });
+        using var lyrics = await GetAsync(source,
+            $"https://u.y.qq.com/cgi-bin/musicu.fcg?format=json&data={Uri.EscapeDataString(payload)}", token).ConfigureAwait(false);
+        RequireStatus(lyrics.RootElement, "code", 0);
+        var response = Field(lyrics.RootElement, "lyric");
+        var pair = Field(response, "data");
+        if (!Accept(Number(response, "code") == 0 && Number(pair, "crypt") == 0, failures, ParseFailed) ||
+            !Accept(Id(pair, "songID") == entry.Id, failures, RecordingMismatch)) return null;
+        try
+        {
+            string original = ReadQqLrc(String(pair, "lyric"));
+            return (original, translate ? QqBlank().Replace(ReadQqLrc(String(pair, "trans")), "$1") : "");
+        }
+        catch (Exception error) when (error is FormatException or DecoderFallbackException)
+        {
+            failures.Add(ParseFailed);
+            return null;
+        }
+    }
+
+    private async IAsyncEnumerable<SourcePair> ReadQqAsync(Track target, Track query,
+        HashSet<CommunityTranslationFailureReason> failures,
+        [EnumeratorCancellation] CancellationToken token)
+    {
+        var rows = await SearchQqAsync(query, failures, token).ConfigureAwait(false);
+        foreach (var entry in rows.Where(r => Accept(CatalogMatches(target, r.Track), failures, RecordingMismatch))
+            .DistinctBy(r => r.NumericId).Take(MaximumLyricCandidates))
+        {
+            if (await ReadQqLyricsAsync(entry, failures, token, true).ConfigureAwait(false) is not { } lyrics) continue;
             if (FromLrc(entry.Track, entry.Id, $"https://y.qq.com/n/ryqq/songDetail/{entry.Mid}",
-                original, translated) is { } candidate) yield return candidate;
+                lyrics.Original, lyrics.Translation) is { } candidate) yield return candidate;
             else failures.Add(ParseFailed);
+        }
+    }
+
+    internal Task<CommunityOriginalSearchResult> LookupQqOriginalAsync(Track local, AppleLocalizedRelease? verifiedRelease,
+        CancellationToken token) => SearchOriginalsAsync(TrackMetadata.FromAppleSession(local), CommunityTranslationSource.QqMusic,
+            true, verifiedRelease, token);
+
+    private async Task FindQqOriginalsAsync(Track local, AppleLocalizedRelease? release, bool automatic,
+        List<LyricsCandidate> found, CancellationToken token)
+    {
+        if (automatic && (string.IsNullOrWhiteSpace(local.Title) || string.IsNullOrWhiteSpace(local.Artist)
+            || string.IsNullOrWhiteSpace(local.Album) || local.DurationMs is not > 0 || !double.IsFinite(local.DurationMs.Value))) return;
+        var failures = new HashSet<CommunityTranslationFailureReason>();
+        if (release?.VerifiedTrackAlias(local) is { } pair)
+        {
+            await Search(pair.Alias.Track, new(pair.Display.AlbumId, pair.Display.Id, pair.Display.Track, pair.Alias.Track));
+            if (found.Count > 0) return;
+        }
+        await Search(local, null);
+
+        async Task Search(Track expected, AppleAliasEvidence? alias)
+        {
+            async Task<QqEntry[]> Matches(Track query) =>
+                (await SearchQqAsync(query, failures, token)).Where(e => !automatic ||
+                    CommunityOriginal.MatchesQqRecording(expected, e.Track)).DistinctBy(e => e.NumericId).ToArray();
+
+            var matches = await Matches(expected);
+            if (automatic && matches.Length == 0)
+            {
+                var simple = expected with { Title = ChineseScript.Convert(expected.Title, "simplified"),
+                    Artist = ChineseScript.Convert(expected.Artist, "simplified") };
+                if (simple != expected) matches = await Matches(simple);
+            }
+            if (automatic && matches.Length != 1) return;
+            foreach (var entry in matches)
+            {
+                if (found.Count >= MaximumLyricCandidates) break;
+                if (await ReadQqLyricsAsync(entry, failures, token, false) is not { } lyrics) continue;
+                var raw = lyrics.Original;
+                if (!UsableOriginal(raw)) continue;
+                bool synced = new LrcParser().Parse(raw).IsSynced;
+                string json = automatic
+                    ? CommunityOriginal.CreateAutomaticQq(entry.NumericId, entry.Mid, entry.Track, raw, local.DurationMs, alias)
+                    : JsonSerializer.Serialize(new CommunityOriginal("QqMusic", entry.Id, entry.Track,
+                        TranslationAlignment.Hash(raw), local.DurationMs) { RecordingKey = entry.Mid });
+                var candidate = new LyricsCandidate(entry.NumericId, entry.Track, synced ? raw : null, synced ? null : raw, false, json)
+                {
+                    ProviderName = "QqMusic",
+                    VerifiedQqJson = automatic ? json : null,
+                    CatalogMatch = alias is null ? null : new CatalogRecordingMatch("QqMusic", entry.NumericId,
+                        entry.Track, alias.Published, alias.Localized)
+                };
+                if (automatic && synced && !LibraryPrefetcher.QualityOf(
+                    new("probe", "probe", raw, candidate.SourceLabel, false, 0, false, false, json), local)) continue;
+                found.Add(candidate);
+            }
         }
     }
 

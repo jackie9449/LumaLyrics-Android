@@ -194,10 +194,11 @@ public sealed class AndroidAppRuntime
         }
         history = new(DataRoot, Log);
         var community = new NetEaseTranslationProvider(log: Log) { EnablePersonalLabelLookup = true };
-        provider = new(secondary: community, log: Log, preferNetEase: true);
+        var sharedLookup = new CommunityTranslationLookup(community, log: Log);
+        provider = new(secondary: community, log: Log, preferNetEase: true, community: sharedLookup);
         anchoredAlbum = new(community);
         translationLookup = new(DataRoot, new TranslationWorkflow(DataRoot, community), anchoredAlbum,
-            new CommunityTranslationLookup(community, log: Log), Log);
+            sharedLookup, Log);
         Media = new(context, Log, () => Settings.PreferredPackage);
         Batch = new(context, databasePath, provider, history, Log, () => Volatile.Read(ref foregroundLookup) != 0,
             translationLookup, anchoredAlbum, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations, () => Media.Latest?.Track);
@@ -575,9 +576,10 @@ public sealed class AndroidAppRuntime
         return deleted;
     }
 
-    public async Task<LyricsLookupResult> SearchManualLyricsAsync(Track query, CancellationToken token)
+    public async Task<LyricsLookupResult> SearchManualLyricsAsync(Track query, CancellationToken token,
+        Track? target = null, string? sourceFilter = null)
     {
-        var result = await Task.Run(() => provider.SearchManualAsync(query, token), token).ConfigureAwait(false);
+        var result = await Task.Run(() => provider.SearchManualAsync(query, target, sourceFilter, token), token).ConfigureAwait(false);
         return result as LyricsLookupResult ?? new LyricsLookupResult(result);
     }
 

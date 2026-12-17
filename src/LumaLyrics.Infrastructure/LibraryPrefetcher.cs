@@ -329,7 +329,12 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
                     var savedCandidate=NetEaseTranslationProvider.CatalogCandidate(saved.Id,saved.Track,saved.CatalogAlbumId,
                         saved.ReleaseEvidence,saved.SameAudioEvidence)
                         with{SyncedLyrics=saved.Instrumental?null:saved.Original,Instrumental=saved.Instrumental};
-                    if(saved.SameAudioEvidence is not null && (savedCandidate.CatalogMatch is null || saved.Instrumental))return false;
+                if(saved.SameAudioEvidence?.Reference?.TrackAlias is not null)return false;
+                if(saved.ReleaseEvidence?.TrackAlias is not null)
+                    return !saved.Instrumental && saved.SameAudioEvidence is null && saved.ArtistAliasEvidence is null
+                        && savedCandidate.CatalogMatch?.Confirms(track,savedCandidate)==true
+                        && AutomaticLyricsMatcher.Assess(savedCandidate).Accepted;
+                if(saved.SameAudioEvidence is not null && (savedCandidate.CatalogMatch is null || saved.Instrumental))return false;
                     if(saved.ReleaseEvidence?.PersonalLabel is not null &&
                         (savedCandidate.CatalogMatch is null || saved.Instrumental || saved.SameAudioEvidence is not null
                             || !PersonalLabelEvidence.Close(track,saved.Track) || !PersonalLabelEvidence.Close(track,saved.ReleaseEvidence.Published)))

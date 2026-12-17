@@ -1630,6 +1630,11 @@ public sealed partial class MainActivity : Activity
         Label(content, $"{target.Title} · {target.Artist}", 12, muted: true);
         var titleInput = Input(content, "歌名", target.Title, trackTheme: false);
         var artistInput = Input(content, "歌手 / 关键词", target.Artist, trackTheme: false);
+        string selectedSource = "all", selectedLabel = "全部来源";
+        var sourceButton = Button(Row(content), selectedLabel, null, trackTheme: false);
+        var sources = Column();
+        content.AddView(sources, -1, -2);
+        Show(sources, false);
         var actions = Row(content);
         var search = Button(actions, "搜索", null, tone: ButtonTone.Tonal, trackTheme: false);
         var instrumental = Button(actions, "标记纯音乐", null, trackTheme: false);
@@ -1648,6 +1653,20 @@ public sealed partial class MainActivity : Activity
         CancellationTokenSource? searchCts = null;
         bool dismissed = false, saving = false;
         search.Click += (_, _) => _ = RunSearch(titleInput.Text, artistInput.Text);
+        sourceButton.Click += (_, _) => Show(sources, sources.Visibility != ViewStates.Visible);
+        foreach (var (id, label) in new[] { ("all", "全部来源"), ("NetEase", "网易云音乐"), ("QqMusic", "QQ 音乐"),
+            ("LRCLIB", "LRCLIB"), ("Amll", "AMLL TTML") })
+        {
+            Button(Row(sources), label, () =>
+            {
+                if (dismissed || saving) return;
+                selectedSource = id;
+                selectedLabel = label;
+                Set(sourceButton, label);
+                Show(sources, false);
+                _ = RunSearch(titleInput.Text, artistInput.Text);
+            }, trackTheme: false);
+        }
         instrumental.Click += (_, _) => _ = Save(() => runtime.MarkManualInstrumentalAsync(target), "已标记为纯音乐");
         if (restore is not null)
             restore.Click += (_, _) => _ = Save(() => runtime.RestoreAutomaticLyricsAsync(target), "已恢复自动匹配");
@@ -1676,11 +1695,11 @@ public sealed partial class MainActivity : Activity
 
             var request = searchCts = new();
             var token = request.Token;
-            Set(searchStatus, "正在搜索 LRCLIB 与网易云…");
+            Set(searchStatus, selectedSource == "all" ? "正在搜索歌词来源…" : $"正在搜索 {selectedLabel}…");
             try
             {
                 var query = target with { Title = title?.Trim() ?? "", Artist = artist?.Trim() ?? "" };
-                var result = await runtime.SearchManualLyricsAsync(query, token);
+                var result = await runtime.SearchManualLyricsAsync(query, token, target, selectedSource == "all" ? null : selectedSource);
                 if (dismissed || IsDestroyed || searchCts != request) return;
                 string count = result.Count == 0 ? "未找到候选歌词" : $"找到 {result.Count} 项 · 点击候选可锁定歌词";
                 string unavailable = string.Join(" · ", result.UnavailableSources);
@@ -1729,6 +1748,8 @@ public sealed partial class MainActivity : Activity
             saving = true;
             CancelSearch();
             Enable(search, false);
+            Show(sources, false);
+            Enable(sourceButton, false);
             Enable(instrumental, false);
             if (restore is not null) Enable(restore, false);
             Set(searchStatus, "正在保存…");
@@ -1744,6 +1765,7 @@ public sealed partial class MainActivity : Activity
                 if (dismissed || IsDestroyed) return;
                 Set(searchStatus, "无法保存歌词设置，请重试");
                 Enable(search, true);
+                Enable(sourceButton, true);
                 Enable(instrumental, true);
                 if (restore is not null) Enable(restore, true);
                 saving = false;
