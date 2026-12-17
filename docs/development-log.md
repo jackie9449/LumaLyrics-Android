@@ -2,6 +2,11 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-17 · Apple Music 跨区曲名检索方案
+
+- 新增[实施计划](superpowers/plans/2026-12-17-apple-regional-lyrics.md)。保留整碟匹配，增加同 Apple 曲目 ID 的别名和歌词源逐曲核验，分开验收录音匹配与歌词质量。
+- 复核 AppleReleaseCatalog、NetEaseLocalizedRelease、MatchRules 和本地目录样本。美日区 9 首 ID 一致，与网易云前 9 首按曲序对照时长差为 0–1 ms。仅规划，未改程序，未运行构建和测试。
+
 ## 2026-12-17 · Android 1.3.33（34）复现鼠鼠鼠《where is my mice?》搜词失败
 
 - API 37 只读模拟器用测试 MediaSession 提供歌手、专辑及 Apple 美区曲名和时长。第 5 首 sad record store（134891 ms）显示“暂无可用歌词”，改为傷心唱片店或伤心唱片店仍失败。第 1、3 首英文名也失败，第 3 首改成新世纪噪音老鼠后显示同步歌词。第 4 首英文名正常。
