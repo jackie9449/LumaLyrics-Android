@@ -13,11 +13,78 @@
 ## Global Constraints
 
 - 只把别名用于搜索。播放器标题、曲库键、用户手选、时间偏移、原词哈希与译文组索引不变。原词与译文不得跨录音拼接。
-- 正常命中不增加请求。限现有地区和请求预算，沿用取消、缓存清理与超时处理。不得把取消、断网、限流缓存成永久无词。
+- 正常命中不增加请求。地区按任务 A 动态扩展，沿用取消、缓存清理与超时处理。不得把取消、断网、限流缓存成永久无词。
 - 不按歌名机器翻译、拼音、时长或曲序单独绑定。不同 Apple ID 继续走现有严格版本核验，不扩大到新后备路径。
 - 本次仅规划。下方测试使用合成目录和歌词，真实响应、数据库、截图和日志留在本地。
 
 ---
+
+### 2026-12-17 修订范围（优先于下文原方案）
+
+目标扩展为覆盖 Apple 公开支持的全部地区和语言标签。地区、请求语言、响应实际文字分别记录。全语言覆盖指具备查询能力，发行方可能没有提供相应译名。歌曲标题、歌词语言、应用界面语言互相独立。
+
+#### A  全球目录与查询预算（扩展 Task 1）
+
+- [ ] 在 `src/LumaLyrics.Infrastructure/AppleStorefrontCatalog.cs` 新增地区目录接口和区域语言模型。为 `AppleReleaseCatalog.cs` 提供可注入的目录客户端。现有 `itunes.apple.com` 继续作为免密降级。其 [Search API 文档](https://performance-partners.apple.com/search-api) 只列出 en_us、ja_jp 两个 lang 值，country 选择店面，TW、HK 现有参数不能当作语言保证。按约每分钟 20 次的说明对该客户端统一限流，合并相同在途请求。
+- [ ] 完整模式从 [Apple Music API 的店面目录](https://developer.apple.com/documentation/applemusicapi/storefronts-and-localization) 读取所有分页及 defaultLanguageTag、supportedLanguageTags。每一对可用的店面与语言均可选，使用 l 参数，保留文字和地区子标签。按天更新本地目录，失败沿用上次成功版本。需要 [开发者令牌](https://developer.apple.com/documentation/applemusicapi/generating-developer-tokens)，签名私钥只在受控服务端使用，APK 不嵌入私钥。未配置时明示当前降级能力，不宣称已查全语言。
+- [ ] 首批内置 CN、HK、TW、MO、US、JP、KR、SG 等店面作为启动候选，其他地区按可用目录动态加载。支持从非美区开始，不能要求 US 首先有结果。用户可指定地区和目标语言，自动模式优先已知播放地区、文字和艺人线索及歌词源语言。中文优先考虑国区、港区、台区，日文优先日本，韩文优先韩国。仅返回专辑头的地区记为目录不完整，继续其他地区。首次无 ID 时逐区用现有元数据定位唯一曲目，有 ID 后直接查对应专辑或歌曲。
+- [ ] 首轮前台建议最多额外查询 3 个地区语言组合、共用 6 秒软预算，命中可靠词即停，超时释放前台。剩余组合可在用户触发的深度查找中按语言去重、限流、分批续查，允许单独指定同语言其他地区。不可为每首歌遍历全球。按店面、语言、专辑 ID 缓存目录，曲名按曲目 ID 归并，保留所有来源。将现有布尔 Chinese 缓存扩展为地区语言键，失败和取消不能污染其他地区。不同 Apple ID 仍走原有严格规则。
+- [ ] 新建 `tests/LumaLyrics.Infrastructure.Tests/AppleStorefrontCatalogTests.cs`。先测试完整分页、动态新增语言、zh-Hans 与 zh-Hant、同语言地区不同标题、无美区、国区只有专辑头、地区重试、请求合并、取消和限流。对合成目录验证每个支持的组合都能被选中，非法组合不发请求。现有测试按免密或完整模式分组。使用 Task 1 命令替换过滤器为 AppleStorefrontCatalogTests，先红后绿。
+
+```csharp
+internal sealed record StorefrontLanguage(string Country, string LanguageTag);
+internal interface IAppleStorefrontCatalog
+{
+    Task<IReadOnlyList<StorefrontLanguage>> ListAsync(CancellationToken token);
+}
+[Fact]
+public void RegionalVariantsRemainDistinct()
+{
+    StorefrontLanguage[] options = [new("cn","zh-Hans"),new("hk","zh-Hant"),
+        new("tw","zh-Hant"),new("hk","zh-Hant")];
+    Assert.Equal(3, options.Distinct().Count());
+}
+```
+
+#### B  增加原词来源（接在 Task 2 之后）
+
+现有 Android 自动原词主要来自网易云与 LRCLIB。CommunityTranslationLookup.FromLrc 要求原词和译文都同步，FromRows 排除无译文结果。直接复用译文入口会漏掉单语原词。
+
+| 顺序 | 来源 | 接入建议与证据边界 |
+|---|---|---|
+| 1 | QQ 音乐 | 先分离原词读取，保留 LRC、歌曲 ID、MID、艺人、专辑、秒级时长。样本中直接补强 1、5、6，首选验证。 |
+| 2 | 酷狗 | 复用录音哈希、候选 ID、KRC 解析与偏移校验。实测只有候选列表证据，需验证下载内容、同录音和正文。 |
+| 3 | AMLL TTML | 放开原词必须有译文的入口要求，核对详情 ID、可用平台 ID 与时间轴。缺独立时长或身份依据时只作手选。该专辑第 5 首中英文检索均空。 |
+| 可选 | [Musixmatch](https://github.com/musixmatch/musixmatch-sdk/blob/master/swagger/swagger.json)、[LyricFind](https://www.lyricfind.com/) | 先取得相应访问条件，再用同批样本测同步词净增量。未确认配额、费用、署名、离线存储、备份和分发范围，暂不计入可用覆盖。 |
+| 目录 | [Apple Music 歌曲属性](https://developer.apple.com/documentation/applemusicapi/songs/attributes-data.dictionary) | hasLyrics 仅表示有词，不能当作可下载的歌词正文。 |
+
+- [ ] 修改 `src/LumaLyrics.Infrastructure/CommunityTranslationLookup.cs`、同目录 `CommunityTranslationLookup.Tencent.cs` 和 `CommunityTranslationLookup.Amll.cs`。先将下载、解码、原词解析与构造双语 SourcePair 分开，译文入口维持现有对齐与覆盖规则。新增内部原词结果，允许 Translation 为空。来源键为平台加原生字符串 ID，酷狗哈希、QQ MID 不强转数值。每个来源发布前单独确认接口访问、展示、缓存与备份条件。
+
+```csharp
+internal sealed record CommunityOriginal(string Provider, string SourceId, Track Recording,
+    LyricsDocument Original, LyricsDocument? Translation);
+```
+
+- [ ] 在 `src/LumaLyrics.Infrastructure/ResilientLyricsProvider.cs` 接入统一原词候选。保留已有可靠同步命中；无命中、长尾被拒或仅静态时，优先使用已核验别名补查 QQ，再酷狗、AMLL，独立失败可继续，避免地区乘以来源的请求组合。直接可用原词不等待所有后备。前台与预取共用取消和限流，手动搜索可显式选来源。
+- [ ] 每个来源单独验证本地曲目和跨区身份，禁止套用网易云的证据。QQ 与酷狗搜索时长是整数秒，不能套用下方网易云 50 ms 建议值。仅在名称、艺人、专辑、版本、唯一性和返回 ID 已通过时，以现有 PlausibleDuration 的 1000 ms 上限检查秒级候选。来源若有更精细时长则额外核实。多个版本无法区分时手选。保留原时间轴，不把其他来源的文本补到旧轴上。
+- [ ] 核对 `src/LumaLyrics.Infrastructure/LibraryPrefetcher.cs` 的 QualityOf 与 `LyricsRepository.cs` 的持久化回读。保留原词哈希和偏移，尊重手选。按来源能力决定是否允许落库、离线复用和导出。不保存鉴权参数。仅原词替换成功后重核译文。
+- [ ] 新建 `tests/LumaLyrics.Infrastructure.Tests/CommunityOriginalTests.cs`，先用合成单语 LRC、KRC、TTML 证明缺译文不影响原词，用同名翻唱、错误 ID、无效时间轴、署名占尾、限流及离线回读验证拒绝与降级。复跑现有 CommunityTranslation 测试。下例为秒精度边界。
+
+```csharp
+[Theory]
+[InlineData(134891,134000,true)]
+[InlineData(135001,134000,false)]
+public void SecondsAreOnlyOneGate(int apple, int source, bool expected) =>
+    Assert.Equal(expected, CatalogRecordingMatch.PlausibleDuration(apple,source));
+```
+
+#### C  本地样本及增量验收（补充 Task 3）
+
+2026-12-17 对专辑 6785454658 使用 iTunes lookup 的 country 默认返回值抽测 20 区。HK、TW、JP、BR、DE、ES、FR、IT、MX 第 5 首为繁体；US、GB、SG、ID、IN、SA、TH、TR、VN 为英文；CN、KR 只返回曲数为 9 的专辑头。18 个完整地区的 9 个曲目 ID 均与美区对应。没有验证付费开发者目录的全部语言。仅代表本次请求。
+
+以网易云目录中的本地曲名加艺人查询 Apple 的 9 首。QQ、酷狗在同专辑、艺人、时差不超过 1 秒条件下各有 9 首目录候选。酷狗均有歌词候选列表，未验证正文。QQ 按歌曲 ID 回读，8 首有时间标签，使用 Apple 时长与现有 AutomaticLyricsMatcher.Assess 检查原始 LRC，1、3、4、5、6、7、8 通过，2 仍属长尾，9 为静态。第 5 首 QQ 686789303 共 24 组，最后正文 130900 ms。仅验证格式和时间范围，未听音核对、未通过 Android 自动选择全链路。
+
+新增来源后的验收目标为 1、5、6 优先验证 QQ 同步原词，2 继续其他来源或人工确认，9 核实静态内容是否为有效歌词。下方 Task 3 表为只完成跨区别名时的基线。另按语言分别统计候选命中、唯一录音、可靠同步净增、误配、首词耗时与请求量，不把单张专辑推算为全库命中率。
 
 ### Task 1  提取可复核的跨区曲名
 
@@ -64,7 +131,7 @@ internal (AppleCatalogSong Display, AppleCatalogSong Alias)? VerifiedPair(Track 
 }
 ```
 
-- [ ] 复跑上方命令。保留 US、TW、HK、JP 现有顺序策略。若第一个有效地区与播放名完全相同而常规检索失败，在已有预算内继续查有不同名称的地区。按曲目 ID 去重，复用同专辑目录，禁止用一个地区的空结果覆盖其他地区的成功结果。补测首区同名、次区有别名、同专辑第二首不重复下载目录。
+- [ ] 复跑上方命令。按任务 A 选择地区。若第一个有效地区与播放名完全相同而常规检索失败，在已有预算内继续查有不同名称的地区。按曲目 ID 去重，复用同专辑目录，禁止用一个地区的空结果覆盖其他地区的成功结果。补测首区同名、次区有别名、同专辑第二首不重复下载目录。
 - [ ] 测试通过后提交 `feat: verify storefront aliases by Apple song identity`。
 
 ### Task 2  歌词源曲数不同时单独验证录音

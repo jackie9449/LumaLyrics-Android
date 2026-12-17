@@ -2,6 +2,11 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-17 · 全地区语言目录与新增原词来源评估
+
+- 扩展[实施计划](superpowers/plans/2026-12-17-apple-regional-lyrics.md)，区分 iTunes 免密地区查询与需开发者令牌的 Apple Music 语言目录。样本专辑抽测 20 区，18 区返回全部曲目，国区和韩区本次只有专辑头。
+- 用本地曲名搜 9 首，QQ 原词 8 首含时间标签，7 首通过现有 Assess；第 5 首最后正文为 130900 ms。酷狗 9 首有候选列表，未核验正文。AMLL 第 5 首中英文检索为空。仅目录实测与 .NET 探针，未做听音、Android 集成或全语言验证，未改变程序。
+
 ## 2026-12-17 · Apple Music 跨区曲名检索方案
 
 - 新增[实施计划](superpowers/plans/2026-12-17-apple-regional-lyrics.md)。保留整碟匹配，增加同 Apple 曲目 ID 的别名和歌词源逐曲核验，分开验收录音匹配与歌词质量。
