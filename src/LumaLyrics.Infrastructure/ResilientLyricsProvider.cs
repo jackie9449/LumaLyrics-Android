@@ -17,7 +17,7 @@ public sealed class LyricsLookupResult(IEnumerable<LyricsCandidate> candidates,I
     IEnumerator IEnumerable.GetEnumerator()=>GetEnumerator();
 }
 
-public sealed class ResilientLyricsProvider:ILyricsProvider,IManualLyricsSearch,ITranslationProvider,IDisposable
+public sealed partial class ResilientLyricsProvider:ILyricsProvider,IManualLyricsSearch,ITranslationProvider,IDisposable
 {
     const int EmptyCacheCapacity=2048;
     readonly record struct EmptySources(DateTimeOffset? PrimaryEmptyUntil,DateTimeOffset? SecondaryEmptyUntil);

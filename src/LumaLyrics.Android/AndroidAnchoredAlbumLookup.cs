@@ -9,7 +9,7 @@ internal sealed class AndroidAnchoredAlbumLookup(NetEaseTranslationProvider prov
         CancellationToken token)
     {
         if (lyrics.FindReadOnly(track) is not null || !lyrics.HasManualNetEaseAlbumAnchor(track)) return null;
-        return (await provider.LookupAnchoredAlbumAsync(track, lyrics.FindReadOnly, token))?.OriginalCandidate;
+        return (await provider.LookupAnchoredAlbumAsync(track, lyrics.FindEligibleAlbumAnchor, token))?.OriginalCandidate;
     }
 
     internal async Task<LyricsBinding?> TrySaveOriginalAsync(LyricsRepository lyrics, Track track,
@@ -35,7 +35,7 @@ internal sealed class AndroidAnchoredAlbumLookup(NetEaseTranslationProvider prov
             !original.Groups.Any(group => TranslationAlignment.NeedsChineseTranslation(original, group.Text)) ||
             TranslationAlignment.IsChinese(string.Join("\n", original.Groups.Select(group => group.Text)))) return false;
         if (!lyrics.HasManualNetEaseAlbumAnchor(track)) return false;
-        var found = await provider.LookupAnchoredAlbumAsync(track, lyrics.FindReadOnly, token);
+        var found = await provider.LookupAnchoredAlbumAsync(track, lyrics.FindEligibleAlbumAnchor, token);
         if (found is not { Translated.Length: > 0 }) return false;
         var aligned = TranslationWorkflow.AlignAnchored(track, original, found);
         if (aligned is null) return false;

@@ -102,7 +102,7 @@ public sealed class PlaybackHistoryStore
 
 // The activity, service and media callbacks share the main looper. Each lookup
 // uses its own SQLite connections on a worker and publishes only current results.
-public sealed class AndroidAppRuntime
+public sealed partial class AndroidAppRuntime
 {
     private static AndroidAppRuntime? instance;
     private static int crashHooksInstalled;
@@ -200,8 +200,22 @@ public sealed class AndroidAppRuntime
         translationLookup = new(DataRoot, new TranslationWorkflow(DataRoot, community), anchoredAlbum,
             sharedLookup, Log);
         Media = new(context, Log, () => Settings.PreferredPackage);
+        albumApplier = new(DataRoot,provider,sharedLookup);
         Batch = new(context, databasePath, provider, history, Log, () => Volatile.Read(ref foregroundLookup) != 0,
-            translationLookup, anchoredAlbum, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations, () => Media.Latest?.Track);
+            translationLookup, anchoredAlbum, albumApplier, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations, () => Media.Latest?.Track);
+        AlbumApply = new(albumApplier, new AppleAlbumCatalog(log:Log), history,
+            () => Volatile.Read(ref foregroundLookup) != 0, () => Settings.BatchWifiOnly, Batch.IsOnWifi, main, Log);
+        AlbumApply.TrackUpdated += (track, originalChanged) =>
+        {
+            if (IsCurrentTrack(track)) BeginLookup(keepDisplay: !originalChanged);
+            else Notify();
+        };
+        AlbumApply.Finished += () =>
+        {
+            AlbumPreferenceRevision++;
+            Batch.ReloadSavedProgress();
+            Notify();
+        };
         Batch.Cached += track =>
         {
             if (track == media?.Track && (binding is null || binding.StaticFallback)) BeginLookup();
@@ -598,14 +612,22 @@ public sealed class AndroidAppRuntime
     internal async Task ApplyManualPairedTranslationAsync(AndroidManualTranslationSearch search,
         CommunityPairedTranslationCandidate candidate, CancellationToken token)
     {
-        await Task.Run(() => translationLookup.ApplyManualPaired(search, candidate, token), token).ConfigureAwait(false);
+        await IndividualAsync(search.Track, true, candidate.Translation.SourceHash, () =>
+        {
+            translationLookup.ApplyManualPaired(search, candidate, token);
+            return true;
+        }, token).ConfigureAwait(false);
         RefreshAfterManualChange(search.Track);
     }
 
     internal async Task ApplyManualTranslationAsync(AndroidManualTranslationSearch search,
         CommunityTranslationCandidate candidate, CancellationToken token)
     {
-        await Task.Run(() => translationLookup.ApplyManual(search, candidate, token), token).ConfigureAwait(false);
+        await IndividualAsync(search.Track, false, candidate.Translation.SourceHash, () =>
+        {
+            translationLookup.ApplyManual(search, candidate, token);
+            return true;
+        }, token).ConfigureAwait(false);
         main.Post(() =>
         {
             if (IsCurrentTrack(search.Track) && Settings.ShowChineseTranslation) BeginLookup(keepDisplay: true);
@@ -615,7 +637,7 @@ public sealed class AndroidAppRuntime
 
     public async Task<LyricsBinding> ApplyManualCandidateAsync(Track target, LyricsCandidate candidate)
     {
-        var saved = await Task.Run(() =>
+        var saved = await IndividualAsync(target, true, null, () =>
         {
             using var repo = new LyricsRepository(databasePath);
             bool plain = !candidate.Instrumental && string.IsNullOrWhiteSpace(candidate.SyncedLyrics);
@@ -629,10 +651,10 @@ public sealed class AndroidAppRuntime
 
     public async Task MarkManualInstrumentalAsync(Track target)
     {
-        await Task.Run(() =>
+        await IndividualAsync(target, true, null, () =>
         {
             using var repo = new LyricsRepository(databasePath);
-            repo.Save(target, "", "手动标记纯音乐", manual: true, instrumental: true, plain: false);
+            return repo.Save(target, "", "手动标记纯音乐", manual: true, instrumental: true, plain: false);
         }).ConfigureAwait(false);
         Log.Info("AndroidLyrics", $"Manually marked instrumental for {TrackLabel(target)}.");
         RefreshAfterManualChange(target);
@@ -640,10 +662,11 @@ public sealed class AndroidAppRuntime
 
     public async Task RestoreAutomaticLyricsAsync(Track target)
     {
-        await Task.Run(() =>
+        await IndividualAsync(target, true, null, () =>
         {
             using var repo = new LyricsRepository(databasePath);
             repo.RestoreAutomatic(target);
+            return true;
         }).ConfigureAwait(false);
         Log.Info("AndroidLyrics", $"Restored automatic lyrics for {TrackLabel(target)}.");
         RefreshAfterManualChange(target);
@@ -708,6 +731,18 @@ public sealed class AndroidAppRuntime
                 string cacheState = current is null ? "miss" : current.StaticFallback ? "static fallback" : "hit";
                 Log.Debug("AndroidLyrics", $"Cached binding: {cacheState}.");
                 PublishBinding(current, current is null ? "正在查找歌词…" : "");
+                Interlocked.Increment(ref foregroundLookup);
+                try
+                {
+                    var applied = await albumApplier.TryApplyOriginalPreferenceOnPlaybackAsync(track, token, () => version.IsCurrent(id));
+                    token.ThrowIfCancellationRequested();
+                    if (applied.Updated)
+                    {
+                        current = lyrics.Find(track);
+                        PublishBinding(current, "");
+                    }
+                }
+                finally { Interlocked.Decrement(ref foregroundLookup); }
                 if (current is null || current.StaticFallback)
                 {
                     var previous = current;
@@ -744,6 +779,15 @@ public sealed class AndroidAppRuntime
                     if (!original.IsSynced) return;
                     using var translations = new TranslationRepository(DataRoot);
                     var active = translations.FindActive(track, original);
+                    Interlocked.Increment(ref foregroundLookup);
+                    try
+                    {
+                        var applied = await albumApplier.TryApplyTranslationPreferenceOnPlaybackAsync(track, showTranslation, token,
+                            () => version.IsCurrent(id));
+                        token.ThrowIfCancellationRequested();
+                        if (applied.Updated) active = translations.FindActive(track, original);
+                    }
+                    finally { Interlocked.Decrement(ref foregroundLookup); }
                     if (active is null || (!active.Record.Manual && OfflineTranslationWorkflow.IsMachine(active.Record.Translation)))
                     {
                         if (active is not null)

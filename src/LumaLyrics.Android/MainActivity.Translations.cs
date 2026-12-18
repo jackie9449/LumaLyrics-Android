@@ -10,12 +10,14 @@ public sealed partial class MainActivity
 {
     private void OpenManualTranslationDialog(Track target)
     {
+        albumApplyConfirmDialog?.Dismiss();
         manualLyricsDialog?.Dismiss();
         var content = Column();
         content.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
         content.FocusableInTouchMode = true;
         Label(content, "手动搜译文", 18, title: true).AccessibilityHeading = true;
         Label(content, $"{target.Title} · {target.Artist}", 12, muted: true);
+        AlbumPreferenceBar(content, runtime.GetAlbumSourcePreference(target));
         var titleInput = Input(content, "歌名", target.Title, trackTheme: false);
         var artistInput = Input(content, "歌手 / 关键词", target.Artist, trackTheme: false);
         var actions = Row(content);
@@ -62,7 +64,11 @@ public sealed partial class MainActivity
             CancelSearch();
             lifetime.Cancel();
             lifetime.Dispose();
-            if (manualLyricsDialog == dialog) manualLyricsDialog = null;
+            if (manualLyricsDialog == dialog)
+            {
+                albumApplyConfirmDialog?.Dismiss();
+                manualLyricsDialog = null;
+            }
             dialog.Dispose();
         };
         ShowDialog(dialog, hasInput: true);
@@ -150,8 +156,14 @@ public sealed partial class MainActivity
                 Label(card, lookup.Original.Groups[line.GroupIndex].Text, 12, muted: true);
                 Label(card, line.Text, 13);
             }
-            CompactButton(Row(card), "采用此译文", () => _ = Save(
+            var buttons = Row(card);
+            CompactButton(buttons, "采用此译文", () => _ = Save(
                 token => runtime.ApplyManualTranslationAsync(lookup, candidate, token), false), trackTheme: false, tone: ButtonTone.Tonal);
+            if (!string.IsNullOrWhiteSpace(target.Album))
+                CompactButton(buttons, "应用到整张专辑", () =>
+                {
+                    if (!saving && !dismissed) ConfirmAlbumTranslation(lookup,candidate);
+                }, trackTheme:false);
         }
 
         void AddPairedCandidate(AndroidManualTranslationSearch lookup, CommunityPairedTranslationCandidate candidate)
@@ -172,10 +184,21 @@ public sealed partial class MainActivity
             }
             string? reason = lookup.BlockReason(candidate);
             if (reason is not null) Label(card, reason, 12);
-            var button = CompactButton(Row(card), "改用此来源原词与译文", () => _ = Save(
+            var buttons = Row(card);
+            var button = CompactButton(buttons, "改用此来源原词与译文", () => _ = Save(
                 token => runtime.ApplyManualPairedTranslationAsync(lookup, candidate, token), true),
                 trackTheme: false, tone: ButtonTone.Tonal);
             if (reason is not null) Enable(button, false);
+            if (!string.IsNullOrWhiteSpace(target.Album))
+            {
+                button.SetSingleLine(false);
+                var albumButton = CompactButton(buttons, "应用到整张专辑", () =>
+                {
+                    if (!saving && !dismissed) ConfirmAlbumPair(lookup,candidate);
+                }, trackTheme:false);
+                albumButton.SetSingleLine(false);
+                Enable(albumButton, lookup.BlockReason(candidate,allowAlbumAppliedTarget:true) == null);
+            }
         }
 
         async Task Save(Func<CancellationToken, Task> apply, bool paired)

@@ -21,6 +21,7 @@ public sealed partial class TranslationRepository : IDisposable
         db=new(new SqliteConnectionStringBuilder{DataSource=Path.Combine(root,"translations.db"),Mode=readOnly?SqliteOpenMode.ReadOnly:SqliteOpenMode.ReadWriteCreate,Pooling=false}.ToString());
         db.Open();using(var version=Command("PRAGMA user_version")){int v=Convert.ToInt32(version.ExecuteScalar());if(v>2 || readOnly&&v is not (1 or 2)){db.Dispose();throw new InvalidDataException("中文译文资料库版本不兼容，请升级浮光歌词。");}}
         if(!readOnly){Execute("""
+            PRAGMA foreign_keys=ON;
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS Translations(Fingerprint TEXT,SourceHash TEXT,Duration REAL,Title TEXT,Artist TEXT,Album TEXT,Content TEXT NOT NULL,Manual INTEGER DEFAULT 0,PRIMARY KEY(Fingerprint,SourceHash));
             CREATE TABLE IF NOT EXISTS PreparationQueue(Id TEXT PRIMARY KEY,Fingerprint TEXT,Title TEXT,Artist TEXT,Album TEXT,Duration REAL,OriginalHash TEXT,Priority INTEGER,State TEXT DEFAULT 'Pending',Detail TEXT DEFAULT '',RetryUtc TEXT,Active INTEGER DEFAULT 1);
@@ -28,7 +29,10 @@ public sealed partial class TranslationRepository : IDisposable
 
             """);
             TranslationJobRepository.Migrate(db);
+            Execute(AlbumSchema);
         }
+        albumsAvailable = !readOnly || LyricsSchemaLookup.HasTable(db,"AlbumSourcePreferences");
+        appliedAvailable = !readOnly || LyricsSchemaLookup.HasTable(db,"AlbumAppliedTranslations");
     }
     SqliteCommand Command(string sql,params (string,object?)[] parameters)
     {var c=db.CreateCommand();c.CommandText=sql;foreach(var (key,value) in parameters)c.Parameters.AddWithValue(key,value??DBNull.Value);return c;}
@@ -63,6 +67,7 @@ public sealed partial class TranslationRepository : IDisposable
         using var transaction=db.BeginTransaction(deferred:false);
         if(FindActive(track,original)?.Revision!=expectedRevision)return false;
         SaveCore(track,translation,manual:true,skipIdentical:true);
+        RemoveAlbumTranslation(track,translation.SourceHash);
         transaction.Commit();
         return true;
     }

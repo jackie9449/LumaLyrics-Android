@@ -6,19 +6,32 @@ namespace LumaLyrics.Android;
 
 internal sealed record AndroidTranslationPreparation(TranslationLookupResult Lookup, bool Saved);
 
-internal sealed record PairedTranslationState(string? ExpectedRevision, bool Manual);
+internal sealed record PairedTranslationState(string? ExpectedRevision, bool Manual, bool AlbumApplied = false);
 
 internal sealed record AndroidManualTranslationSearch(Track Track, LyricsBinding Binding, LyricsDocument Original,
     string? ExpectedRevision, CommunityTranslationSearchResult Results, PairedOriginalSnapshot Snapshot,
     IReadOnlyDictionary<CommunityPairedTranslationCandidate, PairedTranslationState> Targets)
 {
-    internal string? BlockReason(CommunityPairedTranslationCandidate candidate)
+    internal bool AlbumAppliedOriginal { get; init; }
+    internal AlbumOriginalExpectation AlbumExpectation => new(Binding, ExpectedRevision, Applied: AlbumAppliedOriginal,
+        IndividualTranslation: IndividualTranslation);
+    internal bool IndividualTranslation { get; init; }
+    internal string? BlockReasonForSameOriginal(CommunityTranslationCandidate candidate)
+    {
+        if (candidate.SameOriginalSource == null) return "来源原词未通过核验。";
+        if (Snapshot.Source.StartsWith("Apple Music · 本机 TTML", StringComparison.Ordinal))
+            return "当前使用本机 TTML 原词，不能同时切换原词与译文。";
+        if (Snapshot.OffsetMs != 0) return "当前原词有时间偏移，请先重置偏移再搜索。";
+        return IndividualTranslation ? "此版本已有手动选定的译文，不能覆盖。" : null;
+    }
+
+    internal string? BlockReason(CommunityPairedTranslationCandidate candidate, bool allowAlbumAppliedTarget = false)
     {
         if (!Targets.TryGetValue(candidate, out var state)) return "候选已失效，请重新搜索。";
         if (Snapshot.Source.StartsWith("Apple Music · 本机 TTML", StringComparison.Ordinal))
             return "当前使用本机 TTML 原词，不能同时切换原词与译文。";
         if (Snapshot.OffsetMs != 0) return "当前原词有时间偏移，请先重置偏移再搜索。";
-        return state.Manual ? "此版本已有手动选定的译文，不能覆盖。" : null;
+        return state.Manual && !(allowAlbumAppliedTarget && state.AlbumApplied) ? "此版本已有手动选定的译文，不能覆盖。" : null;
     }
 }
 
@@ -121,16 +134,19 @@ internal sealed class AndroidTranslationLookup(string dataRoot, TranslationWorkf
 
         using var translations = new TranslationRepository(dataRoot);
         var snapshot = PairedOriginalSnapshot.Capture(original.Binding);
-        var expected = translations.FindActive(track, original.Document)?.Revision;
+        var previous = translations.FindActive(track, original.Document);
+        var expected = previous?.Revision;
+        bool individual = previous?.Record.Manual == true && !translations.IsAlbumAppliedTranslation(track, original.Document, expected);
         var results = await community.SearchAsync(track, original.Document, query, source, token).ConfigureAwait(false);
         var targets = new Dictionary<CommunityPairedTranslationCandidate, PairedTranslationState>(ReferenceEqualityComparer.Instance);
-        foreach (var candidate in results.PairedCandidates)
+        foreach (var candidate in results.PairedCandidates.Concat(results.Candidates.Select(c => c.Paired).OfType<CommunityPairedTranslationCandidate>()))
         {
             token.ThrowIfCancellationRequested();
             var active = translations.FindActive(track, candidate.OriginalDocument);
-            targets.Add(candidate, new(active?.Revision, active?.Record.Manual == true));
+            targets.TryAdd(candidate, new(active?.Revision, active?.Record.Manual == true,
+                translations.IsAlbumAppliedTranslation(track, candidate.OriginalDocument, active?.Revision)));
         }
-        return new(track, original.Binding, original.Document, expected, results, snapshot, targets);
+        return new(track, original.Binding, original.Document, expected, results, snapshot, targets) { IndividualTranslation = individual, AlbumAppliedOriginal = lyrics.IsAlbumAppliedBinding(original.Binding.Id) };
     }
 
     internal void ApplyManualPaired(AndroidManualTranslationSearch search, CommunityPairedTranslationCandidate candidate,

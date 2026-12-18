@@ -196,6 +196,7 @@ public sealed partial class MainActivity : Activity
     public override void OnConfigurationChanged(global::Android.Content.Res.Configuration newConfig)
     {
         base.OnConfigurationChanged(newConfig);
+        albumApplyConfirmDialog?.Dismiss();
         manualLyricsDialog?.Dismiss();
         fontPickerDialog?.Dismiss();
         DismissLogDialogs();
@@ -234,6 +235,7 @@ public sealed partial class MainActivity : Activity
         }
         runtime.Changed += Refresh;
         runtime.Batch.Changed += RefreshBatch;
+        runtime.AlbumApply.Changed += Refresh;
         runtime.FontPacks.Changed += RefreshFontPacks;
         RefreshFontPacks(runtime.FontPacks.Progress);
         runtime.Media.Refresh(requestRebindIfNeeded: true);
@@ -261,6 +263,7 @@ public sealed partial class MainActivity : Activity
         CancelMotion();
         runtime.Changed -= Refresh;
         runtime.Batch.Changed -= RefreshBatch;
+        runtime.AlbumApply.Changed -= Refresh;
         runtime.FontPacks.Changed -= RefreshFontPacks;
         runtime.PersistSettings();
         base.OnPause();
@@ -273,6 +276,7 @@ public sealed partial class MainActivity : Activity
         pageMotionCleanup.Clear();
         ReleaseImmersiveView();
         UnregisterImmersiveBack();
+        albumApplyConfirmDialog?.Dismiss();
         manualLyricsDialog?.Dismiss();
         fontPickerDialog?.Dismiss();
         DismissLogDialogs();
@@ -289,6 +293,7 @@ public sealed partial class MainActivity : Activity
             if (scroll is not null) positions[page] = scroll.ScrollY;
             CancelLibraryReads();
             pendingCacheRead = null;
+            albumApplyConfirmDialog?.Dismiss();
             manualLyricsDialog?.Dismiss();
             fontPickerDialog?.Dismiss();
             DismissLogDialogs();
@@ -1106,6 +1111,7 @@ public sealed partial class MainActivity : Activity
             selected: () => runtime.Settings.ChineseScript == id)).ToArray();
         Divider(quick, landscape ? 5 : 4);
         Label(quick, "常用工具", 11, muted: true, title: true).AccessibilityHeading = true;
+        var refreshAlbumControls = PlaybackAlbumControls(quick);
         var manualRow = Row(quick);
         var manualSearch = Button(manualRow, "手动搜词", () =>
         {
@@ -1170,6 +1176,7 @@ public sealed partial class MainActivity : Activity
             Enable(previous, media?.CanPrevious == true);
             Enable(play, media?.Status == PlayState.Playing ? media.CanPause : media?.CanPlay == true);
             Enable(next, media?.CanNext == true);
+            refreshAlbumControls();
             Enable(manualSearch, track is not null);
             Enable(manualTranslation, track is not null);
             RefreshAlbumButton();
@@ -1260,6 +1267,7 @@ public sealed partial class MainActivity : Activity
         var import = Button(importer, "按路径导入", () => ImportDesktop(desktopPath));
         var result = Label(importer, "", 13, muted: true);
 
+        var refreshAlbumList = LibraryAlbumControls(left);
         var batch = CardIn(right, "批量获取歌词");
         var first = Row(batch);
         var second = Row(batch);
@@ -1370,6 +1378,7 @@ public sealed partial class MainActivity : Activity
 
         refresh = () =>
         {
+            refreshAlbumList();
             wifiToggle();
             translationToggle();
             RefreshCaps();
@@ -1622,12 +1631,14 @@ public sealed partial class MainActivity : Activity
 
     private void OpenManualLyricsDialog(Track target, bool? isManual = null)
     {
+        albumApplyConfirmDialog?.Dismiss();
         manualLyricsDialog?.Dismiss();
         var content = Column();
         content.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
         content.FocusableInTouchMode = true;
         Label(content, "手动搜词", 18, title: true).AccessibilityHeading = true;
         Label(content, $"{target.Title} · {target.Artist}", 12, muted: true);
+        AlbumPreferenceBar(content, runtime.GetAlbumSourcePreference(target));
         var titleInput = Input(content, "歌名", target.Title, trackTheme: false);
         var artistInput = Input(content, "歌手 / 关键词", target.Artist, trackTheme: false);
         string selectedSource = "all", selectedLabel = "全部来源";
@@ -1674,7 +1685,11 @@ public sealed partial class MainActivity : Activity
         {
             dismissed = true;
             CancelSearch();
-            if (manualLyricsDialog == dialog) manualLyricsDialog = null;
+            if (manualLyricsDialog == dialog)
+            {
+                albumApplyConfirmDialog?.Dismiss();
+                manualLyricsDialog = null;
+            }
             dialog.Dispose();
         };
         ShowDialog(dialog, hasInput: true);
@@ -1737,9 +1752,15 @@ public sealed partial class MainActivity : Activity
                 .Where(line => line.Length > 0).Take(2));
             if (preview.Length > 0) Label(card, preview, 13);
             card.Background = theme.RowBackground();
-            card.Focusable = true;
-            card.ContentDescription = $"锁定歌词 · {heading} · {badge}\n{preview}";
-            card.Click += (_, _) => _ = Save(() => runtime.ApplyManualCandidateAsync(target, candidate), "已手动锁定歌词");
+            var buttons = Row(card);
+            CompactButton(buttons, "锁定此歌词", () => _ = Save(() => runtime.ApplyManualCandidateAsync(target, candidate),
+                "已手动锁定歌词"), trackTheme:false, tone:ButtonTone.Tonal);
+            if (!string.IsNullOrWhiteSpace(target.Album) && !candidate.Instrumental &&
+                AlbumSourceInfo.TryFromLyricsCandidate(candidate, out var albumSource))
+                CompactButton(buttons, "应用到整张专辑", () =>
+                {
+                    if (!saving && !dismissed) ConfirmAlbumLyrics(target,candidate,albumSource);
+                }, trackTheme:false);
         }
 
         async Task Save(Func<Task> update, string success)

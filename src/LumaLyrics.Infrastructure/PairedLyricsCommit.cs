@@ -123,6 +123,7 @@ public sealed partial class TranslationRepository
 
         var path = Path.Combine(Path.GetDirectoryName(db.DataSource)!, "lyrics.db");
         if (!File.Exists(path)) return false;
+        Execute("PRAGMA foreign_keys=ON");
         Execute("ATTACH DATABASE $path AS originals", ("$path", path));
         try
         {
@@ -197,6 +198,7 @@ public sealed partial class TranslationRepository
             if (active == null || manual && (!saved || !active.Record.Manual) ||
                 !saved && OfflineTranslationWorkflow.IsMachine(active.Record.Translation)) return false;
             token.ThrowIfCancellationRequested();
+            if (manual) RemoveAlbumTranslation(track,translation.SourceHash);
             tx.Commit();
             return true;
         }

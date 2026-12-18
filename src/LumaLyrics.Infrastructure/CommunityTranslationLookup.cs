@@ -17,6 +17,8 @@ public enum CommunityTranslationFailureReason
 public sealed record CommunityTranslationCandidate(
     CommunityTranslationSource Source, Track Track, ChineseTranslation Translation)
 {
+    public CommunityPairedTranslationCandidate? Paired { get; init; }
+    public CommunitySameOriginalSource? SameOriginalSource { get; init; }
     public string? MachineEngine { get; init; }
     public bool IsPlatformMachine => MachineEngine is not null;
     public int? MatchedLineCount { get; init; }
@@ -186,6 +188,8 @@ public sealed partial class CommunityTranslationLookup : IDisposable
                 aligned = prepared.MarkOrigin(aligned, source, partial is not null);
                 matches.Add(new(source, pair.Track, aligned)
                 {
+                    Paired = manual && pair.Original.Raw != original.Raw ? CreatePaired(target, original, source, pair, prepared) : null,
+                    SameOriginalSource = manual && pair.Original.Raw == original.Raw ? CheckedSource(target,source,pair) : null,
                     MachineEngine = prepared.Engine, MatchedLineCount = partial?.MatchedLineCount,
                     TotalLineCount = partial?.TotalLineCount
                 });

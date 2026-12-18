@@ -59,23 +59,27 @@ public sealed partial class NetEaseTranslationProvider
     /// <summary>Returns an unpersisted fallback, if the user's manual NetEase choice and both full album directories agree.</summary>
     public async Task<TranslationCandidate?> LookupAnchoredAlbumAsync(Track track,
         Func<Track, LyricsBinding?> readBinding, CancellationToken token)
+        => (await LookupAnchoredAlbumDetailedAsync(track, readBinding, token)).Candidate;
+
+    public async Task<(TranslationCandidate? Candidate, bool TransientError)> LookupAnchoredAlbumDetailedAsync(
+        Track track, Func<Track, LyricsBinding?> readBinding, CancellationToken token)
     {
         track = TrackMetadata.FromAppleSession(track);
-        if (appleCatalog is null || track.DurationMs is not > 0 || IsRateLimited) return null;
+        if (appleCatalog is null || track.DurationMs is not > 0 || IsRateLimited) return (null, IsRateLimited);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(32));
         var ct = budget.Token;
         try
         {
             var release = await appleCatalog.FindAsync(track, ct);
-            if (release is null || release.VerifiedCompanionEp) return null;
+            if (release is null || release.VerifiedCompanionEp) return (null, false);
             var editions = new[] { release.Published, release.Localized }.Distinct().ToArray();
             var targetPositions = editions.SelectMany(a => a.Songs)
                 .Where(song => AnchoredAlbumMatch.Matches(track, song.Track) &&
                     (CatalogRecordingMatch.SameName(track.Album, song.Track.Album) ||
                      editions.Any(edition => CatalogRecordingMatch.SameName(track.Album, edition.Name))))
                 .Select(song => (song.Disc, song.Number)).Distinct().ToArray();
-            if (targetPositions.Length != 1) return null;
+            if (targetPositions.Length != 1) return (null, false);
             var target = targetPositions[0];
 
             var anchors = new Dictionary<(int Disc, int Number), NetEaseOriginal>();
@@ -91,7 +95,7 @@ public sealed partial class NetEaseTranslationProvider
                 if (source is not { Provider: "NetEase", Id: > 0, CatalogAlbumId: > 0, Instrumental: false }) continue;
                 var pos = (song.Disc, song.Number);
                 if (anchors.TryGetValue(pos, out var previous) &&
-                    (previous.Id != source.Id || previous.CatalogAlbumId != source.CatalogAlbumId)) return null;
+                    (previous.Id != source.Id || previous.CatalogAlbumId != source.CatalogAlbumId)) return (null, false);
                 anchors[pos] = source;
                 anchorBindings[song.Track] = bound.Id;
             }
@@ -99,9 +103,9 @@ public sealed partial class NetEaseTranslationProvider
             // from multiple candidate releases are not safe evidence for filling the album.
             if (!anchors.Keys.Any(pos => pos != target) ||
                 anchors.Values.Select(anchor => anchor.CatalogAlbumId).Distinct().ToArray() is not [long sourceAlbumId])
-                return null;
+                return (null, false);
             var directory = await ReadAnchoredSourceAlbumAsync(sourceAlbumId, ct);
-            if (directory is null) return null;
+            if (directory is null) return (null, false);
             var anchorIds = anchors.ToDictionary(pair => pair.Key, pair => pair.Value.Id);
             var sourceTracks = directory.Tracks.Select(song => new AnchoredAlbumTrack(
                 song.Candidate.Id, song.Disc, song.Number, song.Candidate.Track)).ToArray();
@@ -112,22 +116,22 @@ public sealed partial class NetEaseTranslationProvider
                 AnchoredAlbumMatch.Confirm(apple.Songs.Select(song =>
                     new AnchoredAlbumTrack(song.Id, song.Disc, song.Number, song.Track)).ToArray(), sourceTracks,
                     anchorIds, target) != null);
-            if (!compatible) return null;
+            if (!compatible) return (null, false);
             var selected = directory.Tracks.Single(song => (song.Disc, song.Number) == target);
             if (await FetchLyricsAsync(selected, ct) is not { Instrumental: false, Uncollected: false } lyric ||
                 !RecordingMatches(track, lyric) ||
                 !AutomaticLyricsMatcher.Assess(lyric.OriginalCandidate).Accepted ||
                 !new LrcParser().Parse(lyric.Original).IsSynced)
-                return null;
+                return (null, false);
             ct.ThrowIfCancellationRequested();
-            return anchorBindings.All(anchor => readBinding(anchor.Key)?.Id == anchor.Value) ? lyric : null;
+            return (anchorBindings.All(anchor => readBinding(anchor.Key)?.Id == anchor.Value) ? lyric : null, false);
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return null; }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return (null, true); }
         catch (Exception ex) when (ex is LyricsProviderException or HttpRequestException or JsonException or IOException or InvalidOperationException)
         {
             token.ThrowIfCancellationRequested();
             log?.Warn("NetEase", "Manual-anchor album fallback unavailable; no lyrics saved.", ex);
-            return null;
+            return (null, true);
         }
     }
 

@@ -29,6 +29,7 @@ public sealed class LyricsOverlayService : Service
     public const string TranslationAction = Prefix + "TOGGLE_TRANSLATION";
     public const string BatchAction = Prefix + "RUN_BATCH";
     public const string PrefetchAlbumAction = Prefix + "PREFETCH_ALBUM";
+    public const string CancelAlbumApplyAction = Prefix + "CANCEL_ALBUM_APPLY";
     public const string PauseBatchAction = Prefix + "PAUSE_BATCH";
     public const string MediaPrevAction = Prefix + "MEDIA_PREV";
     public const string MediaPlayPauseAction = Prefix + "MEDIA_PLAY_PAUSE";
@@ -86,7 +87,7 @@ public sealed class LyricsOverlayService : Service
     private string lastPrimary = "", lastTranslation = "", lastNext = "";
     private string lastNotifiedLine = "";
     private Track? lastNotifiedTrack;
-    private bool lastNotifiedBatch;
+    private bool lastNotifiedBatch, lastNotifiedAlbum;
     private long lastNotifiedLineAt;
     private int originX, originY;
     private AndroidSettings? applied;
@@ -113,6 +114,7 @@ public sealed class LyricsOverlayService : Service
         notifications.CreateNotificationChannel(channel);
         runtime.Changed += Refresh;
         runtime.Batch.Changed += UpdateNotification;
+        runtime.AlbumApply.Changed += UpdateNotification;
     }
 
     public override IBinder? OnBind(Intent? intent) => null;
@@ -130,6 +132,7 @@ public sealed class LyricsOverlayService : Service
         if (intent?.Action == StopAction)
         {
             runtime.Log.Debug("AndroidOverlay", "Foreground command: stop overlay.");
+            runtime.AlbumApply.Cancel();
             StopSelf();
             return StartCommandResult.NotSticky;
         }
@@ -195,6 +198,7 @@ public sealed class LyricsOverlayService : Service
                 int cap = runtime.Settings.BatchMaxPerRun;
                 runtime.Batch.Start("album", null, cap > 0 ? cap : null);
                 break;
+            case CancelAlbumApplyAction: runtime.AlbumApply.Cancel(); break;
             case PauseBatchAction: runtime.Batch.Pause(); break;
             case MediaPrevAction: Control("previous"); break;
             case MediaPlayPauseAction: Control(runtime.Media.Latest?.Status == PlayState.Playing ? "pause" : "play"); break;
@@ -283,13 +287,16 @@ public sealed class LyricsOverlayService : Service
         var settings = runtime.Settings;
         var progress = runtime.Batch.Progress;
         bool batchRunning = runtime.Batch.IsRunning;
-        bool immersiveHidden = !batchRunning && runtime.OverlayIssue is null
+        var albumProgress = !batchRunning && runtime.AlbumApply.IsRunning ? runtime.AlbumApply.Progress : null;
+        bool albumRunning = albumProgress != null;
+        bool immersiveHidden = !batchRunning && !albumRunning && runtime.OverlayIssue is null
             && settings.OverlayVisible && runtime.ImmersiveActive;
         var media = runtime.Media.Latest;
         var track = media?.Track;
         var title = track is null ? "Luma Lyrics"
             : string.IsNullOrEmpty(track.Artist) ? track.Title : $"{track.Title} · {track.Artist}";
         var status = batchRunning ? $"批量获取中 · 动态 {progress.Synced}/{progress.Total} · 待处理 {progress.Pending}"
+            : albumProgress != null ? $"整专辑应用中 · {albumProgress.Completed}/{albumProgress.Total}"
             : immersiveHidden ? "沉浸歌词中 · 悬浮已暂隐"
             : runtime.OverlayIssue ?? (!settings.OverlayVisible ? "悬浮歌词已隐藏"
                 : settings.OverlayLocked ? "悬浮歌词已启用 · 锁定穿透" : "悬浮歌词已启用 · 可拖动");
@@ -308,18 +315,20 @@ public sealed class LyricsOverlayService : Service
             .SetOngoing(true)!
             .SetOnlyAlertOnce(true)!;
         if (batchRunning) builder.SetProgress(progress.Total, Math.Max(0, progress.Total - progress.Pending), progress.Total == 0);
+        else if (albumProgress != null) builder.SetProgress(albumProgress.Total, albumProgress.Completed, albumProgress.Total == 0);
 
         using var compact = new RemoteViews(PackageName, Resource.Layout.notification_overlay_compact);
         using var expanded = new RemoteViews(PackageName, Resource.Layout.notification_overlay_expanded);
         var frame = runtime.Frame();
-        string primary = batchRunning ? "" : frame.PrimaryLine;
+        string primary = batchRunning || albumRunning ? "" : frame.PrimaryLine;
         bool playing = media?.Status == PlayState.Playing;
         long now = System.Environment.TickCount64;
-        if (lastNotifiedTrack != track || lastNotifiedBatch != batchRunning ||
+        if (lastNotifiedTrack != track || lastNotifiedBatch != batchRunning || lastNotifiedAlbum != albumRunning ||
             (lastNotifiedLine != primary && (!playing || frame.Instrumental || now - lastNotifiedLineAt >= 1000)))
         {
             lastNotifiedTrack = track;
             lastNotifiedBatch = batchRunning;
+            lastNotifiedAlbum = albumRunning;
             lastNotifiedLine = primary;
             lastNotifiedLineAt = now;
         }
@@ -338,7 +347,7 @@ public sealed class LyricsOverlayService : Service
         expanded.SetTextViewText(Resource.Id.notif_expanded_title, title);
         expanded.SetTextColor(Resource.Id.notif_expanded_title, primaryTextColor);
         expanded.SetOnClickPendingIntent(Resource.Id.notif_expanded_title, content);
-        expanded.SetTextViewText(Resource.Id.notif_subtitle, batchRunning ? progress.Message :
+        expanded.SetTextViewText(Resource.Id.notif_subtitle, batchRunning ? progress.Message : albumProgress != null ? albumProgress.Message :
             immersiveHidden ? status : line.Length > 0 ? line : runtime.OverlayIssue ?? offsetStatus);
         expanded.SetTextColor(Resource.Id.notif_subtitle, secondaryTextColor);
 
@@ -353,8 +362,8 @@ public sealed class LyricsOverlayService : Service
         BindExpanded(Resource.Id.btn_notif_offset_minus, 9, OffsetAction, "-0.5s", deltaMs: -500);
         BindExpanded(Resource.Id.btn_notif_offset_plus, 10, OffsetAction, "+0.5s", deltaMs: 500);
         BindActivity(Resource.Id.btn_notif_appearance, 11, intent => intent.PutExtra("tab", 2).PutExtra("focusOverlay", true));
-        BindExpanded(Resource.Id.btn_notif_stop_or_pause_batch, 12, batchRunning ? PauseBatchAction : StopAction,
-            batchRunning ? "暂停批量" : "停止");
+        BindExpanded(Resource.Id.btn_notif_stop_or_pause_batch, 12, batchRunning ? PauseBatchAction : albumRunning ? CancelAlbumApplyAction : StopAction,
+            batchRunning ? "暂停批量" : albumRunning ? "停止专辑" : "停止");
         BindCompact(Resource.Id.btn_compact_visible, 13, VisibleAction, $"{visibility}悬浮歌词",
             settings.OverlayVisible ? Resource.Drawable.ic_notif_eye : Resource.Drawable.ic_notif_eye_off, settings.OverlayVisible);
         BindCompact(Resource.Id.btn_compact_lock, 14, LockAction, $"{locking}悬浮歌词",
@@ -433,7 +442,7 @@ public sealed class LyricsOverlayService : Service
 
     private void MaybeUpdateLyricNotification(string primary)
     {
-        if (!runtime.Batch.IsRunning && primary != lastNotifiedLine &&
+        if (!runtime.Batch.IsRunning && !runtime.AlbumApply.IsRunning && primary != lastNotifiedLine &&
             System.Environment.TickCount64 - lastNotifiedLineAt >= 1000)
             UpdateNotification();
     }
@@ -1298,6 +1307,8 @@ public sealed class LyricsOverlayService : Service
         lifetime.Dispose();
         runtime.Changed -= Refresh;
         runtime.Batch.Changed -= UpdateNotification;
+        runtime.AlbumApply.Changed -= UpdateNotification;
+        runtime.AlbumApply.Cancel();
         handler.RemoveCallbacksAndMessages(null);
         Detach();
         if (overlayDialog is not null)

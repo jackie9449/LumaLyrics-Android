@@ -4,7 +4,7 @@ using System.Security.Cryptography;
 using System.Text;
 namespace LumaLyrics.Infrastructure;
 
-public sealed class LyricsRepository : ILyricsRepository, IDisposable
+public sealed partial class LyricsRepository : ILyricsRepository, IDisposable
 {
     readonly SqliteConnection db;
     readonly bool readOnly;
@@ -16,6 +16,7 @@ public sealed class LyricsRepository : ILyricsRepository, IDisposable
     {
         this.readOnly=readOnly;
         db = new(new SqliteConnectionStringBuilder{DataSource=path,Mode=readOnly?SqliteOpenMode.ReadOnly:SqliteOpenMode.ReadWriteCreate}.ToString()); db.Open();
+        albumAppliedBindingsAvailable=!readOnly || LyricsSchemaLookup.HasTable(db,"AlbumAppliedBindings");
         if(readOnly){using var check=db.CreateCommand();check.CommandText="PRAGMA user_version";if(Convert.ToInt32(check.ExecuteScalar())!=5)throw new InvalidDataException("原词库版本不兼容。");using var tables=db.CreateCommand();tables.CommandText="SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='LookupFailurePolicy'";failurePoliciesAvailable=Convert.ToInt32(tables.ExecuteScalar())==1;return;}
         using(var version=db.CreateCommand())
         {
@@ -34,6 +35,7 @@ public sealed class LyricsRepository : ILyricsRepository, IDisposable
             CREATE INDEX IF NOT EXISTS IX_Tracks_Fingerprint ON Tracks(Fingerprint);
             CREATE TABLE IF NOT EXISTS LyricsDocuments(Id TEXT PRIMARY KEY, Raw TEXT NOT NULL, Source TEXT, Hash TEXT, FetchedUtc TEXT, Instrumental INTEGER, ParserVersion INTEGER DEFAULT 1, Plain INTEGER DEFAULT 0, ProviderJson TEXT);
             CREATE TABLE IF NOT EXISTS TrackLyricsBindings(Id TEXT PRIMARY KEY, TrackId TEXT REFERENCES Tracks(Id), DocumentId TEXT REFERENCES LyricsDocuments(Id), Manual INTEGER, UNIQUE(TrackId));
+            CREATE TABLE IF NOT EXISTS AlbumAppliedBindings(BindingId TEXT PRIMARY KEY REFERENCES TrackLyricsBindings(Id) ON DELETE CASCADE,AlbumKey TEXT NOT NULL,Source TEXT NOT NULL,RawHash TEXT NOT NULL,Origin TEXT NOT NULL,AppliedUtc TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS SyncOffsets(BindingId TEXT PRIMARY KEY REFERENCES TrackLyricsBindings(Id) ON DELETE CASCADE, Offset REAL DEFAULT 0);
             CREATE TABLE IF NOT EXISTS LookupFailures(Fingerprint TEXT PRIMARY KEY, ExpiresUtc TEXT);
             CREATE TABLE IF NOT EXISTS LookupFailurePolicy(Fingerprint TEXT PRIMARY KEY,ExpiresUtc TEXT,PolicyVersion INTEGER);
@@ -126,7 +128,7 @@ public sealed class LyricsRepository : ILyricsRepository, IDisposable
                    THEN json_extract(d.ProviderJson,'$.Provider')='NetEase'
                      AND COALESCE(json_extract(d.ProviderJson,'$.CatalogAlbumId'),0)>0
                    ELSE 0 END
-            """);
+            """ + (albumAppliedBindingsAvailable ? " AND NOT EXISTS(SELECT 1 FROM AlbumAppliedBindings a WHERE a.BindingId=b.Id AND a.Origin='Batch')" : ""));
         using var reader=command.ExecuteReader();
         while(reader.Read())
             if(!reader.IsDBNull(0) && CatalogRecordingMatch.SameName(track.Album,reader.GetString(0)))return true;
