@@ -77,11 +77,26 @@ public sealed record CommunityOriginal(string Provider, string Id, Track Track, 
 
 public sealed partial class TranslationRepository
 {
+    private bool MatchesAttachedMember(Track track, LibraryQueueItem? member)
+    {
+        if (member == null) return true;
+        using var check = Command("""
+            SELECT 1 FROM originals.LibraryTracks l JOIN originals.LibraryMembership m
+            ON l.Source=m.Source AND l.PersistentId=m.PersistentId
+            WHERE l.Active=1 AND l.Source=$s AND l.PersistentId=$p AND l.Fingerprint=$f
+            AND l.Title=$t AND l.Artist=$a AND l.Album=$al AND l.Duration IS $d
+            """, ("$s", member.Source), ("$p", member.PersistentId), ("$f", track.Fingerprint),
+            ("$t", member.Track.Title), ("$a", member.Track.Artist), ("$al", member.Track.Album), ("$d", member.Track.DurationMs));
+        return TrackMetadata.FromAppleSession(member.Track) == track && check.ExecuteScalar() != null;
+    }
+
     public bool SaveManualPair(Track track, PairedOriginalSnapshot expected, string? expectedOldTranslationRevision,
         string newRaw, string source, string providerJson, ChineseTranslation translation,
-        string? expectedNewTranslationRevision, CancellationToken token) =>
+        string? expectedNewTranslationRevision, CancellationToken token,
+        LibraryQueueItem? expectedLibrary = null, string? expectedBindingId = null) =>
+        (expectedBindingId == null || expectedBindingId == expected.BindingId) &&
         CommitPair(track, expected, expectedOldTranslationRevision, newRaw, source, providerJson, translation,
-            expectedNewTranslationRevision, true, null, token);
+            expectedNewTranslationRevision, true, expectedLibrary, token);
 
     internal bool CommitPair(Track input, PairedOriginalSnapshot expected, string? oldRevision,
         string newRaw, string source, string providerJson, ChineseTranslation translation, string? newRevision,
@@ -146,17 +161,7 @@ public sealed partial class TranslationRepository
                 trackId = reader.GetString(0);
                 previous = parser.Parse(reader.GetString(1));
             }
-            if (member != null)
-            {
-                using var check = Command("""
-                    SELECT 1 FROM originals.LibraryTracks l JOIN originals.LibraryMembership m
-                    ON l.Source=m.Source AND l.PersistentId=m.PersistentId
-                    WHERE l.Active=1 AND l.Source=$s AND l.PersistentId=$p AND l.Fingerprint=$f
-                    AND l.Title=$t AND l.Artist=$a AND l.Album=$al AND l.Duration IS $d
-                    """, ("$s", member.Source), ("$p", member.PersistentId), ("$f", track.Fingerprint),
-                    ("$t", member.Track.Title), ("$a", member.Track.Artist), ("$al", member.Track.Album), ("$d", member.Track.DurationMs));
-                if (TrackMetadata.FromAppleSession(member.Track) != track || check.ExecuteScalar() is null) return false;
-            }
+            if (!MatchesAttachedMember(track, member)) return false;
             var evidence = TranslationWorkflow.CompareBodies(track, previous, document, name.GetString() == "Amll");
             if (!previous.IsSynced || !evidence.EnoughAnchors || !manual && evidence.Truncated) return false;
             var old = FindActive(track, previous);

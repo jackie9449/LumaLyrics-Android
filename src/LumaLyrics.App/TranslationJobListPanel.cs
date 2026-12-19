@@ -72,9 +72,11 @@ public sealed class TranslationJobListPanel:UserControl,IDisposable
         ThemeManager.Bind(menu,Control.BackgroundProperty,"ControlBrush");
         ThemeManager.Bind(menu,Control.ForegroundProperty,"TextBrush");
         var searchLyrics=new MenuItem{Header=UiText.T("手动查词…")};
+        var searchTranslation=new MenuItem{Header=UiText.T("手动搜译文…")};
         var timeLyrics=new MenuItem{Header=UiText.T("制作动态歌词…")};
         var markInstrumental=new MenuItem{Header=UiText.T("标记为纯音乐"),Tag="MarkInstrumental"};
         menu.Items.Add(searchLyrics);
+        menu.Items.Add(searchTranslation);
         menu.Items.Add(timeLyrics);
         menu.Items.Add(markInstrumental);
         LibraryPreparationTarget? target=null;
@@ -83,7 +85,7 @@ public sealed class TranslationJobListPanel:UserControl,IDisposable
         {
             var song=menu.PlacementTarget is ListBoxItem item?songs.ItemContainerGenerator.ItemFromContainer(item) as LibraryManagedSong:null;
             target=song?.Target;
-            searchLyrics.IsEnabled=target is not null && !manualLookupOpen;
+            searchTranslation.IsEnabled=searchLyrics.IsEnabled=target is not null && !manualLookupOpen;
             timeLyrics.IsEnabled=searchLyrics.IsEnabled && (song!.Status.Original==LibraryOriginalState.Missing || song.Status.HasOnlyStaticLyrics);
             bool batchMode=song is not null && selection.Count>1 && selection.Contains(Key(song));
             if(batchMode)
@@ -100,6 +102,7 @@ public sealed class TranslationJobListPanel:UserControl,IDisposable
             }
         };
         searchLyrics.Click+=async (_,_)=>await OpenSongToolAsync(false);
+        searchTranslation.Click+=async (_,_)=>await OpenSongToolAsync(false,true);
         timeLyrics.Click+=async (_,_)=>await OpenSongToolAsync(true);
         markInstrumental.Click+=async (_,_)=>
         {
@@ -121,7 +124,7 @@ public sealed class TranslationJobListPanel:UserControl,IDisposable
             }
             finally{manualLookupOpen=false;}
         };
-        async Task OpenSongToolAsync(bool timing)
+        async Task OpenSongToolAsync(bool timing,bool translation=false)
         {
             if(target is not {} captured || manualLookupOpen || disposed || Window.GetWindow(this) is not {} owner)return;
             menu.IsOpen=false;
@@ -132,6 +135,7 @@ public sealed class TranslationJobListPanel:UserControl,IDisposable
                 if(disposed || !IsLoaded)return;
                 Window dialog=timing
                     ?new LyricTimingWindow(coordinator,captured,coordinator.ReadStaticTimingSource(captured))
+                    :translation?new TranslationSearchWindow(coordinator,captured.Track,captured)
                     :new CandidateWindow(coordinator,captured);
                 dialog.Owner=owner;
                 if(dialog.ShowDialog()==true && !disposed)await Reload(true);
@@ -139,7 +143,7 @@ public sealed class TranslationJobListPanel:UserControl,IDisposable
             catch(OperationCanceledException){}
             catch(Exception e) when(e is IOException or InvalidDataException or UnauthorizedAccessException or Microsoft.Data.Sqlite.SqliteException)
             {
-                if(!disposed && IsLoaded)MessageBox.Show(owner,UiText.Status(e.Message),UiText.T(timing?"制作动态歌词":"手动查词"));
+                if(!disposed && IsLoaded)MessageBox.Show(owner,UiText.Status(e.Message),UiText.T(timing?"制作动态歌词":translation?"手动搜译文":"手动查词"));
             }
             finally{manualLookupOpen=false;}
         }
@@ -198,18 +202,18 @@ public sealed class TranslationJobListPanel:UserControl,IDisposable
     {
         var dialog=new OpenFileDialog{Filter=UiText.T("中文歌词|*.lrc")};if(dialog.ShowDialog(Window.GetWindow(this))!=true)return;
         if(new FileInfo(dialog.FileName).Length>2*1024*1024)throw new InvalidDataException(UiText.T("中文歌词不能超过 2 MB。"));string raw=await File.ReadAllTextAsync(dialog.FileName,new System.Text.UTF8Encoding(false,true),stop.Token);
-        await Task.Run(()=>LibrarySongActions.Import(coordinator.DataRoot,row.Target,raw),stop.Token);
+        await Task.Run(()=>coordinator.ImportLibraryTranslation(row.Target,raw),stop.Token);
     });
     Task Restore()=>WithTarget(async row=>
     {
         var old=await Task.Run(()=>{using var tr=new TranslationRepository(coordinator.DataRoot,true);LibrarySongActions.Check(coordinator.DataRoot,row.Target);return tr.ReadHistory(row.Track,row.Status.SourceHash??"").FirstOrDefault()??throw new InvalidDataException(UiText.T("没有旧版本。"));},stop.Token);
-        if(!await TranslationJobExchange.RestoreHistoryAsync(coordinator.DataRoot,row.Track,row.Status.SourceHash!,old.Revision,row.Status.Revision!,stop.Token,row.Target))throw new InvalidDataException(UiText.T("资料已变化，未恢复。"));
+        if(!await coordinator.RestoreLibraryTranslationHistoryAsync(row.Target,old.Revision,stop.Token))throw new InvalidDataException(UiText.T("资料已变化，未恢复。"));
     });
     Task Approve()=>WithTarget(async row=>
     {
         var job=await Task.Run(()=>TranslationJobExchange.ReadJobs(coordinator.DataRoot).FirstOrDefault(j=>j.Ticket.Request.Target.LibrarySource==row.Key.Source&&j.Ticket.Request.Target.PersistentId==row.Key.PersistentId&&j.Receipt.State==TranslationJobState.PartialReady)??throw new InvalidDataException(UiText.T("没有待采用的部分稿。")),stop.Token);
         if(disposed||MessageBox.Show(Window.GetWindow(this),UiText.T("采用部分稿？旧译文保留在历史中。"),UiText.T("部分稿"),MessageBoxButton.OKCancel)!=MessageBoxResult.OK)return;
-        await TranslationJobExchange.ApprovePartialAsync(coordinator.DataRoot,job.Ticket.Request.JobId,row.Status.Revision!,stop.Token,row.Target);
+        await coordinator.ApproveLibraryPartialTranslationAsync(row.Target,job.Ticket.Request.JobId,stop.Token);
     });
     async Task CancelSelected()
     {

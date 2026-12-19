@@ -92,7 +92,7 @@ public sealed class SettingsWindow : Window
             AppMotion.Configure(settings.ReduceMotion);coordinator.SettingsChanged();coordinator.SaveSettings();Close();
         });
         save.SetResourceReference(StyleProperty,"PrimaryButton");tabs.Items.Add(Tab(UiText.T("常规"),general));
-        PersonalLibrary=new(coordinator.DataRoot);tabs.Items.Add(Tab(UiText.T("个人资料"),PersonalLibrary));Closed+=(_,_)=>PersonalLibrary.Cancel();
+        PersonalLibrary=new(coordinator);tabs.Items.Add(Tab(UiText.T("个人资料"),PersonalLibrary));Closed+=(_,_)=>PersonalLibrary.Cancel();
         Library=new(coordinator);ChineseTranslations=Library.Display;tabs.Items.Add(new TabItem{Header=UiText.T("资料库与歌词"),Content=Library});Closed+=(_,_)=>Library.Dispose();
         tabs.Items.Add(Tab(UiText.T("快捷键"),new HotkeySettingsPanel(coordinator,()=>Owner as MainWindow)));
         var done=new Button{Content=UiText.T("完成"),MinWidth=88,HorizontalAlignment=HorizontalAlignment.Right,Margin=new(0,20,0,0),IsCancel=true};

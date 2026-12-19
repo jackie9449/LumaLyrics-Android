@@ -49,7 +49,9 @@ public partial class MainWindow : Window
         settings = loadedSettings ?? store.Load();
         store.Logger.VerboseEnabled = settings.VerboseDiagnostics;
         UiText.SetLanguage(settings.UiLanguage);AppMotion.SetEnabled(this,true);AppMotion.Configure(settings.ReduceMotion);ThemeManager.Apply(settings.UiTheme,applicationScope:Resources);
-        InitializeComponent();Icon=ApplicationIcon.CreateWindowIcon();AppMotion.SetIsSelected(LyricsNav,true);DataContext=vm;coordinator=new(Dispatcher,store,settings);
+        InitializeComponent();Icon=ApplicationIcon.CreateWindowIcon();AppMotion.SetIsSelected(LyricsNav,true);DataContext=vm;
+        coordinator=Environment.GetCommandLineArgs().Contains("--verify-ui") && Environment.GetCommandLineArgs().Contains("--verify-album-sources")
+            ? CreateAlbumVerificationCoordinator() : new(Dispatcher,store,settings);
         LocalPlaybackShortcut.Attach(this,()=>HandleGlobalShortcut(ShortcutAction.PlayPause));
         BrandLatinSuffix.Visibility=UiText.Language is "en" or "ja"?Visibility.Collapsed:Visibility.Visible;
         ChineseScriptHost.Content=ChineseScriptDisplay.CreateSelector(coordinator);
@@ -61,6 +63,14 @@ public partial class MainWindow : Window
         overlay=new(this,vm,settings);
         RefreshMainTranslationToggle();
         SelectUiTheme(settings.UiTheme,false);
+        coordinator.Updated+=RefreshAlbumControls;
+        coordinator.AlbumApply.Changed+=RefreshAlbumControls;
+        Closed+=(_,_)=>{
+            coordinator.Updated-=RefreshAlbumControls;
+            coordinator.AlbumApply.Changed-=RefreshAlbumControls;
+            coordinator.Updated-=Update;
+        };
+        RefreshAlbumControls();
         coordinator.Updated+=Update; coordinator.DecodedArtworkChanged+=ApplyDecodedArtwork;
         // Timeline text/position must be ready for rendering, rather than waiting
         // behind ordinary input work at Background priority.

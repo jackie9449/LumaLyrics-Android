@@ -4,6 +4,7 @@ public enum TranslationLookupState {Found,NotFound,Mismatch,Offline,TransientErr
 public sealed record TranslationLookupResult(Track Track,TranslationLookupState State,string Message);
 public sealed record TranslationWorkflowResult(TranslationLookupResult Lookup,TranslationJobTicket? Ticket)
 {
+    public bool OriginalReplaced {get;init;}
     public IReadOnlyList<TranslationCandidate>? Candidates {get;init;}
 }
 public sealed class TranslationWorkflow(string root,ITranslationProvider provider)
@@ -13,7 +14,7 @@ public sealed class TranslationWorkflow(string root,ITranslationProvider provide
         using var lyrics=new LyricsRepository(Path.Combine(root,"lyrics.db"),readOnly:!allowReplaceAutomaticOriginal);using var translations=new TranslationRepository(root);
         return await PrepareAsync(lyrics,translations,track,onlineLookup,createTaskIfMissing,token,previousLookup,expectedLibrary,allowReplaceAutomaticOriginal:allowReplaceAutomaticOriginal);
     }
-    public async Task<TranslationWorkflowResult> PrepareAsync(LyricsRepository lyrics,TranslationRepository translations,Track track,bool onlineLookup,bool createTaskIfMissing,CancellationToken token,IReadOnlyList<TranslationCandidate>? previousLookup=null,LibraryQueueItem? expectedLibrary=null,SemaphoreSlim? dbGate=null,bool allowReplaceAutomaticOriginal=false)
+    public async Task<TranslationWorkflowResult> PrepareAsync(LyricsRepository lyrics,TranslationRepository translations,Track track,bool onlineLookup,bool createTaskIfMissing,CancellationToken token,IReadOnlyList<TranslationCandidate>? previousLookup=null,LibraryQueueItem? expectedLibrary=null,SemaphoreSlim? dbGate=null,bool allowReplaceAutomaticOriginal=false,string? expectedBindingId=null)
     {
         LyricsBinding? binding;
         LyricsDocument doc;
@@ -22,7 +23,7 @@ public sealed class TranslationWorkflow(string root,ITranslationProvider provide
         {
             token.ThrowIfCancellationRequested();
             binding=lyrics.FindReadOnly(track);
-            if(binding is null || binding.Plain || binding.Instrumental || !binding.Manual && !LibraryPrefetcher.QualityOf(binding,track))
+            if(binding is null || expectedBindingId!=null && binding.Id!=expectedBindingId || binding.Plain || binding.Instrumental || !binding.Manual && !LibraryPrefetcher.QualityOf(binding,track))
                 return new(new(track,TranslationLookupState.MissingOriginal,"没有可靠动态原词。"),null);
             doc=new LrcParser().Parse(binding.Raw);
             if(translations.FindActive(track,doc) is {} existing && (existing.Record.Manual || !OfflineTranslationWorkflow.IsMachine(existing.Record.Translation)))
@@ -104,7 +105,7 @@ public sealed class TranslationWorkflow(string root,ITranslationProvider provide
                             if(!translations.CommitPair(track,PairedOriginalSnapshot.Capture(binding),null,candidate.Original,
                                 $"网易云音乐 #{candidate.Id} · 录音与时间轴检查",candidate.OriginalCandidate.RawJson!,
                                 selfAligned,revision,false,expectedLibrary,token))continue;
-                            return new(new(track,TranslationLookupState.Found,"已同步采用带社区译文的验证原词。"),null);
+                            return new(new(track,TranslationLookupState.Found,"已同步采用带社区译文的验证原词。"),null){OriginalReplaced=true,Candidates=candidates};
                         }
                         finally{dbGate?.Release();}
                     }

@@ -59,16 +59,59 @@ public sealed partial class TranslationRepository : IDisposable
     public void Save(Track input,ChineseTranslation translation,bool manual=false)
         => SaveCore(input,translation,manual,skipIdentical:false);
 
+    public int RequeueMachineTranslations()
+    {
+        using var command = Command($"""
+            UPDATE PreparationQueue AS q SET State='Pending',RetryUtc=NULL,Detail=''
+            WHERE Active=1 AND State IN ('Prepared','Draft') AND EXISTS(
+                SELECT 1 FROM Translations t WHERE t.Fingerprint=q.Fingerprint AND t.SourceHash=q.OriginalHash
+                AND (t.Duration IS NULL OR q.Duration IS NULL OR ABS(t.Duration-q.Duration)<=5000)
+                AND t.Manual=0 AND (json_extract(t.Content,'$.SourceUrl') IN {ArgosLanguages.MachineUrlsSql}
+                OR COALESCE(json_extract(t.Content,'$.PlatformMachine'),0)=1))
+            """);
+        return command.ExecuteNonQuery();
+    }
+
+    public bool SaveManualSelectionChecked(Track track, LyricsDocument original, ChineseTranslation translation,
+        string? expectedRevision, LibraryQueueItem? expectedLibrary, string expectedBindingId)
+    {
+        var path = Path.Combine(Path.GetDirectoryName(db.DataSource)!, "lyrics.db");
+        if (!File.Exists(path)) return false;
+        track = TrackMetadata.FromAppleSession(track);
+        Execute("ATTACH DATABASE $path AS originals", ("$path", path));
+        try
+        {
+            using var tx = db.BeginTransaction(deferred:false);
+            using var check = Command("""
+                SELECT d.Raw FROM originals.TrackLyricsBindings b JOIN originals.Tracks t ON t.Id=b.TrackId
+                JOIN originals.LyricsDocuments d ON d.Id=b.DocumentId WHERE b.Id=$id AND t.Fingerprint=$f
+                AND ($d IS NULL OR t.Duration IS NULL OR abs(t.Duration-$d)<=5000) AND d.Plain=0 AND d.Instrumental=0
+                """, ("$id",expectedBindingId),("$f",track.Fingerprint),("$d",track.DurationMs));
+            if (check.ExecuteScalar() is not string raw || raw != original.Raw ||
+                !MatchesAttachedMember(track,expectedLibrary) ||
+                !SelectManual(track,new LrcParser().Parse(raw),translation,expectedRevision)) return false;
+            tx.Commit();
+            return true;
+        }
+        finally { Execute("DETACH DATABASE originals"); }
+    }
+
     public bool SaveManualSelection(Track track,LyricsDocument original,ChineseTranslation translation,string? expectedRevision)
+    {
+        using var transaction=db.BeginTransaction(deferred:false);
+        if(!SelectManual(track,original,translation,expectedRevision))return false;
+        transaction.Commit();
+        return true;
+    }
+
+    bool SelectManual(Track track,LyricsDocument original,ChineseTranslation translation,string? expectedRevision)
     {
         if(!original.IsSynced || original.Instrumental || translation.SourceHash!=TranslationAlignment.Hash(original.Raw) ||
             translation.Lines.Any(line=>line.GroupIndex<0 || line.GroupIndex>=original.Groups.Count ||
                 !TranslationAlignment.IsLyricText(original.Groups[line.GroupIndex].Text)))return false;
-        using var transaction=db.BeginTransaction(deferred:false);
         if(FindActive(track,original)?.Revision!=expectedRevision)return false;
         SaveCore(track,translation,manual:true,skipIdentical:true);
         RemoveAlbumTranslation(track,translation.SourceHash);
-        transaction.Commit();
         return true;
     }
 

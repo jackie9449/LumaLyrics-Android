@@ -111,7 +111,7 @@ public sealed partial class PlaybackCoordinator
                 CheckCurrent(token);
                 if(membership is {} full)
                     lyrics.SyncLibrary(full,token,()=>Settings.LibraryPath==source);
-                if(staged is not null && originalLease is not null && Settings.OnlineLookup)
+                if(staged is { PreferredProvider:null } && originalLease is not null && Settings.OnlineLookup)
                 {
                     foreach(var recording in recordings)
                     {
@@ -171,7 +171,7 @@ public sealed partial class PlaybackCoordinator
                 }
                 using var heldTranslationLease=translationLease;
                 using var translations=new TranslationRepository(store.Root,readOnly:!lookupTranslations);
-                using var dbGate=new SemaphoreSlim(1,1);
+                var dbGate=albumOps.InnerDbGate;
                 int concurrency=staged is not null && chineseProvider is null?BatchConcurrency:1;
                 using var batchCts=CancellationTokenSource.CreateLinkedTokenSource(token);
                 var batchToken=batchCts.Token;
@@ -227,13 +227,19 @@ public sealed partial class PlaybackCoordinator
                                         ?await staged.CompleteLookupAsync(captured.Track,exact,batchToken)
                                         :await originalProvider.LookupAsync(captured.Track,batchToken);
                                 }
-                                var best=AutomaticLyricsMatcher.Select(captured.Track,found) ?? ExplicitInstrumentalMetadata.TryConfirm(captured.Track,found);
+                                LyricsCandidate? anchor=null;
+                                if((injectedAnchor || useAnchor && WorkspaceOriginalProvider==null) &&
+                                    MissingOriginal(captured.Track,found,staged?.PreferredProvider))
+                                    anchor=await anchoredAlbum.FindMissingOriginalAsync(lyrics,captured.Track,batchToken,member,dbGate);
+                                var best=AutomaticLyricsMatcher.Select(captured.Track,found,preferredProvider:staged?.PreferredProvider) ?? ExplicitInstrumentalMetadata.TryConfirm(captured.Track,found);
                                 binding=await WithDatabaseAsync(()=>
                                 {
                                     if(!Settings.OnlineLookup)throw new OperationCanceledException();
                                     if(best is not null)return SaveOriginal(lyrics,member,best);
+                                    if(anchor!=null)return lyrics.Save(captured.Track,anchor.Content,anchor.SourceLabel+" · 专辑位置核验",
+                                        false,providerJson:anchor.RawJson,expectedLibrary:member,onlyIfMissing:true);
                                     originalReason=LyricsLookupDiagnosis.Describe(captured.Track,found);
-                                    var fallback=lyrics.SaveStaticFallback(captured.Track,found,member)??lyrics.FindReadOnly(captured.Track);
+                                    var fallback=lyrics.SaveStaticFallback(captured.Track,found,member,preferredProvider:staged?.PreferredProvider)??lyrics.FindReadOnly(captured.Track);
                                     lyrics.RecordLookupFailure(captured.Track,originalReason,LyricsLookupDiagnosis.Unavailable(found),found.Count==0,expectedLibrary:member);
                                     return fallback;
                                 });
@@ -274,9 +280,30 @@ public sealed partial class PlaybackCoordinator
                             {
                                 await WaitForPlaybackAsync(batchToken);
                                 var previous=chineseProvider is null?(found as LyricsLookupResult)?.TranslationCandidates:null;
-                                var result=await workflow.PrepareAsync(lyrics,translations,captured.Track,online&&Settings.OnlineLookup,false,batchToken,previous,member,dbGate);
-                                active=await WithDatabaseAsync(()=>translations.FindActive(captured.Track,doc));
-                                if(result.Lookup.State==TranslationLookupState.Found)
+                                bool canLookup=online && Settings.OnlineLookup;
+                                if(chineseProvider!=null || !injectedService && (isolated || WorkspaceOriginalProvider!=null))
+                                {
+                                    if(chineseProvider!=null || WorkspaceOriginalProvider!=null)
+                                        await workflow.PrepareAsync(lyrics,translations,captured.Track,canLookup,false,batchToken,previous,member,dbGate);
+                                }
+                                else if(canLookup)
+                                {
+                                    bool applied=await TryPreferenceAsync(captured.Track,true,()=>Settings.LibraryPath==source,batchToken);
+                                    CheckCurrent(batchToken);
+                                    if(!applied && Settings.OnlineLookup)
+                                        await communityTranslation.PrepareAsync(lyrics,translations,captured.Track,doc,
+                                            sourceHash,previous,true,batchToken,member,dbGate);
+                                }
+                                // Preference application and community pairing can both replace the original.
+                                (binding,doc,sourceHash,active)=await WithDatabaseAsync(()=>
+                                {
+                                    if(!lyrics.IsCurrentLibraryMember(member) ||
+                                        lyrics.FindReadOnly(captured.Track) is not { Plain:false,Instrumental:false } fresh)
+                                        throw new InvalidDataException("目标已不在确认资料库，请刷新来源。");
+                                    var latest=new LrcParser().Parse(fresh.Raw);
+                                    return (fresh,latest,TranslationAlignment.Hash(latest.Raw),translations.FindActive(captured.Track,latest));
+                                });
+                                if(active!=null || binding.Id!=captured.BindingId)
                                     lock(stateLock)resultsChanged=true;
                                 if(IsUsableTranslation(active))continue;
                             }
@@ -340,7 +367,7 @@ public sealed partial class PlaybackCoordinator
             }
             async Task WaitForPlaybackAsync(CancellationToken checkToken)
             {
-                while(foregroundLookupActive)await Task.Delay(250,checkToken);
+                while(IsForegroundLookupActive)await Task.Delay(250,checkToken);
                 CheckCurrent(checkToken);
             }
             void Report(string message,bool force=false,bool done=false)

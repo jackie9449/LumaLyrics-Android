@@ -10,7 +10,8 @@ public sealed record LibraryProgress(int Total,int Cached,int Unavailable,int Er
     public override string ToString()=>$"资料库 {Total} 首 · 动态歌词 {Synced} · 纯音乐 {Instrumental} · 手动保留 {Manual}\n待处理 {Pending} · 待补齐 {Unavailable} · 网络待重试 {Errors}\n{Message}";
 }
 public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provider,Func<bool>? foregroundBusy=null,TimeSpan? pacing=null,AppLog? log=null,
-    Func<Track,CancellationToken,Task<LyricsCandidate?>>? anchoredFallback=null)
+    Func<Track,CancellationToken,Task<LyricsCandidate?>>? anchoredFallback=null,
+    Func<Track,Func<bool>,CancellationToken,Task<bool>>? albumPreferenceLookup=null)
 {
     const int BatchConcurrency=3;
     public static string PausePath(string databasePath)=>Path.Combine(Path.GetDirectoryName(Path.GetFullPath(databasePath))!,"library-prefetch.pause");
@@ -86,7 +87,7 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
             var staged=provider as ResilientLyricsProvider;
             var interval=pacing??(staged is null?TimeSpan.FromMilliseconds(200):TimeSpan.Zero);
             bool sweepRateLimited=false;
-            if(staged is {PreferredProvider:null} && recordings.Length>1 && (!maximum.HasValue || maximum.Value>1))
+            if(albumPreferenceLookup is null && staged is {PreferredProvider:null} && recordings.Length>1 && (!maximum.HasValue || maximum.Value>1))
             {
                 foreach(var recording in recordings)
                 {
@@ -166,6 +167,28 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
                         try
                         {
                             batchToken.ThrowIfCancellationRequested();
+                            if (albumPreferenceLookup != null)
+                            {
+                                bool Current() => !batchToken.IsCancellationRequested && !File.Exists(pausePath);
+                                if (await albumPreferenceLookup(track,Current,batchToken))
+                                {
+                                    await dbGate.WaitAsync(batchToken);
+                                    try
+                                    {
+                                        if (!Current()) return;
+                                        var binding = repository.FindReadOnly(track);
+                                        foreach (var member in recording)
+                                            if (repository.IsCurrentLibraryMember(member)) KeepLocalBinding(member,binding);
+                                        consecutiveErrors = 0;
+                                        processed++;
+                                        ReportProgress();
+                                    }
+                                    finally { dbGate.Release(); }
+                                    Cached?.Invoke(track);
+                                    if (workerCount == 1) await Task.Delay(interval,batchToken);
+                                    continue;
+                                }
+                            }
                             candidates=staged is not null
                                 ?await staged.CompleteLookupAsync(track,exactMisses.GetValueOrDefault(recording.Key),batchToken,preferTranslation:false)
                                 :await provider.LookupAsync(track,batchToken);
