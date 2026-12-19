@@ -21,6 +21,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
     public Action<Drawable>? SurfaceUpdated { get; set; }
     private const int TypefaceCacheLimit = 32;
     private readonly Dictionary<(string FontId, string Weight, string Root, string LanguageTag), Typeface> typefaces = new();
+    private bool transitionActive;
     private readonly Dictionary<TextView, string> renderedLines = new();
     private string dataRoot = "", chineseScript = "original";
     private string? originalLanguage;
@@ -215,10 +216,21 @@ internal sealed class AndroidOverlayCard : LinearLayout
             return;
         }
         long duration = Math.Clamp((long)appearance.TransitionMs, 120, 600);
-        if (primaryChanged && original.Length != 0) AndroidMotion.AnimateLyricTextIn(primary, 7, .15f, duration);
+        if (primaryChanged && original.Length != 0)
+        {
+            transitionActive = true;
+            AndroidMotion.AnimateLyricTextIn(primary, 7, .15f, duration);
+        }
         if (translationChanged && translated.Length != 0)
+        {
+            transitionActive = true;
             AndroidMotion.AnimateLyricTextIn(translation, 5, .15f, duration, primaryChanged && original.Length != 0 ? 25 : 0);
-        if (nextChanged && nextText.Length != 0) AndroidMotion.AnimateLyricTextIn(next, 4, .25f, duration);
+        }
+        if (nextChanged && nextText.Length != 0)
+        {
+            transitionActive = true;
+            AndroidMotion.AnimateLyricTextIn(next, 4, .25f, duration);
+        }
     }
 
     private bool SetLine(OverlayLyricTextView view, string text, string? originalLanguage = null)
@@ -308,12 +320,14 @@ internal sealed class AndroidOverlayCard : LinearLayout
         }
         surfaceUpdateQueued = false;
         hostedSurface = null;
-        ResetTransition();
+        ResetTransition(force: true);
         base.OnDetachedFromWindow();
     }
 
-    private void ResetTransition()
+    private void ResetTransition(bool force = false)
     {
+        if (!force && !transitionActive) return;
+        transitionActive = false;
         AndroidMotion.Reset(primary);
         AndroidMotion.Reset(translation);
         AndroidMotion.Reset(next);

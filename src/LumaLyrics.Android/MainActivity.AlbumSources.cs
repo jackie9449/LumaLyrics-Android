@@ -58,18 +58,23 @@ public sealed partial class MainActivity
             else runtime.AlbumApply.Dismiss();
         });
         Track? displayed = null;
-        long revision = -1;
+        long renderedRevision = -1;
         return () =>
         {
             var track = runtime.CurrentTrack;
-            if (track != displayed || revision != runtime.AlbumPreferenceRevision)
+            long revision = runtime.AlbumPreferenceRevision;
+            if (track != displayed || revision != renderedRevision)
             {
-                revision = runtime.AlbumPreferenceRevision;
-                displayed = track;
+                Show(preferences, false);
                 preferences.RemoveAllViews();
-                var pref = runtime.GetAlbumSourcePreference(track);
-                AlbumPreferenceBar(preferences,pref);
-                Show(preferences,pref != null);
+                renderedRevision = -1;
+                if (runtime.TryGetAlbumSourcePreference(track, out var pref))
+                {
+                    displayed = track;
+                    renderedRevision = revision;
+                    AlbumPreferenceBar(preferences, pref);
+                    Show(preferences, pref != null);
+                }
             }
             var state = runtime.AlbumApply.Progress;
             Show(progress,state != null);
@@ -84,19 +89,34 @@ public sealed partial class MainActivity
         var card = CardIn(parent,"专辑来源偏好");
         var list = Column();
         card.AddView(list,-1,-2);
-        long revision = -1;
-        return () =>
+        long renderedRevision = -1;
+        bool expanded = false, renderedExpanded = false;
+        Show(card, false);
+        return RefreshList;
+
+        void RefreshList()
         {
-            if (revision == runtime.AlbumPreferenceRevision) return;
-            revision = runtime.AlbumPreferenceRevision;
-            var prefs = runtime.GetAlbumSourcePreferences();
+            long revision = runtime.AlbumPreferenceRevision;
+            if (!runtime.TryGetAlbumSourcePreferences(out var prefs) ||
+                (renderedRevision == revision && renderedExpanded == expanded)) return;
+            renderedRevision = revision;
+            renderedExpanded = expanded;
             list.RemoveAllViews();
-            foreach (var pref in prefs) AlbumPreferenceBar(list,pref,library:true);
-            Show(card,prefs.Count > 0);
-        };
+            int count = expanded ? prefs.Count : Math.Min(20, prefs.Count);
+            for (int i = 0; i < count; i++) AlbumPreferenceBar(list, prefs[i], library: true);
+            if (prefs.Count > 20)
+            {
+                CompactButton(Row(list), expanded ? "收起偏好列表" : $"展开其余 {prefs.Count - 20} 条", () =>
+                {
+                    expanded = !expanded;
+                    RefreshList();
+                }, trackTheme: false);
+            }
+            Show(card, prefs.Count > 0);
+        }
     }
 
-    private sealed record AlbumOption(string Text, Func<CancellationToken,Task> Submit,
+    private sealed record AlbumOption(string Text, Func<CancellationToken, Task<AlbumSourceStartResult>> Submit,
         bool Tonal = true, string? Reason = null);
 
     private void ConfirmAlbum(Track target, string source, string explanation, params AlbumOption[] options)
@@ -147,11 +167,13 @@ public sealed partial class MainActivity
             Set(status,"正在保存当前曲目…");
             try
             {
-                await option.Submit(lifetime.Token);
+                var result = await option.Submit(lifetime.Token);
                 if (dismissed || IsDestroyed) return;
                 dialog.Dismiss();
                 if (manualLyricsDialog == parent) parent.Dismiss();
-                ToastText($"已保存当前曲目，正在后台应用到《{target.Album}》");
+                ToastText(result == AlbumSourceStartResult.Started
+                    ? $"已保存当前曲目，正在后台应用到《{target.Album}》"
+                    : "已保存当前曲目与专辑偏好；已开启仅 Wi-Fi 获取，当前未连接 Wi-Fi");
             }
             catch (OperationCanceledException) when (dismissed) { }
             catch (Exception e) when (IsManualWriteFailure(e) || e is System.Text.Json.JsonException or ArgumentException)
@@ -168,7 +190,7 @@ public sealed partial class MainActivity
 
     private void ConfirmAlbumLyrics(Track target, LyricsCandidate candidate, AlbumLyricSource source)
     {
-        Task Apply(AlbumSourceApplyMode mode,CancellationToken token) =>
+        Task<AlbumSourceStartResult> Apply(AlbumSourceApplyMode mode,CancellationToken token) =>
             runtime.ApplyManualLyricsToAlbumAsync(target,candidate,mode,token);
         if (!SupportsTranslation(source))
             ConfirmAlbum(target,DisplayName(source),

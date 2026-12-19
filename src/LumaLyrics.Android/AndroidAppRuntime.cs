@@ -41,6 +41,10 @@ public sealed partial record AndroidSettings
     public float? LandscapeOverlayYFraction { get; init; }
     public int? OverlayX { get; init; }
     public int? OverlayY { get; init; }
+    public int? OverlayViewportHeight { get; init; }
+    public float? OverlayViewportDensity { get; init; }
+    public int? LandscapeOverlayViewportHeight { get; init; }
+    public float? LandscapeOverlayViewportDensity { get; init; }
     public string PreferredPackage { get; init; } = "com.apple.android.music";
     public bool BatchWifiOnly { get; init; }
     public bool BatchPrefetchTranslations { get; init; }
@@ -83,21 +87,74 @@ public sealed class PlaybackHistoryStore
 {
     private readonly string path;
     private readonly HashSet<Track> tracks;
+    private readonly AppLog log;
+    private readonly object sync = new();
+    private bool dirty;
+    private bool writing;
 
     public PlaybackHistoryStore(string root, AppLog log)
     {
+        this.log = log;
         path = Path.Combine(root, "playback-history.json");
         tracks = new(AndroidData.Read<Track[]>(path, [], log));
     }
 
     public void Add(Track track)
     {
-        if (!tracks.Add(track)) return;
-        try { AndroidData.Write(path, tracks); }
-        catch { tracks.Remove(track); throw; }
+        bool start;
+        lock (sync)
+        {
+            if (!tracks.Add(track)) return;
+            dirty = true;
+            start = !writing;
+            if (start) writing = true;
+        }
+        if (start) _ = Task.Run(FlushLoop);
     }
 
-    public Track[] Snapshot() => tracks.ToArray();
+    public Track[] Snapshot()
+    {
+        lock (sync) return tracks.ToArray();
+    }
+
+    private void FlushLoop()
+    {
+        bool released = false;
+        try
+        {
+            while (true)
+            {
+                Track[] snapshot;
+                lock (sync)
+                {
+                    if (!dirty)
+                    {
+                        writing = false;
+                        released = true;
+                        return;
+                    }
+                    snapshot = tracks.ToArray();
+                    dirty = false;
+                }
+                try { AndroidData.Write(path, snapshot); }
+                catch (Exception e) { log.Warn("AndroidData", "Could not persist playback history.", e); }
+            }
+        }
+        finally
+        {
+            // A normal exit may already have handed ownership to a new writer.
+            if (!released)
+            {
+                bool restart;
+                lock (sync)
+                {
+                    restart = dirty;
+                    if (!restart) writing = false;
+                }
+                if (restart) _ = Task.Run(FlushLoop);
+            }
+        }
+    }
 }
 
 // The activity, service and media callbacks share the main looper. Each lookup
@@ -121,6 +178,8 @@ public sealed partial class AndroidAppRuntime
     private PlaybackSnapshot? media;
     private LyricsBinding? binding;
     private LyricsDocument? document;
+    private string? cachedPlainRaw;
+    private string cachedPlainFirstLine = "";
     private ChineseTranslation? translation;
     private string status = "等待播放器";
     private bool preserveOriginalScript;
@@ -142,6 +201,21 @@ public sealed partial class AndroidAppRuntime
             : Math.Clamp((int)Math.Round(Settings.OverlayWidthPercent * 0.62), 35, 72))
         : Math.Clamp(Settings.OverlayWidthPercent, 45, 100);
     public AndroidMediaSessionSource Media { get; }
+    private readonly object mediaConsumerGate = new();
+    private int mediaConsumers;
+
+    public void AcquireMediaConsumer()
+    {
+        lock (mediaConsumerGate)
+            if (++mediaConsumers == 1) Media.SetActiveMode(true);
+    }
+
+    public void ReleaseMediaConsumer()
+    {
+        lock (mediaConsumerGate)
+            if (mediaConsumers > 0 && --mediaConsumers == 0) Media.SetActiveMode(false);
+    }
+
     public AndroidBatchPrefetchController Batch { get; }
     public AndroidFontPackDownloader FontPacks { get; }
     public bool OverlayRunning { get; internal set; }
@@ -202,9 +276,11 @@ public sealed partial class AndroidAppRuntime
         Media = new(context, Log, () => Settings.PreferredPackage);
         albumApplier = new(DataRoot,provider,sharedLookup);
         Batch = new(context, databasePath, provider, history, Log, () => Volatile.Read(ref foregroundLookup) != 0,
-            translationLookup, anchoredAlbum, albumApplier, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations, () => Media.Latest?.Track);
+            translationLookup, anchoredAlbum, albumApplier, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations, () => Media.Latest?.Track,
+            EnsureOverridesFlushedAsync, () => !HasPendingOverrideProtection);
         AlbumApply = new(albumApplier, new AppleAlbumCatalog(log:Log), history,
-            () => Volatile.Read(ref foregroundLookup) != 0, () => Settings.BatchWifiOnly, Batch.IsOnWifi, main, Log);
+            () => Volatile.Read(ref foregroundLookup) != 0, () => Settings.BatchWifiOnly, Batch.IsOnWifi, main, Log,
+            DataRoot, EnsureOverridesFlushedAsync, () => HasPendingOverrideProtection);
         AlbumApply.TrackUpdated += (track, originalChanged) =>
         {
             if (IsCurrentTrack(track)) BeginLookup(keepDisplay: !originalChanged);
@@ -227,6 +303,7 @@ public sealed partial class AndroidAppRuntime
         Media.Changed += OnMediaChanged;
         Media.DiagnosticsChanged += Notify;
         _ = Media.StartAsync();
+        main.Post(TryResumePendingAlbumApply);
     }
 
     private static string GetAppVersionLabel(Context context)
@@ -692,11 +769,7 @@ public sealed partial class AndroidAppRuntime
         if (snapshot is null || snapshot.Quality == PositionQuality.Unavailable) clock.Invalidate();
         if (newRecording)
         {
-            if (snapshot is not null)
-            {
-                try { history.Add(snapshot.Track); }
-                catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Warn("AndroidData", "Could not save playback history.", e); }
-            }
+            if (snapshot is not null) history.Add(snapshot.Track);
             BeginLookup();
         }
         Notify();
@@ -734,13 +807,18 @@ public sealed partial class AndroidAppRuntime
                 Interlocked.Increment(ref foregroundLookup);
                 try
                 {
-                    var applied = await albumApplier.TryApplyOriginalPreferenceOnPlaybackAsync(track, token, () => version.IsCurrent(id));
-                    token.ThrowIfCancellationRequested();
-                    if (applied.Updated)
+                    if (await EnsureOverridesFlushedAsync(token))
                     {
-                        current = lyrics.Find(track);
-                        PublishBinding(current, "");
+                        var applied = await albumApplier.TryApplyOriginalPreferenceOnPlaybackAsync(track, token,
+                            () => version.IsCurrent(id) && !HasPendingOverrideProtection);
+                        token.ThrowIfCancellationRequested();
+                        if (applied.Updated)
+                        {
+                            current = lyrics.Find(track);
+                            PublishBinding(current, "");
+                        }
                     }
+                    else Log.Warn("AndroidAlbum", "Skipped original preference during playback: pending overrides.");
                 }
                 finally { Interlocked.Decrement(ref foregroundLookup); }
                 if (current is null || current.StaticFallback)
@@ -782,10 +860,14 @@ public sealed partial class AndroidAppRuntime
                     Interlocked.Increment(ref foregroundLookup);
                     try
                     {
-                        var applied = await albumApplier.TryApplyTranslationPreferenceOnPlaybackAsync(track, showTranslation, token,
-                            () => version.IsCurrent(id));
-                        token.ThrowIfCancellationRequested();
-                        if (applied.Updated) active = translations.FindActive(track, original);
+                        if (await EnsureOverridesFlushedAsync(token))
+                        {
+                            var applied = await albumApplier.TryApplyTranslationPreferenceOnPlaybackAsync(track, showTranslation, token,
+                                () => version.IsCurrent(id) && !HasPendingOverrideProtection);
+                            token.ThrowIfCancellationRequested();
+                            if (applied.Updated) active = translations.FindActive(track, original);
+                        }
+                        else Log.Warn("AndroidAlbum", "Skipped translation preference during playback: pending overrides.");
                     }
                     finally { Interlocked.Decrement(ref foregroundLookup); }
                     if (active is null || (!active.Record.Manual && OfflineTranslationWorkflow.IsMachine(active.Record.Translation)))
@@ -899,7 +981,12 @@ public sealed partial class AndroidAppRuntime
         string primary = "", next = "", translated = "";
         if (binding?.Plain == true)
         {
-            primary = binding.Raw.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+            if (cachedPlainRaw != binding.Raw)
+            {
+                cachedPlainFirstLine = binding.Raw.Split('\n', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries).FirstOrDefault() ?? "";
+                cachedPlainRaw = binding.Raw;
+            }
+            primary = cachedPlainFirstLine;
         }
         else if (document is { IsSynced: true } && position is double time)
         {
@@ -916,6 +1003,26 @@ public sealed partial class AndroidAppRuntime
             : binding?.Plain == true ? "静态歌词" : status;
         return new(Display(primary, preserveOriginalScript, ref primaryDisplay), Display(translated, false, ref translationDisplay),
             Display(next, preserveOriginalScript, ref nextDisplay), false, message, track, playing, position);
+    }
+
+    public long NextOverlayDelayMs(LyricRenderFrame frame, long? blankRemainingMs = null)
+    {
+        long delay = 250;
+        if (frame.PlayState == PlayState.Playing && !frame.Instrumental &&
+            binding is { Plain: false } && document is { IsSynced: true } && frame.PositionMs is double time)
+        {
+            int next = document.FindIndex(time, binding.OffsetMs, Settings.GlobalOffsetMs) + 1;
+            if (next < document.Groups.Count)
+            {
+                double deltaMs = document.Groups[next].TimeMs + document.FileOffsetMs + binding.OffsetMs + Settings.GlobalOffsetMs - time;
+                double rate = media?.Rate is > 0 and <= 4 ? media.Rate.Value : 1.0;
+                double waitMs = deltaMs / rate;
+                delay = waitMs > 120 ? Math.Clamp((long)(waitMs - 60), 33, 250) : 33;
+            }
+        }
+        if (blankRemainingMs is long remaining && remaining > 0)
+            delay = Math.Min(delay, Math.Max(33L, remaining));
+        return delay;
     }
 
     public ImmersiveLyricFrame ImmersiveFrame()

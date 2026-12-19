@@ -475,10 +475,32 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
     public TransportGlyph TransportIcon(string action, Color color) => new(action, color, Dp(22));
 
-    internal sealed class TransportGlyph(string action, Color color, int size) : Drawable
+    internal sealed class TransportGlyph : Drawable
     {
+        private readonly string action;
+        private readonly Color color;
+        private readonly int size;
+        private readonly Paint paint;
+        private readonly global::Android.Graphics.Path? triangle;
+        private bool disposed;
         private float scale = 1f;
         private int opacity = 255;
+
+        public TransportGlyph(string action, Color color, int size)
+        {
+            this.action = action;
+            this.color = color;
+            this.size = size;
+            paint = new Paint(PaintFlags.AntiAlias) { Color = color };
+            if (action == "pause") return;
+            triangle = new global::Android.Graphics.Path();
+            float left = action == "play" ? 7 : 4;
+            triangle.MoveTo(left, 4.5f);
+            triangle.LineTo(left + 12, 12);
+            triangle.LineTo(left, 19.5f);
+            triangle.Close();
+        }
+
         public override int IntrinsicWidth => size;
         public override int IntrinsicHeight => size;
         public override int Opacity => (int)Format.Translucent;
@@ -491,39 +513,48 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
 
         public void SetPulse(float value)
         {
+            if (disposed) return;
             scale = .84f + .16f * value;
             SetAlpha((int)Math.Round(255 * (.55f + .45f * value)));
         }
 
         public override void Draw(Canvas canvas)
         {
-            using var paint = new Paint(PaintFlags.AntiAlias) { Color = color, Alpha = color.A * opacity / 255 };
-            using var triangle = new global::Android.Graphics.Path();
+            if (disposed) return;
+            paint.Alpha = color.A * opacity / 255;
             int saved = canvas.Save();
-            canvas.Translate(Bounds.Left, Bounds.Top);
-            canvas.Scale(Bounds.Width() / 24f, Bounds.Height() / 24f);
-            canvas.Scale(scale, scale, 12f, 12f);
-            if (action == "pause")
+            try
             {
-                canvas.DrawRoundRect(6, 4, 10, 20, 1.25f, 1.25f, paint);
-                canvas.DrawRoundRect(14, 4, 18, 20, 1.25f, 1.25f, paint);
-            }
-            else
-            {
+                canvas.Translate(Bounds.Left, Bounds.Top);
+                canvas.Scale(Bounds.Width() / 24f, Bounds.Height() / 24f);
+                canvas.Scale(scale, scale, 12f, 12f);
+                if (triangle is null)
+                {
+                    canvas.DrawRoundRect(6, 4, 10, 20, 1.25f, 1.25f, paint);
+                    canvas.DrawRoundRect(14, 4, 18, 20, 1.25f, 1.25f, paint);
+                    return;
+                }
                 if (action == "previous")
                 {
                     canvas.Translate(24, 0);
                     canvas.Scale(-1, 1);
                 }
-                float left = action == "play" ? 7 : 4;
-                triangle.MoveTo(left, 4.5f);
-                triangle.LineTo(left + 12, 12);
-                triangle.LineTo(left, 19.5f);
-                triangle.Close();
                 canvas.DrawPath(triangle, paint);
                 if (action != "play") canvas.DrawRoundRect(17, 4.5f, 20, 19.5f, 1, 1, paint);
             }
-            canvas.RestoreToCount(saved);
+            finally { canvas.RestoreToCount(saved); }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposed) return;
+            disposed = true;
+            if (disposing)
+            {
+                triangle?.Dispose();
+                paint.Dispose();
+            }
+            base.Dispose(disposing);
         }
     }
 

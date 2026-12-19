@@ -584,7 +584,7 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
     private bool captureEnabled, isCapturing, captureFailed, lensNotifyQueued;
     private bool backdropDirty = true, captureCooldownQueued;
     private long lastCaptureUptimeMs;
-    private (int Left, int Top, int Right, int Bottom) capturedBounds;
+    private (int Left, int Top, int Right, int Bottom)[] capturedRects = [];
     public LiquidAtmosphereDrawable? Atmosphere { get; set; }
     public bool HasBackdrop { get; private set; }
     public long BackdropGeneration { get; private set; }
@@ -674,23 +674,36 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
         backdropDirty = false;
         lastCaptureUptimeMs = now;
 
-        using var captureRect = new Rect();
+        using var unionRect = new Rect();
+        using var rect = new Rect();
+        var lensRects = new List<(int Left, int Top, int Right, int Bottom)>();
+        long sumArea = 0;
+        int margin = (int)MathF.Ceiling(32f * Resources!.DisplayMetrics!.Density);
         foreach (var lens in lenses)
         {
             if (!lens.WantsBackdrop) continue;
             var (x, y) = lens.SceneOffset();
-            captureRect.Union((int)MathF.Floor(-x), (int)MathF.Floor(-y),
+            rect.Set((int)MathF.Floor(-x), (int)MathF.Floor(-y),
                 (int)MathF.Ceiling(lens.Width - x), (int)MathF.Ceiling(lens.Height - y));
+            rect.Inset(-margin, -margin);
+            if (!rect.Intersect(0, 0, Width, Height) || rect.IsEmpty) continue;
+            lensRects.Add((rect.Left, rect.Top, rect.Right, rect.Bottom));
+            unionRect.Union(rect);
+            sumArea += (long)rect.Width() * rect.Height();
         }
-        if (captureRect.IsEmpty) return;
-        int margin = (int)MathF.Ceiling(32f * Resources!.DisplayMetrics!.Density);
-        captureRect.Inset(-margin, -margin);
-        if (captureRect.Intersect(0, 0, Width, Height)) CaptureBackdrop(captureRect);
+        if (lensRects.Count == 0) return;
+        long unionArea = (long)unionRect.Width() * unionRect.Height();
+        CaptureBackdrop(unionRect, lensRects, useClipPath: lensRects.Count >= 2 && sumArea < unionArea * 0.65);
     }
 
-    internal bool CoversLens(float left, float top, int width, int height) =>
-        HasBackdrop && left >= capturedBounds.Left && top >= capturedBounds.Top
-        && left + width <= capturedBounds.Right && top + height <= capturedBounds.Bottom;
+    internal bool CoversLens(float left, float top, int width, int height)
+    {
+        if (!HasBackdrop) return false;
+        foreach (var rect in capturedRects)
+            if (left >= rect.Left && top >= rect.Top && left + width <= rect.Right && top + height <= rect.Bottom)
+                return true;
+        return false;
+    }
 
     private void DrawAtmosphere(Canvas canvas)
     {
@@ -700,7 +713,7 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     [SupportedOSPlatform("android31.0")]
-    private void CaptureBackdrop(Rect captureRect)
+    private void CaptureBackdrop(Rect unionRect, List<(int Left, int Top, int Right, int Bottom)> lensRects, bool useClipPath)
     {
         isCapturing = true;
         try
@@ -710,12 +723,21 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
             var recording = node.BeginRecording(Width, Height);
             try
             {
-                recording.ClipRect(captureRect);
+                if (useClipPath)
+                {
+                    using var clipPath = new Path();
+                    clipPath.SetFillType(Path.FillType.Winding!);
+                    foreach (var rect in lensRects)
+                        clipPath.AddRect(rect.Left, rect.Top, rect.Right, rect.Bottom, Path.Direction.Cw!);
+                    recording.ClipPath(clipPath);
+                }
+                else recording.ClipRect(unionRect);
                 DrawAtmosphere(recording);
                 base.DispatchDraw(recording);
             }
             finally { node.EndRecording(); }
-            capturedBounds = (captureRect.Left, captureRect.Top, captureRect.Right, captureRect.Bottom);
+            capturedRects = useClipPath ? [.. lensRects] :
+                [(unionRect.Left, unionRect.Top, unionRect.Right, unionRect.Bottom)];
             BackdropGeneration++;
             HasBackdrop = true;
             QueueLensRefresh();
@@ -744,6 +766,7 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
     private void ReleaseBackdrop()
     {
         HasBackdrop = false;
+        capturedRects = [];
         backdropDirty = true;
         foreach (var lens in lenses) lens.OnBackdropReleased();
         backdropNode?.DiscardDisplayList();

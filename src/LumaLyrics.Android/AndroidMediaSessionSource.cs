@@ -11,11 +11,26 @@ using PlayState = LumaLyrics.Core.PlayState;
 
 namespace LumaLyrics.Android;
 
-public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<string> preferredPackage) : IPlaybackSource
+public sealed class AndroidMediaSessionSource : IPlaybackSource
 {
     private readonly Handler handler = new(Looper.MainLooper!);
-    private readonly MediaSessionManager manager = (MediaSessionManager)context.GetSystemService(Context.MediaSessionService)!;
-    private readonly NotificationManager notifications = (NotificationManager)context.GetSystemService(Context.NotificationService)!;
+    private readonly MediaSessionManager manager;
+    private readonly NotificationManager notifications;
+    private readonly AppLog log;
+    private readonly Func<string> preferredPackage;
+    private readonly Java.Lang.Runnable pollRunnable;
+    private const long ActivePollMs = 1000, IdlePollMs = 15000;
+    private bool activeMode;
+
+    public AndroidMediaSessionSource(Context context, AppLog log, Func<string> preferredPackage)
+    {
+        this.log = log;
+        this.preferredPackage = preferredPackage;
+        manager = (MediaSessionManager)context.GetSystemService(Context.MediaSessionService)!;
+        notifications = (NotificationManager)context.GetSystemService(Context.NotificationService)!;
+        pollRunnable = new(Poll);
+    }
+
     private SessionListener? listener;
     private ControllerCallback? callback;
     private MediaController? controller;
@@ -48,7 +63,17 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
     {
         if (listener is null) return;
         Refresh();
-        handler.PostDelayed(Poll, 1000);
+        handler.PostDelayed(pollRunnable, activeMode ? ActivePollMs : IdlePollMs);
+    }
+
+    public void SetActiveMode(bool active)
+    {
+        if (activeMode == active) return;
+        activeMode = active;
+        if (listener is null) return;
+        handler.RemoveCallbacks(pollRunnable);
+        if (active) Refresh();
+        handler.PostDelayed(pollRunnable, active ? ActivePollMs : IdlePollMs);
     }
 
     internal void Refresh() => Refresh(false);
@@ -268,6 +293,7 @@ public sealed class AndroidMediaSessionSource(Context context, AppLog log, Func<
     {
         LyricsNotificationListenerService.ConnectionChanged -= Refresh;
         handler.RemoveCallbacksAndMessages(null);
+        pollRunnable.Dispose();
         UnregisterListener();
         listener = null;
         Select(null);

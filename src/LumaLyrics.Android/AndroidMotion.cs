@@ -14,6 +14,7 @@ internal static class AndroidMotion
     public static LinearInterpolator Linear { get; } = new();
     public static bool SystemEnabled => ValueAnimator.AreAnimatorsEnabled();
     private static readonly ConditionalWeakTable<View, object> pressScales = new();
+    private static readonly ConditionalWeakTable<ValueAnimator, StrongBox<int>> ProgressTargets = new();
 
     public static void AttachPressScale(View view, float pressedScale = .95f, long durationMs = 100)
     {
@@ -93,14 +94,24 @@ internal static class AndroidMotion
     public static void AnimateProgress(ProgressBar bar, int target, bool snap, ref ValueAnimator? animator,
         long durationMs = 210, Action<ValueAnimator>? completed = null)
     {
+        if (snap || !SystemEnabled || !bar.IsShown)
+        {
+            Cancel(ref animator);
+            if (bar.Progress != target) bar.Progress = target;
+            return;
+        }
+        if (animator is not null && animator.IsRunning &&
+            ProgressTargets.TryGetValue(animator, out var activeTarget) && activeTarget.Value == target) return;
+        if (animator is null && bar.Progress == target) return;
         Cancel(ref animator);
         int current = bar.Progress;
-        if (snap || !SystemEnabled || target <= current || target - current > bar.Max * .08)
+        if (target <= current || target - current > bar.Max * .08)
         {
             bar.Progress = target;
             return;
         }
         var motion = animator = ValueAnimator.OfInt(current, target)!;
+        ProgressTargets.AddOrUpdate(motion, new StrongBox<int>(target));
         motion.SetInterpolator(Linear);
         motion.SetDuration(durationMs);
         motion.Update += (_, _) => bar.Progress = ((Java.Lang.Integer)motion.AnimatedValue!).IntValue();

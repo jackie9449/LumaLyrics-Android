@@ -2,7 +2,6 @@ using Android.Content;
 using Android.Graphics;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
-using System.Collections.Concurrent;
 using System.IO.Compression;
 using System.Text;
 using Path = System.IO.Path;
@@ -25,14 +24,53 @@ public static class AndroidOverlayFonts
          "STSong", "SourceHanSans", "SourceHanSerif", "SamsungOne", "Hiragino", "Motoya", "BIZUD", "Nanum",
          "HarmonyOS", "OnePlus", "SourceHan", "NotoSerif", "Flyme", "ColorOS", "HonorSans"];
     private static readonly Lazy<IReadOnlyDictionary<string, string>> VendorFonts = new(ReadVendorFonts);
-    private static readonly ConcurrentDictionary<(string Root, string FontId, string LanguageTag), bool> GlyphCoverage = new();
+    private static readonly LruCache<(string Root, string FontId, string LanguageTag), bool> GlyphCoverage = new(2048);
     private const int TypefaceCacheLimit = 256;
     private const int MinimumFontBytes = 1024;
     private const int MaximumFontBytes = 32 * 1024 * 1024;
     private const int MaximumArchiveFonts = 64;
     private const long MaximumArchiveBytes = MaximumArchiveFonts * (MaximumFontBytes + 64 * 1024L);
     private static readonly object CacheGate = new();
-    private static readonly ConcurrentDictionary<(string DataRoot, string FontId, string Weight), Typeface> TypefaceCache = new();
+    private static readonly LruCache<(string DataRoot, string FontId, string Weight), Typeface> TypefaceCache = new(TypefaceCacheLimit);
+
+    // All operations, including recency updates, run under CacheGate.
+    private sealed class LruCache<TKey, TValue>(int limit) where TKey : notnull
+    {
+        private readonly Dictionary<TKey, LinkedListNode<(TKey Key, TValue Value)>> entries = new();
+        private readonly LinkedList<(TKey Key, TValue Value)> order = new();
+
+        public bool TryGetValue(TKey key, out TValue value)
+        {
+            if (!entries.TryGetValue(key, out var node))
+            {
+                value = default!;
+                return false;
+            }
+            order.Remove(node);
+            order.AddFirst(node);
+            value = node.Value.Value;
+            return true;
+        }
+
+        public TValue GetOrAdd(TKey key, TValue value)
+        {
+            if (TryGetValue(key, out var cached)) return cached;
+            entries.Add(key, order.AddFirst((key, value)));
+            if (entries.Count > limit)
+            {
+                entries.Remove(order.Last!.Value.Key);
+                order.RemoveLast();
+            }
+            return value;
+        }
+
+        public void Clear()
+        {
+            entries.Clear();
+            order.Clear();
+        }
+    }
+
     private static int cacheVersion;
     private static readonly Lazy<HashSet<string>> InstalledFallbacks = new(() => LyricFontLanguages.All
         .Select(language => language.Fallback).Distinct(StringComparer.Ordinal)
@@ -54,9 +92,17 @@ public static class AndroidOverlayFonts
     {
         if (string.IsNullOrWhiteSpace(fontId)) return false;
         var key = (dataRoot, fontId, languageTag);
-        if (GlyphCoverage.TryGetValue(key, out bool cached)) return cached;
-        if (GlyphCoverage.Count >= 2048) GlyphCoverage.Clear();
-        return GlyphCoverage.GetOrAdd(key, static key =>
+        int version;
+        lock (CacheGate)
+        {
+            if (GlyphCoverage.TryGetValue(key, out bool cached)) return cached;
+            version = cacheVersion;
+        }
+        bool result = CheckCoverage();
+        lock (CacheGate)
+            return version == cacheVersion ? GlyphCoverage.GetOrAdd(key, result) : result;
+
+        bool CheckCoverage()
         {
             var (root, id, tag) = key;
             try
@@ -70,7 +116,7 @@ public static class AndroidOverlayFonts
                 return alphabet.Length > 0 && alphabet.Count(rune => paint.HasGlyph(rune.ToString())) * 100 >= alphabet.Length * 85;
             }
             catch (Java.Lang.RuntimeException) { return false; }
-        });
+        }
     }
 
     private static string[] FontFiles(string directory)
@@ -185,8 +231,11 @@ public static class AndroidOverlayFonts
     public static string[] GetDownloadedPackIds(string dataRoot) => AndroidOverlayFontCatalog.Downloadable
         .Where(spec => IsDownloadedPackAvailable(dataRoot, spec)).Select(spec => spec.Id).ToArray();
 
-    public static bool TryGetCachedTypeface(string? fontId, string weight, string dataRoot, out Typeface? typeface) =>
-        TypefaceCache.TryGetValue((dataRoot, fontId ?? "", weight), out typeface);
+    public static bool TryGetCachedTypeface(string? fontId, string weight, string dataRoot, out Typeface? typeface)
+    {
+        lock (CacheGate)
+            return TypefaceCache.TryGetValue((dataRoot, fontId ?? "", weight), out typeface);
+    }
 
     public static void InvalidateCache()
     {
@@ -194,15 +243,19 @@ public static class AndroidOverlayFonts
         {
             cacheVersion++;
             TypefaceCache.Clear();
+            GlyphCoverage.Clear();
         }
-        GlyphCoverage.Clear();
     }
 
     public static Typeface ResolveTypeface(string? fontId, string weight, string dataRoot)
     {
         var key = (dataRoot, fontId ?? "", weight);
-        if (TypefaceCache.TryGetValue(key, out var cached)) return cached;
-        int version = Volatile.Read(ref cacheVersion);
+        int version;
+        lock (CacheGate)
+        {
+            if (TypefaceCache.TryGetValue(key, out var cached)) return cached;
+            version = cacheVersion;
+        }
         int numericWeight = weight switch { "Medium" => 500, "SemiBold" => 600, "Bold" => 700, "Black" => 900, _ => 400 };
         var spec = AndroidOverlayFontCatalog.FindBuiltIn(fontId);
         int effectiveWeight = spec?.FixedWeight ?? numericWeight;
@@ -211,12 +264,8 @@ public static class AndroidOverlayFonts
         var resolved = Typeface.Create(face ?? Typeface.Default, effectiveWeight, false) ?? Typeface.Default!;
         lock (CacheGate)
         {
-            if (version != cacheVersion) return resolved;
-            if (TypefaceCache.TryGetValue(key, out cached)) return cached;
-            if (TypefaceCache.Count >= TypefaceCacheLimit) TypefaceCache.Clear();
-            TypefaceCache.TryAdd(key, resolved);
+            return version == cacheVersion ? TypefaceCache.GetOrAdd(key, resolved) : resolved;
         }
-        return resolved;
     }
 
     private static Typeface? LoadTypeface(string fontId, OverlayFontSpec? spec, int weight, string dataRoot,

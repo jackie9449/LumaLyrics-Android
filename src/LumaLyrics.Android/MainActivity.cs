@@ -32,7 +32,35 @@ public sealed partial class MainActivity : Activity
     private readonly List<Action> styles = [];
     private readonly List<Action> pageMotionCleanup = [];
     private readonly HashSet<View> dialogMotion = [];
-    private readonly int[] positions = new int[3];
+    private readonly int[] portraitPositions = new int[3];
+    private readonly int[] landscapePositions = new int[3];
+    private int[] PositionsFor(bool landscape) => landscape ? landscapePositions : portraitPositions;
+    private bool mediaConsumerHeld;
+    private enum ActivePickerKind { None, ManualLyrics, ManualTranslation, FontPicker }
+    private sealed record ManualLyricsRestore(Track Target, string Query, string SourceFilter, string SourceLabel)
+    {
+        public required string Artist { get; init; }
+        public bool? IsManual { get; init; }
+    }
+    private sealed record ManualTranslationRestore(Track Target, string Query, CommunityTranslationSource? Source)
+    {
+        public required string Artist { get; init; }
+    }
+    private sealed record FontPickerRestore(string LanguageTag, bool Adding, string? ImmersiveThemeId, string Query);
+    private ActivePickerKind activePickerKind;
+    private Func<object?>? activePickerCapture;
+    private Action<string>? activeOverlayPreviewLanguage;
+
+    private void ClearPicker(ActivePickerKind kind)
+    {
+        if (activePickerKind != kind) return;
+        activePickerKind = ActivePickerKind.None;
+        activePickerCapture = null;
+    }
+
+    private static bool SamePickerTrack(Track left, Track right) =>
+        TrackMetadata.FromAppleSession(left).Fingerprint == TrackMetadata.FromAppleSession(right).Fingerprint;
+
     private AndroidAppRuntime runtime = null!;
     private AndroidThemeRenderer theme = null!;
     private LinearLayout root = null!, body = null!;
@@ -54,6 +82,8 @@ public sealed partial class MainActivity : Activity
     private ValueAnimator? atmosphereAnimator;
     private AndroidSettings? lastSettings;
     private int page, source, libraryFilter;
+    private string? pendingBatchPermissionSource;
+    private Action? updateBatchSourceUi;
     private int? previousPage;
     private PageShell? shell;
 
@@ -94,6 +124,7 @@ public sealed partial class MainActivity : Activity
         source = state?.GetString("batchSource") is { } sourceKey
             ? Math.Max(0, Array.IndexOf(Sources, sourceKey))
             : legacySource is >= 1 and <= 3 ? legacySource + 1 : 0;
+        pendingBatchPermissionSource = state?.GetString("pendingBatchPermissionSource");
         libraryFilter = Math.Clamp(state?.GetInt("libraryFilter") ?? 0, 0, LibraryFilterKeys.Length - 1);
         desktopPath = state?.GetString("desktopPath") ?? "";
         batchPath = state?.GetString("batchPath") ?? "";
@@ -103,7 +134,12 @@ public sealed partial class MainActivity : Activity
             (state?.GetBoolean("pendingImmersiveFont") == true ? ImmersiveFontProfiles.CanonicalThemeId(runtime.Settings.UiTheme) : null);
         overlayEditorTab = state?.GetInt("overlayEditorTab") ?? 0;
         previewDesktop = state?.GetInt("previewDesktop") ?? 0;
-        if (state?.GetIntArray("positions") is { Length: 3 } savedPos) Array.Copy(savedPos, positions, 3);
+        if (state?.GetIntArray("positions") is { Length: 3 } savedPos)
+            Array.Copy(savedPos, PositionsFor(IsLandscape), 3);
+        if (state?.GetIntArray("portraitPositions") is { Length: 3 } portrait)
+            Array.Copy(portrait, portraitPositions, 3);
+        if (state?.GetIntArray("landscapePositions") is { Length: 3 } landscape)
+            Array.Copy(landscape, landscapePositions, 3);
         bool openLogs = Intent?.GetBooleanExtra("openLogs", false) == true;
         if (state is null || openLogs) ApplyPageIntent(Intent);
         immersiveManualDismissedLandscape = state?.GetBoolean("immersiveManualDismissedLandscape") == true && IsLandscape;
@@ -137,7 +173,7 @@ public sealed partial class MainActivity : Activity
         if (immersiveMode && navigating) ExitImmersiveMode(manual: true);
         else if (page != previous)
         {
-            positions[previous] = scroll.ScrollY;
+            PositionsFor(renderedLandscape)[previous] = scroll.ScrollY;
             Render(false);
         }
         if (intent?.GetBooleanExtra("focusOverlay", false) == true) FocusOverlayEditor();
@@ -173,7 +209,7 @@ public sealed partial class MainActivity : Activity
 
     protected override void OnSaveInstanceState(Bundle state)
     {
-        if (!immersiveMode && scroll is not null) positions[page] = scroll.ScrollY;
+        if (!immersiveMode && scroll is not null) PositionsFor(renderedLandscape)[page] = scroll.ScrollY;
         state.PutBoolean("immersiveMode", immersiveMode);
         state.PutBoolean("immersiveForcedLandscape", immersiveForcedLandscape);
         state.PutBoolean("immersiveForcedPortrait", immersiveForcedPortrait);
@@ -181,6 +217,7 @@ public sealed partial class MainActivity : Activity
         state.PutBoolean("immersiveManualDismissedLandscape", immersiveManualDismissedLandscape);
         state.PutInt("page", page);
         state.PutString("batchSource", Sources[source]);
+        state.PutString("pendingBatchPermissionSource", pendingBatchPermissionSource);
         state.PutInt("libraryFilter", libraryFilter);
         state.PutString("desktopPath", desktopPath);
         state.PutString("batchPath", batchPath);
@@ -189,13 +226,17 @@ public sealed partial class MainActivity : Activity
         state.PutString("pendingImmersiveFontThemeId", pendingImmersiveFontThemeId);
         state.PutInt("overlayEditorTab", overlayEditorTab);
         state.PutInt("previewDesktop", previewDesktop);
-        state.PutIntArray("positions", positions);
+        state.PutIntArray("portraitPositions", portraitPositions);
+        state.PutIntArray("landscapePositions", landscapePositions);
         base.OnSaveInstanceState(state);
     }
 
     public override void OnConfigurationChanged(global::Android.Content.Res.Configuration newConfig)
     {
         base.OnConfigurationChanged(newConfig);
+        if (!immersiveMode && scroll is not null) PositionsFor(renderedLandscape)[page] = scroll.ScrollY;
+        object? pendingRestore = albumApplyConfirmDialog is { IsShowing: true }
+            ? null : activePickerCapture?.Invoke();
         albumApplyConfirmDialog?.Dismiss();
         manualLyricsDialog?.Dismiss();
         fontPickerDialog?.Dismiss();
@@ -217,14 +258,30 @@ public sealed partial class MainActivity : Activity
             EnterImmersiveMode(forcedLandscape: false);
             return;
         }
-        if (renderedLandscape != IsLandscape) Array.Clear(positions);
-        else if (scroll is not null) positions[page] = scroll.ScrollY;
         Render(false);
+        if (immersiveMode || IsDestroyed || IsFinishing) return;
+        switch (pendingRestore)
+        {
+            case ManualLyricsRestore lyrics:
+                if ((page == 0 ? runtime.CurrentTrack : lyrics.Target) is { } lyricsTarget)
+                    OpenManualLyricsDialog(lyricsTarget, lyrics.IsManual, lyrics);
+                break;
+            case ManualTranslationRestore translation:
+                if ((page == 0 ? runtime.CurrentTrack : translation.Target) is { } translationTarget)
+                    OpenManualTranslationDialog(translationTarget, translation);
+                break;
+            case FontPickerRestore font:
+                ShowFontPickerDialog(font.LanguageTag,
+                    font.ImmersiveThemeId is not null ? _ => { } : tag => activeOverlayPreviewLanguage?.Invoke(tag),
+                    font.Adding, font.ImmersiveThemeId, font.Query);
+                break;
+        }
     }
 
     protected override void OnResume()
     {
         base.OnResume();
+        runtime.TryResumePendingAlbumApply();
         resumed = true;
         if (backdropHost is { } scene) scene.CaptureEnabled = true;
         if (immersiveMode)
@@ -238,6 +295,11 @@ public sealed partial class MainActivity : Activity
         runtime.AlbumApply.Changed += Refresh;
         runtime.FontPacks.Changed += RefreshFontPacks;
         RefreshFontPacks(runtime.FontPacks.Progress);
+        if (!mediaConsumerHeld)
+        {
+            mediaConsumerHeld = true;
+            runtime.AcquireMediaConsumer();
+        }
         runtime.Media.Refresh(requestRebindIfNeeded: true);
         Refresh();
         RefreshBatch();
@@ -266,11 +328,17 @@ public sealed partial class MainActivity : Activity
         runtime.AlbumApply.Changed -= Refresh;
         runtime.FontPacks.Changed -= RefreshFontPacks;
         runtime.PersistSettings();
+        if (mediaConsumerHeld)
+        {
+            mediaConsumerHeld = false;
+            runtime.ReleaseMediaConsumer();
+        }
         base.OnPause();
     }
 
     protected override void OnDestroy()
     {
+        activeOverlayPreviewLanguage = null;
         CancelMotion();
         ReleaseLiquidScene();
         pageMotionCleanup.Clear();
@@ -290,7 +358,7 @@ public sealed partial class MainActivity : Activity
     {
         if (!immersiveMode)
         {
-            if (scroll is not null) positions[page] = scroll.ScrollY;
+            if (scroll is not null) PositionsFor(renderedLandscape)[page] = scroll.ScrollY;
             CancelLibraryReads();
             pendingCacheRead = null;
             albumApplyConfirmDialog?.Dismiss();
@@ -300,6 +368,7 @@ public sealed partial class MainActivity : Activity
             CancelMotion();
             ReleaseLiquidScene();
             pageMotionCleanup.Clear();
+            activeOverlayPreviewLanguage = null;
             immersiveMode = true;
         }
 
@@ -492,7 +561,9 @@ public sealed partial class MainActivity : Activity
         bool motion = animate && AndroidMotion.SystemEnabled;
         styles.Clear();
         refresh = refreshHeader = tick = batchRefresh = reloadTrackList = null;
+        updateBatchSourceUi = null;
         fontPackRefresh = null;
+        activeOverlayPreviewLanguage = null;
         overlayEditor = null;
         lastSettings = null;
         theme = new(this, AppThemes.Find(runtime.Settings.UiTheme));
@@ -629,7 +700,7 @@ public sealed partial class MainActivity : Activity
         tick?.Invoke();
         lastSettings = runtime.Settings;
         var current = scroll;
-        int offset = positions[page];
+        int offset = PositionsFor(renderedLandscape)[page];
         if (offset != 0) current.Post(() => current.ScrollTo(0, offset));
         if (motion)
         {
@@ -883,7 +954,7 @@ public sealed partial class MainActivity : Activity
     private void SelectPage(int index)
     {
         if (page == index) return;
-        positions[page] = scroll.ScrollY;
+        PositionsFor(renderedLandscape)[page] = scroll.ScrollY;
         previousPage = page;
         page = index;
         if (RenderPageOnly()) previousPage = null;
@@ -909,7 +980,9 @@ public sealed partial class MainActivity : Activity
         }
         styles.RemoveRange(s.StyleCount, styles.Count - s.StyleCount);
         refresh = tick = batchRefresh = reloadTrackList = null;
+        updateBatchSourceUi = null;
         fontPackRefresh = null;
+        activeOverlayPreviewLanguage = null;
         overlayEditor = null;
         lastSettings = null;
 
@@ -938,7 +1011,7 @@ public sealed partial class MainActivity : Activity
         backdropHost?.NotifyBackdropChanged();
         lastSettings = runtime.Settings;
         var current = scroll;
-        int offset = positions[page];
+        int offset = PositionsFor(renderedLandscape)[page];
         if (offset != 0) current.Post(() => current.ScrollTo(0, offset));
         if (motion)
         {
@@ -963,7 +1036,7 @@ public sealed partial class MainActivity : Activity
         }
         if (AppThemes.Find(runtime.Settings.UiTheme).Id != theme.Theme.Id)
         {
-            positions[page] = scroll.ScrollY;
+            PositionsFor(renderedLandscape)[page] = scroll.ScrollY;
             Render(animate: true, themeChange: true);
             return;
         }
@@ -1075,7 +1148,8 @@ public sealed partial class MainActivity : Activity
         var transport = Row(hero);
         string PlaybackAction() => runtime.Media.Latest?.Status == PlayState.Playing ? "pause" : "play";
         var previous = TransportButton(transport, "上一首", () => "previous", () => Control("previous"));
-        var play = TransportButton(transport, "播放", PlaybackAction, () => Control(PlaybackAction()), primary: true);
+        var play = TransportButton(transport, "播放", PlaybackAction, () => Control(PlaybackAction()),
+            primary: true, beforeReplace: ResetPulse);
         var next = TransportButton(transport, "下一首", () => "next", () => Control("next"));
 
         var immersiveEntrances = Row(hero);
@@ -1225,7 +1299,7 @@ public sealed partial class MainActivity : Activity
         batchRefresh = RefreshAlbumButton;
 
         void RefreshAlbumButton() => Enable(prefetchAlbum,
-            runtime.Media.Latest?.Track is { Album.Length: > 0 } && !runtime.Batch.IsRunning);
+            AndroidBatchPrefetchController.HasValidAlbum(runtime.Media.Latest?.Track) && !runtime.Batch.IsRunning);
 
         void ResetPulse()
         {
@@ -1241,9 +1315,11 @@ public sealed partial class MainActivity : Activity
             int target = duration is > 0 && frame.PositionMs is double position
                 ? (int)Math.Clamp(position * 1000 / duration.Value, 0, 1000) : 0;
             bool newTrack = progressTrack != frame.CurrentTrack;
-            if (target != lastProgress || newTrack || (!AndroidMotion.SystemEnabled && progressAnimator is not null))
+            bool playing = frame.PlayState == PlayState.Playing;
+            bool forceSnap = newTrack || !playing || !AndroidMotion.SystemEnabled || !progress.IsShown;
+            if (target != lastProgress || newTrack || (forceSnap && progressAnimator is not null))
             {
-                AndroidMotion.AnimateProgress(progress, target, snap: newTrack || lastProgress < 0 || target < lastProgress,
+                AndroidMotion.AnimateProgress(progress, target, snap: forceSnap || lastProgress < 0 || target < lastProgress,
                     ref progressAnimator, completed: ended =>
                     {
                         if (ReferenceEquals(progressAnimator, ended)) progressAnimator = null;
@@ -1296,6 +1372,7 @@ public sealed partial class MainActivity : Activity
             RefreshSourcePreview();
         });
         Button(files, "选择清单文件", () => Choose(BatchDocument));
+        updateBatchSourceUi = UpdateSource;
         UpdateSource();
         var wifiToggle = Toggle(batch, "仅 Wi-Fi 下获取", s => s.BatchWifiOnly, (s, v) => s with { BatchWifiOnly = v });
         var translationToggle = Toggle(batch, "同时缓存社区中文译文", s => s.BatchPrefetchTranslations,
@@ -1508,8 +1585,8 @@ public sealed partial class MainActivity : Activity
 
         void UpdateSource()
         {
-            Show(files, source >= 3);
-            path.Hint = source == 4 ? "Library.musicdb 路径" : "JSON 清单路径";
+            Show(files, Sources[source] is "json" or "musicdb");
+            path.Hint = Sources[source] == "musicdb" ? "Library.musicdb 路径" : "JSON 清单路径";
             for (int i = 0; i < buttons.Length; i++) Select(buttons[i], i == source);
             Set(sourcePreview, "");
             RefreshSourcePreview();
@@ -1629,8 +1706,9 @@ public sealed partial class MainActivity : Activity
         _ => "待处理"
     };
 
-    private void OpenManualLyricsDialog(Track target, bool? isManual = null)
+    private void OpenManualLyricsDialog(Track target, bool? isManual = null, ManualLyricsRestore? restore = null)
     {
+        if (restore is not null && !SamePickerTrack(target, restore.Target)) return;
         albumApplyConfirmDialog?.Dismiss();
         manualLyricsDialog?.Dismiss();
         var content = Column();
@@ -1639,9 +1717,9 @@ public sealed partial class MainActivity : Activity
         Label(content, "手动搜词", 18, title: true).AccessibilityHeading = true;
         Label(content, $"{target.Title} · {target.Artist}", 12, muted: true);
         AlbumPreferenceBar(content, runtime.GetAlbumSourcePreference(target));
-        var titleInput = Input(content, "歌名", target.Title, trackTheme: false);
-        var artistInput = Input(content, "歌手 / 关键词", target.Artist, trackTheme: false);
-        string selectedSource = "all", selectedLabel = "全部来源";
+        var titleInput = Input(content, "歌名", restore?.Query ?? target.Title, trackTheme: false);
+        var artistInput = Input(content, "歌手 / 关键词", restore?.Artist ?? target.Artist, trackTheme: false);
+        string selectedSource = restore?.SourceFilter ?? "all", selectedLabel = restore?.SourceLabel ?? "全部来源";
         var sourceButton = Button(Row(content), selectedLabel, null, trackTheme: false);
         var sources = Column();
         content.AddView(sources, -1, -2);
@@ -1649,7 +1727,7 @@ public sealed partial class MainActivity : Activity
         var actions = Row(content);
         var search = Button(actions, "搜索", null, tone: ButtonTone.Tonal, trackTheme: false);
         var instrumental = Button(actions, "标记纯音乐", null, trackTheme: false);
-        var restore = (isManual ?? IsCurrentTrackManualMatch(target))
+        var restoreButton = (isManual ?? IsCurrentTrackManualMatch(target))
             ? Button(actions, "恢复自动", null, trackTheme: false) : null;
         var searchStatus = Label(content, "", 12, muted: true);
         var candidates = Column();
@@ -1663,6 +1741,10 @@ public sealed partial class MainActivity : Activity
         var dialog = manualLyricsDialog = builder.SetView(dialogScroll)!.Create()!;
         CancellationTokenSource? searchCts = null;
         bool dismissed = false, saving = false;
+        activePickerKind = ActivePickerKind.ManualLyrics;
+        activePickerCapture = () => saving || dismissed || !dialog.IsShowing ? null :
+            new ManualLyricsRestore(target, titleInput.Text ?? "", selectedSource, selectedLabel)
+            { Artist = artistInput.Text ?? "", IsManual = isManual };
         search.Click += (_, _) => _ = RunSearch(titleInput.Text, artistInput.Text);
         sourceButton.Click += (_, _) => Show(sources, sources.Visibility != ViewStates.Visible);
         foreach (var (id, label) in new[] { ("all", "全部来源"), ("NetEase", "网易云音乐"), ("QqMusic", "QQ 音乐"),
@@ -1679,8 +1761,8 @@ public sealed partial class MainActivity : Activity
             }, trackTheme: false);
         }
         instrumental.Click += (_, _) => _ = Save(() => runtime.MarkManualInstrumentalAsync(target), "已标记为纯音乐");
-        if (restore is not null)
-            restore.Click += (_, _) => _ = Save(() => runtime.RestoreAutomaticLyricsAsync(target), "已恢复自动匹配");
+        if (restoreButton is not null)
+            restoreButton.Click += (_, _) => _ = Save(() => runtime.RestoreAutomaticLyricsAsync(target), "已恢复自动匹配");
         dialog.DismissEvent += (_, _) =>
         {
             dismissed = true;
@@ -1688,6 +1770,7 @@ public sealed partial class MainActivity : Activity
             if (manualLyricsDialog == dialog)
             {
                 albumApplyConfirmDialog?.Dismiss();
+                ClearPicker(ActivePickerKind.ManualLyrics);
                 manualLyricsDialog = null;
             }
             dialog.Dispose();
@@ -1772,7 +1855,7 @@ public sealed partial class MainActivity : Activity
             Show(sources, false);
             Enable(sourceButton, false);
             Enable(instrumental, false);
-            if (restore is not null) Enable(restore, false);
+            if (restoreButton is not null) Enable(restoreButton, false);
             Set(searchStatus, "正在保存…");
             try
             {
@@ -1788,7 +1871,7 @@ public sealed partial class MainActivity : Activity
                 Enable(search, true);
                 Enable(sourceButton, true);
                 Enable(instrumental, true);
-                if (restore is not null) Enable(restore, true);
+                if (restoreButton is not null) Enable(restoreButton, true);
                 saving = false;
             }
         }
@@ -2336,6 +2419,7 @@ public sealed partial class MainActivity : Activity
         panels.AddView(background, -1, -2);
 
         Label(typography, "多语言字体配置", 15, title: true).AccessibilityHeading = true;
+        activeOverlayPreviewLanguage = SetPreviewLanguage;
         var languageRows = Column();
         typography.AddView(languageRows, -1, -2);
         var languageHint = Label(languageRows, "未单独配置时，各语种将自动使用系统或内置推荐字体", 13, muted: true);
@@ -2753,7 +2837,7 @@ public sealed partial class MainActivity : Activity
         fontPackRefresh(runtime.FontPacks.Progress);
     }
 
-    private void ShowFontPickerDialog(string languageTag, Action<string> onFontSelected, bool adding = false, string? immersiveThemeId = null)
+    private void ShowFontPickerDialog(string languageTag, Action<string> onFontSelected, bool adding = false, string? immersiveThemeId = null, string? initialQuery = null)
     {
         fontPickerDialog?.Dismiss();
         var language = LyricFontLanguages.Get(languageTag);
@@ -2772,7 +2856,7 @@ public sealed partial class MainActivity : Activity
         var panel = Column();
         panel.SetPadding(Dp(16), Dp(14), Dp(16), Dp(14));
         PickerLabel(panel, $"选择{language.Name}字体", 18).AccessibilityHeading = true;
-        var search = Input(panel, "搜索字体名或风格…", "", trackTheme: false);
+        var search = Input(panel, "搜索字体名或风格…", initialQuery ?? "", trackTheme: false);
         var statistics = PickerLabel(panel, "", 12, muted: true);
         var scroller = new ScrollView(this);
         var rows = Column();
@@ -2782,6 +2866,9 @@ public sealed partial class MainActivity : Activity
         var progressText = PickerLabel(panel, "", 12, muted: true);
         using var builder = CreateDialogBuilder();
         var dialog = fontPickerDialog = builder.SetView(panel)!.Create()!;
+        activePickerKind = ActivePickerKind.FontPicker;
+        activePickerCapture = () => dialog.IsShowing
+            ? new FontPickerRestore(languageTag, adding, immersiveThemeId, search.Text ?? "") : null;
         dialogMotion.Add(rows);
         Button(panel, "导入本地字体", () =>
         {
@@ -2812,6 +2899,7 @@ public sealed partial class MainActivity : Activity
             AndroidMotion.Reset(rows);
             if (ReferenceEquals(fontPickerDialog, dialog))
             {
+                ClearPicker(ActivePickerKind.FontPicker);
                 fontPickerDialog = null;
                 fontPickerRefresh = null;
             }
@@ -2927,6 +3015,9 @@ public sealed partial class MainActivity : Activity
                         string previous = CurrentFontId();
                         runtime.FontPacks.StartDownloadSingle(font.Id, id =>
                         {
+                            if (token.IsCancellationRequested || IsDestroyed || IsFinishing ||
+                                !ReferenceEquals(fontPickerDialog, dialog) || !dialog.IsShowing)
+                                return;
                             var current = CurrentAppearance();
                             if ((immersiveThemeId is null || immersivePreference == AndroidImmersiveFonts.GetProfile(runtime.Settings, immersiveThemeId)) &&
                                 current.Preset == before.Preset && CurrentFontId() == previous)
@@ -2934,7 +3025,9 @@ public sealed partial class MainActivity : Activity
                                 SelectFont(id);
                                 onFontSelected(language.Tag);
                             }
-                            if (token.IsCancellationRequested) return;
+                            if (token.IsCancellationRequested || IsDestroyed || IsFinishing ||
+                                !ReferenceEquals(fontPickerDialog, dialog) || !dialog.IsShowing)
+                                return;
                             selected = CurrentFontId();
                             _ = LoadRows();
                         });
@@ -3064,6 +3157,7 @@ public sealed partial class MainActivity : Activity
                 ? global::Android.Manifest.Permission.ReadMediaAudio : global::Android.Manifest.Permission.ReadExternalStorage;
             if (CheckSelfPermission(permission) != Permission.Granted)
             {
+                pendingBatchPermissionSource = selected;
                 RequestPermissions([permission], AudioRequest);
                 return;
             }
@@ -3077,8 +3171,19 @@ public sealed partial class MainActivity : Activity
 
     private void StartAlbumPrefetch()
     {
+        var target = runtime.Media.Latest?.Track;
+        var check = runtime.Batch.CheckStart("album", target);
+        if (check != BatchStartResult.Started || target is null)
+        {
+            ToastText(AndroidBatchPrefetchController.AlbumStartMessage(
+                check == BatchStartResult.Started ? BatchStartResult.MissingAlbum : check));
+            return;
+        }
         using var intent = LyricsOverlayService.Command(this, LyricsOverlayService.PrefetchAlbumAction);
-        if (StartCommand(intent)) ToastText("已开始预缓存当前专辑");
+        intent.PutExtra("expectedTitle", target.Title);
+        intent.PutExtra("expectedArtist", target.Artist);
+        intent.PutExtra("expectedAlbum", target.Album);
+        StartCommand(intent);
     }
 
     private void Choose(int request)
@@ -3176,8 +3281,19 @@ public sealed partial class MainActivity : Activity
     public override void OnRequestPermissionsResult(int requestCode, string[] permissions, Permission[] grantResults)
     {
         base.OnRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == AudioRequest && grantResults.Length > 0 && grantResults[0] == Permission.Granted && source == 1)
-            StartBatch();
+        if (requestCode == AudioRequest)
+        {
+            var pending = pendingBatchPermissionSource;
+            pendingBatchPermissionSource = null;
+            bool requestedMediaStore = pending == "mediastore"
+                || (pending is null && Sources[source] == "mediastore");
+            if (grantResults.Length > 0 && grantResults[0] == Permission.Granted && requestedMediaStore)
+            {
+                source = Array.IndexOf(Sources, "mediastore");
+                updateBatchSourceUi?.Invoke();
+                StartBatch();
+            }
+        }
         Refresh();
     }
 
@@ -3193,9 +3309,11 @@ public sealed partial class MainActivity : Activity
 
     private void ToggleService()
     {
-        using var intent = LyricsOverlayService.Command(this, runtime.OverlayRunning ? LyricsOverlayService.StopAction : LyricsOverlayService.StartAction);
-        if (runtime.OverlayRunning) StopService(intent);
-        else StartCommand(intent);
+        var action = !runtime.OverlayRunning ? LyricsOverlayService.StartAction
+            : runtime.Batch.IsRunning || runtime.AlbumApply.IsRunning ? LyricsOverlayService.StopOverlayAction
+            : LyricsOverlayService.StopAction;
+        using var intent = LyricsOverlayService.Command(this, action);
+        if (!StartCommand(intent) && action == LyricsOverlayService.StopAction) StopService(intent);
     }
 
     private bool StartCommand(Intent intent)
@@ -3460,13 +3578,18 @@ public sealed partial class MainActivity : Activity
         return (reset, [earlierLarge, earlierSmall, laterSmall, laterLarge]);
     }
 
-    private Button TransportButton(LinearLayout row, string description, Func<string> icon, Action click, bool primary = false)
+    private Button TransportButton(LinearLayout row, string description, Func<string> icon, Action click,
+        bool primary = false, Action? beforeReplace = null)
     {
         var button = Button(row, "", click, primary, weight: primary ? 1.35f : 1, tone: primary ? ButtonTone.Primary : ButtonTone.Ghost,
             pressScale: .94f);
         button.ContentDescription = description;
         SetButtonHeight(button, 48);
-        Style(() => SetTransportIcon(button, icon(), primary));
+        Style(() =>
+        {
+            beforeReplace?.Invoke();
+            SetTransportIcon(button, icon(), primary);
+        });
         return button;
     }
 
@@ -3476,7 +3599,11 @@ public sealed partial class MainActivity : Activity
         var foreground = new LayerDrawable([glyph]);
         foreground.SetLayerSize(0, Dp(22), Dp(22));
         foreground.SetLayerGravity(0, GravityFlags.Center);
+        var previous = button.Foreground as LayerDrawable;
+        var oldGlyph = previous is { NumberOfLayers: 1 }
+            ? previous.GetDrawable(0) as AndroidThemeRenderer.TransportGlyph : null;
         button.Foreground = foreground;
+        oldGlyph?.Dispose();
         return glyph;
     }
 

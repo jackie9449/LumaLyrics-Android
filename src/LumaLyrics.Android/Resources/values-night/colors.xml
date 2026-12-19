@@ -8,4 +8,5 @@
   <color name="notif_btn_active_bg">#594E7CFF</color>
   <color name="notif_btn_active_stroke">#B380A6FF</color>
   <color name="notif_btn_active_text">#FFFFFF</color>
+  <color name="notif_accent">#7EB6FF</color>
 </resources>

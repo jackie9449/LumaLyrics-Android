@@ -14,6 +14,8 @@ namespace LumaLyrics.Android;
 public sealed record AndroidLibraryTrackRow(string Source, string PersistentId, Track Track, string State,
     string LyricsKind, string Detail, bool Manual, bool Instrumental, bool Plain);
 
+public enum BatchStartResult { Started, AlreadyRunning, MissingAlbum, WaitingForWifi, TrackChanged }
+
 public sealed class AndroidBatchPrefetchController
 {
     private const int MaxMusicDbBytes = 256 * 1024 * 1024;
@@ -26,6 +28,8 @@ public sealed class AndroidBatchPrefetchController
     private readonly LibraryPrefetcher prefetcher;
     private readonly AndroidTranslationLookup translationLookup;
     private readonly AlbumSourceApplier albumApplier;
+    private readonly Func<CancellationToken, Task<bool>> ensureOverridesFlushed;
+    private readonly Func<bool> canCommitAlbumPreference;
     private readonly Func<bool> foregroundBusy;
     private readonly Func<bool> wifiOnly;
     private readonly Func<bool> prefetchTranslations;
@@ -43,7 +47,8 @@ public sealed class AndroidBatchPrefetchController
 
     internal AndroidBatchPrefetchController(Context context, string database, ILyricsProvider provider,
         PlaybackHistoryStore history, AppLog log, Func<bool> foregroundBusy, AndroidTranslationLookup translationLookup, AndroidAnchoredAlbumLookup anchoredAlbum, AlbumSourceApplier albumApplier,
-        Func<bool> wifiOnly, Func<bool> prefetchTranslations, Func<Track?> currentTrack)
+        Func<bool> wifiOnly, Func<bool> prefetchTranslations, Func<Track?> currentTrack,
+        Func<CancellationToken, Task<bool>> ensureOverridesFlushed, Func<bool> canCommitAlbumPreference)
     {
         this.context = context;
         this.database = database;
@@ -53,6 +58,8 @@ public sealed class AndroidBatchPrefetchController
         albumCatalog = new(log: log);
         this.translationLookup = translationLookup;
         this.albumApplier = albumApplier;
+        this.ensureOverridesFlushed = ensureOverridesFlushed;
+        this.canCommitAlbumPreference = canCommitAlbumPreference;
         this.foregroundBusy = foregroundBusy;
         this.wifiOnly = wifiOnly;
         this.prefetchTranslations = prefetchTranslations;
@@ -209,7 +216,7 @@ public sealed class AndroidBatchPrefetchController
                 return Task.Run(() => PreviewHistory(tracks, token), token);
             case "album":
                 var track = currentTrack();
-                return Task.FromResult(track is null || string.IsNullOrWhiteSpace(track.Album) || string.IsNullOrWhiteSpace(track.Title)
+                return Task.FromResult(!HasValidAlbum(track)
                     ? "当前专辑：等待播放带专辑信息的曲目"
                     : $"当前专辑：{track.Album} · {track.Artist}（开始后将从公开目录查询曲目）");
             case "mediastore":
@@ -295,15 +302,48 @@ public sealed class AndroidBatchPrefetchController
         });
     }
 
-    public void Start(string source, string? path, int? maximum)
+    public static bool HasValidAlbum([System.Diagnostics.CodeAnalysis.NotNullWhen(true)] Track? track) =>
+        track is not null && !string.IsNullOrWhiteSpace(track.Title) && !string.IsNullOrWhiteSpace(track.Album);
+
+    internal static string AlbumStartMessage(BatchStartResult result) => result switch
     {
-        if (run is not null) return;
-        var track = source == "album" ? currentTrack() : null;
-        ++LibraryRevision;
-        if (wifiOnly() && !IsOnWifi())
+        BatchStartResult.Started => "已开始预缓存当前专辑",
+        BatchStartResult.AlreadyRunning => "当前已有批量获取任务正在运行",
+        BatchStartResult.MissingAlbum => "当前曲目缺少专辑信息，无法预缓存专辑",
+        BatchStartResult.WaitingForWifi => "已开启仅 Wi-Fi 获取，当前未连接 Wi-Fi",
+        BatchStartResult.TrackChanged => "当前播放曲目已切换，请重新预缓存专辑",
+        _ => throw new ArgumentOutOfRangeException(nameof(result))
+    };
+
+    public BatchStartResult CheckStart(string source, Track? expectedTrack = null) =>
+        CheckStart(source, expectedTrack, out _);
+
+    private BatchStartResult CheckStart(string source, Track? expectedTrack, out Track? track)
+    {
+        track = null;
+        if (run is not null) return BatchStartResult.AlreadyRunning;
+        if (source == "album")
         {
-            Report(Progress with { Running = false, Message = "已开启仅 Wi-Fi 获取，当前未连接 Wi-Fi" });
-            return;
+            track = currentTrack();
+            if (!HasValidAlbum(track)) return BatchStartResult.MissingAlbum;
+            if (expectedTrack is not null &&
+                (!string.Equals(track.Title, expectedTrack.Title, StringComparison.Ordinal) ||
+                 !string.Equals(track.Artist, expectedTrack.Artist, StringComparison.Ordinal) ||
+                 !string.Equals(track.Album, expectedTrack.Album, StringComparison.Ordinal)))
+                return BatchStartResult.TrackChanged;
+        }
+        return wifiOnly() && !IsOnWifi() ? BatchStartResult.WaitingForWifi : BatchStartResult.Started;
+    }
+
+    public BatchStartResult Start(string source, string? path, int? maximum, Track? expectedTrack = null)
+    {
+        var result = CheckStart(source, expectedTrack, out var track);
+        if (result is BatchStartResult.AlreadyRunning or BatchStartResult.TrackChanged) return result;
+        ++LibraryRevision;
+        if (result != BatchStartResult.Started)
+        {
+            Report(Progress with { Running = false, Message = AlbumStartMessage(result) });
+            return result;
         }
         var cancellation = run = new();
         var previousProgress = Progress;
@@ -396,13 +436,14 @@ public sealed class AndroidBatchPrefetchController
                 catch (OperationCanceledException) when (runToken.IsCancellationRequested) { }
             }
         });
+        return BatchStartResult.Started;
     }
 
     public void Pause() => run?.Cancel();
 
     private async Task<LibrarySnapshot> ReadAlbumAsync(Track? track, CancellationToken token)
     {
-        if (track is null || string.IsNullOrWhiteSpace(track.Title) || string.IsNullOrWhiteSpace(track.Album))
+        if (!HasValidAlbum(track))
             throw new InvalidDataException("当前没有可查询专辑目录的播放曲目。");
 
         main.Post(() => Report(new(0, 0, 0, 0, true, $"正在查询《{track.Album}》专辑曲目…")));
@@ -440,14 +481,19 @@ public sealed class AndroidBatchPrefetchController
             try
             {
                 var track = tracks[index];
-                var preferred = await albumApplier.TryApplyTranslationPreferenceOnPlaybackAsync(track, true, token);
-                if (preferred.Updated)
+                if (await ensureOverridesFlushed(token))
                 {
-                    states[TranslationLookupState.Found]++;
-                    translatedCount++;
-                    main.Post(() => TranslationCached?.Invoke(track));
-                    continue;
+                    var preferred = await albumApplier.TryApplyTranslationPreferenceOnPlaybackAsync(track, true, token,
+                        () => !token.IsCancellationRequested && canCommitAlbumPreference());
+                    if (preferred.Updated)
+                    {
+                        states[TranslationLookupState.Found]++;
+                        translatedCount++;
+                        main.Post(() => TranslationCached?.Invoke(track));
+                        continue;
+                    }
                 }
+                else log.Warn("AndroidAlbum", "Skipped album preference during prefetch: pending overrides.");
                 var result = await translationLookup.PrepareAsync(lyrics, translations, track, token);
                 states[result.Lookup.State]++;
                 if (result.Saved)

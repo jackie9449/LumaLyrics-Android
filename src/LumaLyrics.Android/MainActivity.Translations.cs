@@ -8,8 +8,9 @@ namespace LumaLyrics.Android;
 
 public sealed partial class MainActivity
 {
-    private void OpenManualTranslationDialog(Track target)
+    private void OpenManualTranslationDialog(Track target, ManualTranslationRestore? restore = null)
     {
+        if (restore is not null && !SamePickerTrack(target, restore.Target)) return;
         albumApplyConfirmDialog?.Dismiss();
         manualLyricsDialog?.Dismiss();
         var content = Column();
@@ -18,8 +19,8 @@ public sealed partial class MainActivity
         Label(content, "手动搜译文", 18, title: true).AccessibilityHeading = true;
         Label(content, $"{target.Title} · {target.Artist}", 12, muted: true);
         AlbumPreferenceBar(content, runtime.GetAlbumSourcePreference(target));
-        var titleInput = Input(content, "歌名", target.Title, trackTheme: false);
-        var artistInput = Input(content, "歌手 / 关键词", target.Artist, trackTheme: false);
+        var titleInput = Input(content, "歌名", restore?.Query ?? target.Title, trackTheme: false);
+        var artistInput = Input(content, "歌手 / 关键词", restore?.Artist ?? target.Artist, trackTheme: false);
         var actions = Row(content);
         var search = Button(actions, "搜索", null, tone: ButtonTone.Tonal, trackTheme: false);
         var sourceButton = Button(actions, "全部来源", null, trackTheme: false);
@@ -39,8 +40,13 @@ public sealed partial class MainActivity
         var dialog = manualLyricsDialog = builder.SetView(scroll)!.Create()!;
         var lifetime = new CancellationTokenSource();
         CancellationTokenSource? searchCts = null;
-        CommunityTranslationSource? selectedSource = null;
+        CommunityTranslationSource? selectedSource = restore?.Source;
+        if (selectedSource is { } restoredSource) Set(sourceButton, CommunityTranslationLookup.SourceName(restoredSource));
         bool dismissed = false, saving = false;
+        activePickerKind = ActivePickerKind.ManualTranslation;
+        activePickerCapture = () => saving || dismissed || !dialog.IsShowing ? null :
+            new ManualTranslationRestore(target, titleInput.Text ?? "", selectedSource)
+            { Artist = artistInput.Text ?? "" };
         search.Click += (_, _) => _ = RunSearch();
         close.Click += (_, _) => dialog.Dismiss();
         sourceButton.Click += (_, _) => Show(sources, sources.Visibility != ViewStates.Visible);
@@ -67,6 +73,7 @@ public sealed partial class MainActivity
             if (manualLyricsDialog == dialog)
             {
                 albumApplyConfirmDialog?.Dismiss();
+                ClearPicker(ActivePickerKind.ManualTranslation);
                 manualLyricsDialog = null;
             }
             dialog.Dispose();

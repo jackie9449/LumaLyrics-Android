@@ -7,14 +7,35 @@ using Android.Views;
 using Android.Widget;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
+using AccessibilityManager = Android.Views.Accessibility.AccessibilityManager;
+using ContentMode = Android.Views.Accessibility.ContentMode;
 using Rect = Android.Graphics.Rect;
 
 namespace LumaLyrics.Android;
 
 internal sealed class AndroidImmersiveLyricsView : FrameLayout
 {
-    private sealed record LyricRow(LinearLayout Container, TextView Original, TextView Translation,
+    private sealed class CenterPivotLinearLayout(Context context) : LinearLayout(context)
+    {
+        protected override void OnSizeChanged(int w, int h, int oldw, int oldh)
+        {
+            base.OnSizeChanged(w, h, oldw, oldh);
+            PivotX = w * .5f;
+            PivotY = h * .5f;
+        }
+    }
+
+    private sealed record PreparedLine(string Primary, string Translation, string OriginalTag, string TranslatedTag,
         Typeface OriginalFace, Typeface TranslationFace);
+    private sealed record LyricRowHolder(CenterPivotLinearLayout Container, TextView Original)
+    {
+        public TextView? Translation;
+        public int Index = -1;
+        public float LastScale = float.NaN, LastAlpha = float.NaN;
+        public bool LastSelected, LastSynced, FontDirty = true;
+        public string BoundOriginalTag = "", BoundTranslatedTag = "";
+        public Typeface? BoundOriginalFace, BoundTranslationFace;
+    }
     private sealed record HudIsland(FrameLayout Frame, View Surface, LiquidGlassLensView? Lens);
 
     private readonly AndroidAppRuntime runtime;
@@ -29,12 +50,26 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         largerButton, shiftEarlier, resetOffset, shiftLater;
     private readonly TransportControl previous, play, next;
     private readonly ProgressBar hudProgress;
-    private readonly List<LyricRow> rows = [];
+    private readonly LinearLayout transportContainer, offsetGroup, playbackGroup;
+    private bool? stackedTransport;
+    private Keycode? pendingConfirmKey;
+    private readonly List<PreparedLine> preparedLines = [];
+    private readonly Dictionary<int, LyricRowHolder> mountedRows = new();
+    private readonly Stack<LyricRowHolder> recycledPool = new();
+    private readonly List<int> recycleIndices = [];
+    private LyricRowHolder? measureTemplate;
+    private int[] rowHeights = [], rowTops = [];
+    private int topPad, bottomPad, totalContentHeight, measuredContentWidth, measuredViewportHeight;
+    private float measuredFontScale, measuredFontSize;
+    private bool heightsDirty;
+    private string? primaryLanguage;
+    private bool showTranslation;
     private readonly Rect touchBounds = new();
     private AndroidThemeRenderer theme;
     private Bitmap? artwork;
     private ScrollView? lyricsScroll;
-    private LinearLayout? lyricsColumn;
+    private FrameLayout? lyricsColumn;
+    private TextView? emptyStatusView;
     private TextView? stageTitle, stageArtist, stageClock, stageTimes, artPlaceholder;
     private FrameLayout? artFrame;
     private ImageView? cover;
@@ -44,7 +79,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     private AndroidImmersiveFonts.Typography? fontTypography;
     private Track? track;
     private string? layout, script, playIcon;
-    private int fontSize, activeIndex = -1, lastProgress = -1;
+    private int fontSize, activeIndex = -1, lastHudProgress = -1, lastStageProgress = -1;
     private bool synced, hasTranslation, pendingScroll, snapScroll, hudVisible = true, quietVisible, detached, stageTouch, tapMoved;
     private bool userScrolling, motionWasEnabled;
     private bool? artworkPlaying;
@@ -65,7 +100,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         this.control = control;
         theme = new(context, AppThemes.Find(runtime.Settings.UiTheme));
         touchSlop = ViewConfiguration.Get(context)!.ScaledTouchSlop;
-        hideHud = new Java.Lang.Runnable(() => SetHudVisible(false));
+        hideHud = new Java.Lang.Runnable(HideHudIfIdle);
         resumeAutoScroll = new Java.Lang.Runnable(() =>
         {
             userScrolling = false;
@@ -73,6 +108,8 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         });
         preDraw = new PreDrawListener(AlignActiveLine);
         Clickable = true;
+        Focusable = true;
+        ContentDescription = hudVisible ? "隐藏控制栏" : "显示控制栏";
 
         vignette = new View(context) { ImportantForAccessibility = ImportantForAccessibility.No };
         AddView(vignette, new LayoutParams(-1, -1));
@@ -112,13 +149,17 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         timeline.AddView(hudProgress, new LinearLayout.LayoutParams(0, Dp(4), 1) { LeftMargin = Dp(8), RightMargin = Dp(8) });
         duration = NewText(timeline, 12, singleLine: true);
         elapsed.FontFeatureSettings = duration.FontFeatureSettings = "tnum";
-        var transport = AddRow(bottomHud);
-        shiftEarlier = AddButton(transport, "-0.5s", () => runtime.AdjustSongOffset(-500));
-        resetOffset = AddButton(transport, "", () => runtime.SetSongOffset(0));
-        shiftLater = AddButton(transport, "+0.5s", () => runtime.AdjustSongOffset(500));
-        previous = AddTransportButton(transport, () => this.control("previous"));
-        play = AddTransportButton(transport, () => this.control(runtime.Media.Latest?.Status == PlayState.Playing ? "pause" : "play"));
-        next = AddTransportButton(transport, () => this.control("next"));
+        transportContainer = AddRow(bottomHud);
+        offsetGroup = AddRow(transportContainer);
+        playbackGroup = AddRow(transportContainer);
+        shiftEarlier = AddButton(offsetGroup, "-0.5s", () => runtime.AdjustSongOffset(-500));
+        resetOffset = AddButton(offsetGroup, "", () => runtime.SetSongOffset(0));
+        shiftLater = AddButton(offsetGroup, "+0.5s", () => runtime.AdjustSongOffset(500));
+        previous = AddTransportButton(playbackGroup, () => this.control("previous"));
+        play = AddTransportButton(playbackGroup, () => this.control(runtime.Media.Latest?.Status == PlayState.Playing ? "pause" : "play"));
+        next = AddTransportButton(playbackGroup, () => this.control("next"));
+        transportContainer.LayoutChange += (_, _) => UpdateTransportLayout();
+        UpdateTransportLayout();
         AddView(bottomHud, new LayoutParams(-1, -2, GravityFlags.Bottom));
         ConfigureLiquidScene();
         ApplyInsets(null);
@@ -176,42 +217,47 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 
         track = frame.CurrentTrack;
         bool rebuild = changeLayout || newTrack || !ReferenceEquals(lines, frame.Lines) ||
+            primaryLanguage != frame.PrimaryLanguage || showTranslation != settings.ShowChineseTranslation ||
             fontTypography?.Appearance != typography.Appearance ||
             fontTypography?.UniversalFamily != typography.UniversalFamily || script != settings.ChineseScript;
         bool resizing = fontSize != typography.SizeSp;
         fontSize = typography.SizeSp;
+        bool prevSynced = synced;
         synced = frame.IsSynced;
         if (rebuild)
         {
             lines = frame.Lines;
+            primaryLanguage = frame.PrimaryLanguage;
+            showTranslation = settings.ShowChineseTranslation;
             hasTranslation = lines.Any(line => line.Translation.Length > 0);
             script = settings.ChineseScript;
             fontTypography = typography;
             BuildLyrics(frame, typography);
         }
-        else if (rows.Count == 0 && lyricsColumn?.GetChildAt(0) is TextView status)
-            Text(status, frame.Instrumental ? "" : frame.StatusText);
+        else if (lines?.Count == 0)
+            Text(emptyStatusView, frame.Instrumental ? "" : frame.StatusText);
 
         int previousIndex = activeIndex;
         activeIndex = frame.ActiveIndex;
-        if (rebuild || resizing || resetMotion)
+        if (rebuild || resizing || resetMotion || prevSynced != synced)
         {
-            for (int i = 0; i < rows.Count; i++) StyleLine(i, sizeChanged: rebuild || resizing);
+            heightsDirty |= resizing;
+            UpdateMountedWindow();
+            foreach (var row in mountedRows.Values) StyleLine(row, force: true);
             QueueScroll(snap: true);
         }
         else if (previousIndex != activeIndex)
         {
             bool nextLines = previousIndex >= 0 && activeIndex - previousIndex is >= 1 and <= 3;
-            int begin = Math.Max(0, Math.Min(previousIndex, activeIndex) - 3);
-            int end = Math.Min(rows.Count - 1, Math.Max(previousIndex, activeIndex) + 3);
-            int stagger = 0;
-            for (int i = begin; i <= end; i++)
+            UpdateMountedWindow();
+            foreach (var holder in mountedRows.Values)
             {
-                var row = rows[i].Container;
+                int i = holder.Index;
+                var row = holder.Container;
                 bool visible = lyricsScroll is { } viewport &&
                     row.Bottom > viewport.ScrollY && row.Top < viewport.ScrollY + viewport.Height;
                 bool staggerLine = nextLines && visible && !userScrolling && Math.Abs(i - activeIndex) <= 2;
-                StyleLine(i, animate: motion && visible, delay: staggerLine ? 24 * stagger++ : null);
+                StyleLine(holder, animate: motion && visible, delay: staggerLine ? 24 * (i - activeIndex + 2) : null);
             }
             QueueScroll(snap: false);
         }
@@ -231,21 +277,30 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         Text(elapsed, positionText);
         Text(duration, durationText);
         Text(stageTimes, $"{positionText}  /  {durationText}");
+        bool playing = frame.PlayState == PlayState.Playing;
         int progress = track?.DurationMs is > 0 and var length && frame.PositionMs is double position
             ? (int)Math.Clamp(position * hudProgress.Max / length, 0, hudProgress.Max) : 0;
-        if (lastProgress != progress || changeLayout || newTrack || resetMotion)
+        bool hudForceSnap = newTrack || !playing || !motion || !hudVisible || !hudProgress.IsShown;
+        if (progress != lastHudProgress || newTrack || (hudForceSnap && hudProgressAnimator is not null))
         {
-            bool snap = changeLayout || newTrack || !motion || progress < lastProgress;
-            lastProgress = progress;
+            bool snap = hudForceSnap || changeLayout || lastHudProgress < 0 || progress < lastHudProgress;
+            lastHudProgress = progress;
             AndroidMotion.AnimateProgress(hudProgress, progress, snap, ref hudProgressAnimator,
                 completed: ended => { if (ReferenceEquals(hudProgressAnimator, ended)) hudProgressAnimator = null; });
-            if (stageProgress is { } meter)
+        }
+        if (stageProgress is { } meter)
+        {
+            bool stageForceSnap = newTrack || !playing || !motion || !meter.IsShown;
+            if (progress != lastStageProgress || newTrack || (stageForceSnap && stageProgressAnimator is not null))
+            {
+                bool snap = stageForceSnap || changeLayout || lastStageProgress < 0 || progress < lastStageProgress;
+                lastStageProgress = progress;
                 AndroidMotion.AnimateProgress(meter, progress, snap, ref stageProgressAnimator,
                     completed: ended => { if (ReferenceEquals(stageProgressAnimator, ended)) stageProgressAnimator = null; });
+            }
         }
 
         var media = runtime.Media.Latest;
-        bool playing = frame.PlayState == PlayState.Playing;
         Enable(previous.Button, media?.CanPrevious == true);
         bool playWasEnabled = play.Button.Enabled;
         Enable(play.Button, playing ? media?.CanPause == true : media?.CanPlay == true);
@@ -318,11 +373,14 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         artworkFade = null;
         artworkPlaying = null;
         ClearRows();
+        lyricsScroll = null;
+        lyricsColumn = null;
         AndroidMotion.Reset(stage);
         stage.RemoveAllViews();
         cover = null;
         artPlaceholder = stageTitle = stageArtist = stageTimes = stageClock = null;
         stageProgress = null;
+        lastStageProgress = -1;
         artFrame = null;
         if (layout == "split")
         {
@@ -357,17 +415,23 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             FillViewport = true, VerticalFadingEdgeEnabled = true, VerticalScrollBarEnabled = false
         };
         viewport.SetFadingEdgeLength(Dp(32));
-        lyricsColumn = Vertical();
-        lyricsColumn.SetPadding(Dp(16), 0, Dp(16), 0);
+        lyricsColumn = new FrameLayout(Context!);
         viewport.AddView(lyricsColumn, new ScrollView.LayoutParams(-1, -2));
         stage.AddView(viewport, new LinearLayout.LayoutParams(0, -1, layout == "split" ? .64f : 1));
-        if (theme.IsLiquid)
-            viewport.ScrollChange += (_, _) => backdropHost?.NotifyBackdropChanged();
+        viewport.ScrollChange += (_, _) =>
+        {
+            if (detached || !ReferenceEquals(viewport, lyricsScroll)) return;
+            UpdateMountedWindow();
+            if (theme.IsLiquid) backdropHost?.NotifyBackdropChanged();
+        };
         viewport.LayoutChange += (_, e) =>
         {
-            if (viewport == lyricsScroll && (e.Right - e.Left != e.OldRight - e.OldLeft ||
-                e.Bottom - e.Top != e.OldBottom - e.OldTop))
+            if (detached || !ReferenceEquals(viewport, lyricsScroll)) return;
+            bool widthChanged = e.Right - e.Left != e.OldRight - e.OldLeft;
+            if (widthChanged || e.Bottom - e.Top != e.OldBottom - e.OldTop)
             {
+                heightsDirty |= widthChanged;
+                UpdateMountedWindow();
                 QueueScroll(snap: true);
                 backdropHost?.NotifyBackdropChanged();
             }
@@ -376,18 +440,21 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 
     private void BuildLyrics(ImmersiveLyricFrame frame, AndroidImmersiveFonts.Typography typography)
     {
-        AndroidMotion.Cancel(ref scrollAnimator);
         var column = lyricsColumn!;
         ClearRows();
-        column.RemoveAllViews();
         if (frame.Lines.Count == 0)
         {
-            column.SetGravity(GravityFlags.Center);
-            if (!frame.Instrumental)
-                NewText(column, 18).Text = frame.StatusText;
+            emptyStatusView = new TextView(Context!)
+            {
+                Gravity = GravityFlags.Center, TextSize = 18,
+                Text = frame.Instrumental ? "" : frame.StatusText
+            };
+            emptyStatusView.SetIncludeFontPadding(false);
+            emptyStatusView.SetTextColor(theme.Muted);
+            column.AddView(emptyStatusView, new LayoutParams(-1, -2, GravityFlags.Center));
             return;
         }
-        column.SetGravity(GravityFlags.Top);
+        heightsDirty = true;
         string originalFallback = frame.PrimaryLanguage;
         string translatedLanguage = script == "traditional" ? "zh-Hant" : "zh-Hans";
         var faces = new Dictionary<string, Typeface>(StringComparer.Ordinal);
@@ -400,52 +467,190 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         var translatedFont = Face(translatedLanguage);
         foreach (var line in frame.Lines)
         {
-            var container = Vertical();
-            container.SetGravity(GravityFlags.Center);
-            container.SetPadding(0, Dp(3), 0, Dp(3));
-            container.LayoutChange += (_, _) =>
-            {
-                container.PivotX = container.Width * .5f;
-                container.PivotY = container.Height * .5f;
-            };
-            column.AddView(container, -1, -2);
-            var original = NewText(container, 18);
-            var translation = NewText(container, 14);
-            // Use Unicode line-break opportunities without automatic hyphenation.
-            // Android still breaks a word that is itself wider than the viewport.
-            original.BreakStrategy = translation.BreakStrategy = global::Android.Text.BreakStrategy.HighQuality;
-            original.HyphenationFrequency = translation.HyphenationFrequency = global::Android.Text.HyphenationFrequency.None;
-            original.Text = line.Primary;
-            translation.Text = line.Translation;
-            translation.Visibility = string.IsNullOrEmpty(line.Translation) ? ViewStates.Gone : ViewStates.Visible;
-            translation.SetTextColor(theme.Accent);
             string tag = AndroidOverlayFonts.DetectLanguage(line.Primary, originalFallback);
             if (tag is ("zh-Hans" or "zh-Hant") && script is ("simplified" or "traditional"))
                 tag = translatedLanguage;
-            ApplyLocale(original, tag);
-            ApplyLocale(translation, translatedLanguage);
-            var originalFont = Face(tag);
-            rows.Add(new(container, original, translation, originalFont, translatedFont));
+            preparedLines.Add(new(line.Primary, line.Translation, tag, translatedLanguage, Face(tag), translatedFont));
         }
     }
 
     private void ClearRows()
     {
-        foreach (var row in rows) row.Container.Animate()?.Cancel();
-        rows.Clear();
+        AndroidMotion.Cancel(ref scrollAnimator);
+        foreach (var row in mountedRows.Values) row.Container.Animate()?.Cancel();
+        mountedRows.Clear();
+        recycledPool.Clear();
+        recycleIndices.Clear();
+        preparedLines.Clear();
+        emptyStatusView = null;
+        measureTemplate = null;
+        rowHeights = rowTops = [];
+        topPad = bottomPad = totalContentHeight = measuredContentWidth = measuredViewportHeight = 0;
+        measuredFontScale = measuredFontSize = 0;
+        heightsDirty = pendingScroll = snapScroll = false;
+        lyricsColumn?.RemoveAllViews();
+        lyricsColumn?.SetMinimumHeight(0);
+        backdropHost?.NotifyBackdropChanged();
     }
 
-    private void StyleLine(int index, bool sizeChanged = false, bool animate = false, int? delay = null)
+    private TextView AddLyricText(LinearLayout container)
     {
-        var row = rows[index];
-        if (sizeChanged)
+        var text = NewText(container, 18);
+        text.BreakStrategy = global::Android.Text.BreakStrategy.HighQuality;
+        text.HyphenationFrequency = global::Android.Text.HyphenationFrequency.None;
+        return text;
+    }
+
+    private LyricRowHolder CreateRow()
+    {
+        var container = new CenterPivotLinearLayout(Context!) { Orientation = Orientation.Vertical };
+        container.SetGravity(GravityFlags.Center);
+        container.SetPadding(0, Dp(3), 0, Dp(3));
+        return new(container, AddLyricText(container));
+    }
+
+    private void BindText(LyricRowHolder row, int index)
+    {
+        var line = preparedLines[index];
+        row.Index = index;
+        row.Original.Text = line.Primary;
+        row.Original.SetTextColor(theme.Text);
+        if (row.FontDirty || row.BoundOriginalTag != line.OriginalTag)
+            ApplyLocale(row.Original, row.BoundOriginalTag = line.OriginalTag);
+        if (row.FontDirty || row.BoundOriginalFace != line.OriginalFace)
+            row.Original.Typeface = row.BoundOriginalFace = line.OriginalFace;
+        if (row.FontDirty) row.Original.TextSize = fontSize;
+        if (!string.IsNullOrEmpty(line.Translation))
         {
-            float size = fontSize;
-            row.Original.TextSize = size;
-            row.Translation.TextSize = size * .66f;
-            row.Original.Typeface = row.OriginalFace;
-            row.Translation.Typeface = row.TranslationFace;
+            var translation = row.Translation ??= AddLyricText(row.Container);
+            translation.Visibility = ViewStates.Visible;
+            translation.Text = line.Translation;
+            translation.SetTextColor(theme.Accent);
+            if (row.FontDirty || row.BoundTranslatedTag != line.TranslatedTag)
+                ApplyLocale(translation, row.BoundTranslatedTag = line.TranslatedTag);
+            if (row.FontDirty || row.BoundTranslationFace != line.TranslationFace)
+                translation.Typeface = row.BoundTranslationFace = line.TranslationFace;
+            translation.TextSize = fontSize * .66f;
         }
+        else if (row.Translation is { } hidden) hidden.Visibility = ViewStates.Gone;
+        row.FontDirty = false;
+    }
+
+    private bool EnsureMetrics(ScrollView viewport)
+    {
+        int width = viewport.Width - 2 * Dp(16);
+        if (width <= 0 || viewport.Height <= 0 || preparedLines.Count == 0) return false;
+        float scale = Resources?.Configuration?.FontScale ?? 1f;
+        if (heightsDirty || rowHeights.Length != preparedLines.Count || width != measuredContentWidth ||
+            measuredFontScale != scale || measuredFontSize != fontSize)
+        {
+            var template = measureTemplate ??= CreateRow();
+            template.FontDirty = true;
+            int w = MeasureSpec.MakeMeasureSpec(width, MeasureSpecMode.Exactly);
+            int h = MeasureSpec.MakeMeasureSpec(0, MeasureSpecMode.Unspecified);
+            if (rowHeights.Length != preparedLines.Count)
+            {
+                rowHeights = new int[preparedLines.Count];
+                rowTops = new int[preparedLines.Count];
+            }
+            for (int i = 0; i < preparedLines.Count; i++)
+            {
+                BindText(template, i);
+                // The offscreen template never receives a layout pass between bindings.
+                template.Container.ForceLayout();
+                template.Container.Measure(w, h);
+                rowHeights[i] = template.Container.MeasuredHeight;
+            }
+            measuredContentWidth = width;
+            measuredFontScale = scale;
+            measuredFontSize = fontSize;
+            heightsDirty = false;
+            foreach (var row in mountedRows.Values)
+            {
+                row.FontDirty = true;
+                BindText(row, row.Index);
+            }
+            UpdateOffsets(viewport, 0);
+        }
+        else if (measuredViewportHeight != viewport.Height) UpdateOffsets(viewport, rowHeights.Length);
+        return true;
+    }
+
+    private void UpdateOffsets(ScrollView viewport, int first)
+    {
+        for (int i = first; i < rowHeights.Length; i++)
+            rowTops[i] = i == 0 ? 0 : rowTops[i - 1] + rowHeights[i - 1];
+        measuredViewportHeight = viewport.Height;
+        int padding = (int)(viewport.Height * .42);
+        topPad = Math.Max(padding, (viewport.Height - rowHeights[0]) / 2);
+        bottomPad = Math.Max(padding, (viewport.Height - rowHeights[^1]) / 2);
+        totalContentHeight = topPad + rowTops[^1] + rowHeights[^1] + bottomPad;
+        lyricsColumn!.SetMinimumHeight(totalContentHeight);
+        foreach (var row in mountedRows.Values)
+        {
+            var size = (LayoutParams)row.Container.LayoutParameters!;
+            int top = topPad + rowTops[row.Index];
+            if (size.TopMargin == top && size.LeftMargin == Dp(16)) continue;
+            size.SetMargins(Dp(16), top, Dp(16), 0);
+            row.Container.LayoutParameters = size;
+        }
+        backdropHost?.NotifyBackdropChanged();
+    }
+
+    private int RowAt(int y)
+    {
+        int index = Array.BinarySearch(rowTops, y - topPad);
+        return index >= 0 ? index : Math.Max(0, ~index - 1);
+    }
+
+    private bool UpdateMountedWindow()
+    {
+        if (detached || lyricsScroll is not { } viewport || lyricsColumn is not { } column ||
+            !EnsureMetrics(viewport)) return false;
+        int overscan = Math.Max(Dp(220), viewport.Height / 2);
+        int first = RowAt(viewport.ScrollY - overscan);
+        int last = RowAt(viewport.ScrollY + viewport.Height + overscan);
+        bool active = activeIndex >= 0 && activeIndex < rowHeights.Length;
+        recycleIndices.Clear();
+        foreach (int i in mountedRows.Keys)
+            if ((i < first || i > last) && (!active || Math.Abs(i - activeIndex) > 2))
+                recycleIndices.Add(i);
+        foreach (int i in recycleIndices)
+        {
+            var row = mountedRows[i];
+            mountedRows.Remove(i);
+            row.Container.Animate()?.Cancel();
+            column.RemoveView(row.Container);
+            row.Index = -1;
+            row.FontDirty = true;
+            recycledPool.Push(row);
+        }
+        bool changed = recycleIndices.Count > 0;
+        for (int i = first; i <= last; i++) Mount(i);
+        if (active)
+            for (int i = Math.Max(0, activeIndex - 2); i <= Math.Min(rowHeights.Length - 1, activeIndex + 2); i++)
+                Mount(i);
+        if (changed) backdropHost?.NotifyBackdropChanged();
+        return changed;
+
+        void Mount(int i)
+        {
+            if (mountedRows.ContainsKey(i)) return;
+            var row = recycledPool.Count > 0 ? recycledPool.Pop() : CreateRow();
+            BindText(row, i);
+            StyleLine(row, force: true);
+            mountedRows.Add(i, row);
+            column.AddView(row.Container, new LayoutParams(-1, -2, GravityFlags.Top)
+            {
+                LeftMargin = Dp(16), RightMargin = Dp(16), TopMargin = topPad + rowTops[i]
+            });
+            changed = true;
+        }
+    }
+
+    private void StyleLine(LyricRowHolder row, bool force = false, bool animate = false, int? delay = null)
+    {
+        int index = row.Index;
         int distance = index - activeIndex;
         float scale = !synced || distance == 0 ? 1f : .78f;
         float alpha = !synced ? 1f : distance switch
@@ -453,6 +658,12 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             0 => 1f, -1 => .36f, < -1 => .24f, 1 => .54f, 2 => .40f, _ => .28f
         };
         var view = row.Container;
+        if (!force && row.LastScale == scale && row.LastAlpha == alpha &&
+            row.LastSelected == (distance == 0) && row.LastSynced == synced) return;
+        row.LastScale = scale;
+        row.LastAlpha = alpha;
+        row.LastSelected = distance == 0;
+        row.LastSynced = synced;
         if (view.Selected != (distance == 0)) view.Selected = distance == 0;
         var transition = view.Animate()!;
         transition.Cancel();
@@ -478,37 +689,73 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 
     private bool AlignActiveLine()
     {
-        if (!pendingScroll || detached || lyricsScroll is not { Height: > 0 } viewport || lyricsColumn is not { } column)
+        if (detached || lyricsScroll is not { Height: > 0 } viewport || lyricsColumn is not { } column)
             return true;
-        int padding = rows.Count == 0 ? 0 : (int)(viewport.Height * .42);
-        int top = rows.Count == 0 ? 0 : Math.Max(padding, (viewport.Height - rows[0].Container.Height) / 2);
-        int bottom = rows.Count == 0 ? 0 : Math.Max(padding, (viewport.Height - rows[^1].Container.Height) / 2);
-        if (column.PaddingTop != top || column.PaddingBottom != bottom)
+        if (preparedLines.Count == 0)
         {
-            column.SetPadding(column.PaddingLeft, top, column.PaddingRight, bottom);
+            pendingScroll = snapScroll = false;
+            return true;
+        }
+        if (viewport.Width <= 2 * Dp(16)) return true;
+        if (heightsDirty || rowHeights.Length == 0 || measuredContentWidth != viewport.Width - 2 * Dp(16) ||
+            measuredViewportHeight != viewport.Height || measuredFontScale != (Resources?.Configuration?.FontScale ?? 1f))
+        {
+            UpdateMountedWindow();
+            QueueScroll(snap: true);
             return false;
         }
 
+        // A recycled view can retain its previous height until the next layout pass.
+        int first = rowHeights.Length;
+        foreach (var row in mountedRows.Values)
+        {
+            int height = row.Container.Height;
+            if (height <= 0 || row.Container.IsLayoutRequested || height == rowHeights[row.Index]) continue;
+            rowHeights[row.Index] = height;
+            first = Math.Min(first, row.Index);
+        }
+        if (first < rowHeights.Length)
+        {
+            int anchor = RowAt(viewport.ScrollY);
+            int oldTop = topPad + rowTops[anchor];
+            UpdateOffsets(viewport, first);
+            if (userScrolling)
+                viewport.ScrollBy(0, topPad + rowTops[anchor] - oldTop);
+            else if (synced) QueueScroll(snap: true);
+            UpdateMountedWindow();
+            return false;
+        }
+        if (!pendingScroll) return true;
+        if (column.IsLayoutRequested) return false;
         pendingScroll = false;
         bool snap = snapScroll;
         snapScroll = false;
         if (userScrolling) return true;
         if (!synced && !snap) return true;
         int target = 0;
-        if (activeIndex >= 0 && activeIndex < rows.Count)
+        if (activeIndex >= 0 && activeIndex < rowHeights.Length)
         {
-            var row = rows[activeIndex].Container;
-            target = Math.Clamp(row.Top + (row.Height - viewport.Height) / 2, 0, Math.Max(0, column.Height - viewport.Height));
+            target = Math.Clamp(topPad + rowTops[activeIndex] + (rowHeights[activeIndex] - viewport.Height) / 2,
+                0, Math.Max(0, totalContentHeight - viewport.Height));
         }
         AndroidMotion.Cancel(ref scrollAnimator);
         if (viewport.ScrollY == target) return true;
-        if (snap || !MotionEnabled) viewport.ScrollTo(0, target);
+        if (snap || !MotionEnabled)
+        {
+            viewport.ScrollTo(0, target);
+            UpdateMountedWindow();
+            return !column.IsLayoutRequested;
+        }
         else
         {
             var animation = scrollAnimator = ValueAnimator.OfInt(viewport.ScrollY, target)!;
             animation.SetDuration(420);
             animation.SetInterpolator(AndroidMotion.EmphasizedDecelerate);
-            animation.Update += (_, _) => viewport.ScrollTo(0, ((Java.Lang.Integer)animation.AnimatedValue!).IntValue());
+            animation.Update += (_, _) =>
+            {
+                viewport.ScrollTo(0, ((Java.Lang.Integer)animation.AnimatedValue!).IntValue());
+                UpdateMountedWindow();
+            };
             AndroidMotion.Start(animation, ended =>
             {
                 if (ReferenceEquals(scrollAnimator, ended)) scrollAnimator = null;
@@ -518,6 +765,41 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     }
 
     private bool MotionEnabled => runtime.EffectiveOverlayAppearance.Animations && AndroidMotion.SystemEnabled;
+
+    public override bool OnTouchEvent(MotionEvent? e) => !detached && e is not null;
+
+    public override bool PerformClick()
+    {
+        base.PerformClick();
+        if (detached) return false;
+        SetHudVisible(!hudVisible);
+        if (!OperatingSystem.IsAndroidVersionAtLeast(36))
+            AnnounceForAccessibility(hudVisible ? "已显示控制栏" : "已隐藏控制栏");
+        return true;
+    }
+
+    public override bool DispatchKeyEvent(KeyEvent? e)
+    {
+        if (base.DispatchKeyEvent(e))
+        {
+            if (e?.Action == KeyEventActions.Up) pendingConfirmKey = null;
+            return true;
+        }
+        if (e is null || detached || e.KeyCode is not (Keycode.DpadCenter or Keycode.Enter or Keycode.Space))
+            return false;
+        if (e.Action == KeyEventActions.Down && e.RepeatCount == 0)
+        {
+            pendingConfirmKey = e.KeyCode;
+            return true;
+        }
+        if (e.Action == KeyEventActions.Up)
+        {
+            bool confirm = !e.IsCanceled && pendingConfirmKey == e.KeyCode;
+            pendingConfirmKey = null;
+            return confirm && PerformClick();
+        }
+        return false;
+    }
 
     public override bool DispatchTouchEvent(MotionEvent? e)
     {
@@ -552,7 +834,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         if (!detached && e.ActionMasked is MotionEventActions.Up or MotionEventActions.Cancel)
         {
             if (stageTouch && userScrolling) handler.PostDelayed(resumeAutoScroll, 3500);
-            if (e.ActionMasked == MotionEventActions.Up && stageTouch && !tapMoved) SetHudVisible(!hudVisible);
+            if (e.ActionMasked == MotionEventActions.Up && stageTouch && !tapMoved) PerformClick();
             else if (hudVisible) RestartHudTimeout();
             stageTouch = false;
         }
@@ -569,6 +851,14 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     {
         if (detached) return;
         hudVisible = visible;
+        if (OperatingSystem.IsAndroidVersionAtLeast(30))
+            StateDescription = visible ? "控制栏已显示" : "控制栏已隐藏";
+        ContentDescription = visible ? "隐藏控制栏" : "显示控制栏";
+        if (!visible)
+        {
+            AndroidMotion.Cancel(ref hudProgressAnimator);
+            if (lastHudProgress >= 0) hudProgress.Progress = lastHudProgress;
+        }
         handler.RemoveCallbacks(hideHud);
         ApplyHudVisibility(MotionEnabled);
         if (visible) RestartHudTimeout();
@@ -612,10 +902,46 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         motion.Start();
     }
 
+    private AccessibilityManager? AccessibilityManager =>
+        Context?.GetSystemService(global::Android.Content.Context.AccessibilityService) as AccessibilityManager;
+
+    private long HudTimeoutMs()
+    {
+        try
+        {
+            if (OperatingSystem.IsAndroidVersionAtLeast(29) && AccessibilityManager is { } manager)
+            {
+                int timeout = manager.GetRecommendedTimeoutMillis(4500, ContentMode.Controls | ContentMode.Text);
+                if (timeout > 0) return timeout;
+            }
+        }
+        catch (Exception) { /* Fall back when the accessibility service is unavailable. */ }
+        return 4500;
+    }
+
+    private static bool HasAccessibilityFocus(View view)
+    {
+        if (view.IsAccessibilityFocused) return true;
+        if (view is not ViewGroup group) return false;
+        for (int i = 0, count = group.ChildCount; i < count; i++)
+            if (group.GetChildAt(i) is { } child && HasAccessibilityFocus(child)) return true;
+        return false;
+    }
+
+    private void HideHudIfIdle()
+    {
+        if (!hudVisible || detached) return;
+        if (AccessibilityManager is { IsTouchExplorationEnabled: true } ||
+            TopHudView.HasFocus || BottomHudView.HasFocus ||
+            HasAccessibilityFocus(TopHudView) || HasAccessibilityFocus(BottomHudView))
+            RestartHudTimeout();
+        else SetHudVisible(false);
+    }
+
     private void RestartHudTimeout()
     {
         handler.RemoveCallbacks(hideHud);
-        if (!detached) handler.PostDelayed(hideHud, 4500);
+        if (!detached && hudVisible) handler.PostDelayed(hideHud, HudTimeoutMs());
     }
 
     protected override void OnAttachedToWindow()
@@ -647,19 +973,22 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         AndroidMotion.Cancel(ref atmosphereDrift);
         if (backdropHost is { } scene) scene.CaptureEnabled = false;
         ClearRows();
+        lyricsScroll = null;
+        lyricsColumn = null;
+        pendingConfirmKey = null;
+        lines = null;
         AndroidMotion.ResetPressScales(this);
         Animate()?.Cancel();
         stage.Animate()?.Cancel();
         artFrame?.Animate()?.Cancel();
         quietHeader.Animate()?.Cancel();
-        play.Icon.Animate()?.Cancel();
         TopHudView.Animate()?.Cancel();
         BottomHudView.Animate()?.Cancel();
         artworkFade?.Dispose();
         artworkFade = null;
-        previous.Icon.SetImageDrawable(null);
-        play.Icon.SetImageDrawable(null);
-        next.Icon.SetImageDrawable(null);
+        previous.ClearGlyph();
+        play.ClearGlyph();
+        next.ClearGlyph();
         artwork = null;
         hideHud.Dispose();
         resumeAutoScroll.Dispose();
@@ -669,14 +998,41 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 
     public override WindowInsets? OnApplyWindowInsets(WindowInsets? insets)
     {
-        ApplyInsets(insets?.DisplayCutout);
+        ApplyInsets(insets);
         return base.OnApplyWindowInsets(insets);
     }
 
-    private void ApplyInsets(DisplayCutout? cutout)
+    private void ApplyInsets(WindowInsets? insets)
     {
-        int left = cutout?.SafeInsetLeft ?? 0, right = cutout?.SafeInsetRight ?? 0;
-        int top = cutout?.SafeInsetTop ?? 0, bottom = cutout?.SafeInsetBottom ?? 0;
+        int left = 0, right = 0, top = 0, bottom = 0;
+        if (insets is not null && OperatingSystem.IsAndroidVersionAtLeast(30))
+        {
+            int mask = WindowInsets.Type.SystemBars() | WindowInsets.Type.DisplayCutout() |
+                WindowInsets.Type.MandatorySystemGestures();
+            var visible = insets.GetInsets(mask);
+            var cutout = insets.GetInsetsIgnoringVisibility(WindowInsets.Type.DisplayCutout());
+            left = Math.Max(visible.Left, cutout.Left);
+            top = Math.Max(visible.Top, cutout.Top);
+            right = Math.Max(visible.Right, cutout.Right);
+            bottom = Math.Max(visible.Bottom, cutout.Bottom);
+        }
+        else if (insets is not null && OperatingSystem.IsAndroidVersionAtLeast(28))
+        {
+            var cutout = insets.DisplayCutout;
+            left = cutout?.SafeInsetLeft ?? 0;
+            top = cutout?.SafeInsetTop ?? 0;
+            right = cutout?.SafeInsetRight ?? 0;
+            bottom = cutout?.SafeInsetBottom ?? 0;
+            if (OperatingSystem.IsAndroidVersionAtLeast(29))
+            {
+                var system = insets.SystemWindowInsets;
+                var gestures = insets.MandatorySystemGestureInsets;
+                left = Math.Max(left, Math.Max(system.Left, gestures.Left));
+                top = Math.Max(top, Math.Max(system.Top, gestures.Top));
+                right = Math.Max(right, Math.Max(system.Right, gestures.Right));
+                bottom = Math.Max(bottom, Math.Max(system.Bottom, gestures.Bottom));
+            }
+        }
         stage.SetPadding(left + Dp(12), top, right + Dp(12), bottom);
         if (topIsland is { } topGlass && bottomIsland is { } bottomGlass)
         {
@@ -739,7 +1095,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             AndroidMotion.Cancel(ref atmosphereDrift);
             atmosphere = null;
         }
-        ApplyInsets(RootWindowInsets?.DisplayCutout);
+        ApplyInsets(RootWindowInsets);
         ApplyHudVisibility(animate: false);
 
         HudIsland AddIsland(LinearLayout hud, GravityFlags gravity)
@@ -791,6 +1147,33 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     {
         base.OnSizeChanged(w, h, oldw, oldh);
         ApplyVignette();
+        UpdateTransportLayout();
+    }
+
+    protected override void OnConfigurationChanged(global::Android.Content.Res.Configuration? newConfig)
+    {
+        base.OnConfigurationChanged(newConfig);
+        if (detached) return;
+        UpdateTransportLayout();
+        heightsDirty = true;
+        QueueScroll(snap: true);
+    }
+
+    private void UpdateTransportLayout()
+    {
+        if (detached) return;
+        int availableWidth = transportContainer.Width > 0 ? transportContainer.Width : Width;
+        bool stack = availableWidth < Dp(420) || (Resources?.Configuration?.FontScale ?? 1f) > 1.15f;
+        if (stackedTransport == stack) return;
+        stackedTransport = stack;
+        transportContainer.Orientation = stack ? Orientation.Vertical : Orientation.Horizontal;
+        offsetGroup.LayoutParameters = stack
+            ? new LinearLayout.LayoutParams(-1, -2) { BottomMargin = Dp(4) }
+            : new LinearLayout.LayoutParams(0, -2, 1f);
+        playbackGroup.LayoutParameters = stack
+            ? new LinearLayout.LayoutParams(-1, -2)
+            : new LinearLayout.LayoutParams(0, -2, 1f);
+        backdropHost?.NotifyBackdropChanged();
     }
 
     private void ApplyVignette()
@@ -824,12 +1207,12 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         foreach (var label in new[] { hudTitle, quietTitle, quietClock, elapsed, duration, stageTitle, stageArtist, stageClock, stageTimes })
             label?.SetTextColor(theme.Text);
         stageArtist?.SetTextColor(theme.Muted);
-        foreach (var row in rows)
+        foreach (var row in mountedRows.Values)
         {
             row.Original.SetTextColor(theme.Text);
-            row.Translation.SetTextColor(theme.Accent);
+            row.Translation?.SetTextColor(theme.Accent);
         }
-        if (rows.Count == 0 && lyricsColumn?.GetChildAt(0) is TextView status) status.SetTextColor(theme.Muted);
+        emptyStatusView?.SetTextColor(theme.Muted);
         if (artFrame is not null)
         {
             if (theme.IsLiquid)
@@ -999,18 +1382,33 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         if (button.Alpha != alpha) button.Alpha = alpha;
     }
 
-    private sealed record TransportControl(Button Button, ImageView Icon);
+    private sealed record TransportControl(Button Button, ImageView Icon)
+    {
+        public AndroidThemeRenderer.TransportGlyph? Glyph { get; set; }
+
+        public void ClearGlyph()
+        {
+            Icon.Animate()?.Cancel();
+            Icon.SetImageDrawable(null);
+            Glyph?.Dispose();
+            Glyph = null;
+        }
+    }
 
     private void SetTransport(TransportControl item, string action, string description, bool primary = false)
     {
-        item.Icon.SetImageDrawable(theme.TransportIcon(action, primary ? theme.AccentText : theme.Text));
+        item.ClearGlyph();
+        item.Icon.ScaleX = item.Icon.ScaleY = 1f;
+        if (primary) item.Icon.Alpha = item.Button.Enabled ? 1f : .85f;
+        item.Glyph = theme.TransportIcon(action, primary ? theme.AccentText : theme.Text);
+        item.Icon.SetImageDrawable(item.Glyph);
         item.Button.ContentDescription = description;
     }
 
     private TransportControl AddTransportButton(LinearLayout row, Action action)
     {
         var cell = new FrameLayout(Context!);
-        var dimensions = new LinearLayout.LayoutParams(0, Dp(44), 1);
+        var dimensions = new LinearLayout.LayoutParams(0, Dp(48), 1);
         dimensions.SetMargins(Dp(2), 0, Dp(2), 0);
         row.AddView(cell, dimensions);
         var button = CreateButton("", action);

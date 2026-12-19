@@ -23,6 +23,8 @@ public sealed class LyricsOverlayService : Service
     public const string ClassName = "com.lumalyrics.android.LyricsOverlayService";
     private const string Prefix = "com.lumalyrics.android.ACTION_";
     public const string StartAction = Prefix + "START_OVERLAY";
+    public const string AlbumApplyAction = Prefix + "ALBUM_APPLY";
+    public const string StopOverlayAction = Prefix + "STOP_OVERLAY_ONLY";
     public const string StopAction = Prefix + "STOP_OVERLAY";
     public const string VisibleAction = Prefix + "TOGGLE_VISIBLE";
     public const string LockAction = Prefix + "TOGGLE_LOCK";
@@ -92,6 +94,20 @@ public sealed class LyricsOverlayService : Service
     private int originX, originY;
     private AndroidSettings? applied;
     private DisplayViewport lastViewport;
+    private float lastDensity;
+    private bool pendingFractionAlign;
+    private DisplayViewport pendingViewport;
+    private float pendingFraction;
+    private DisplayViewport cachedViewport;
+    private bool viewportDirty = true;
+    private long lastViewportCheckedAt;
+    private bool cachedOverlayPermitted;
+    private bool permissionDirty = true;
+    private long lastPermissionCheckedAt;
+    private bool explicitStop;
+    private int activeImports;
+    private Java.Lang.Runnable autoStopCheck = null!, drawFrame = null!;
+    private Java.Lang.Runnable notificationPoll = null!;
 
     internal static Intent Command(Context context, string action) =>
         new Intent(context, typeof(LyricsOverlayService)).SetAction(action)!;
@@ -99,7 +115,12 @@ public sealed class LyricsOverlayService : Service
     public override void OnCreate()
     {
         base.OnCreate();
+        viewportDirty = permissionDirty = true;
+        autoStopCheck = new Java.Lang.Runnable(CheckAutoStop);
+        drawFrame = new Java.Lang.Runnable(DrawFrame);
+        notificationPoll = new Java.Lang.Runnable(PollNotificationLine);
         runtime = AndroidAppRuntime.Get(this);
+        runtime.AcquireMediaConsumer();
         touchSlop = ViewConfiguration.Get(this)!.ScaledTouchSlop;
         menuTimeout = new Java.Lang.Runnable(CloseMenu);
         menuPlacement = new Java.Lang.Runnable(PlaceMenu);
@@ -113,14 +134,15 @@ public sealed class LyricsOverlayService : Service
         channel.EnableVibration(false);
         notifications.CreateNotificationChannel(channel);
         runtime.Changed += Refresh;
-        runtime.Batch.Changed += UpdateNotification;
-        runtime.AlbumApply.Changed += UpdateNotification;
+        runtime.Batch.Changed += OnBackgroundTaskChanged;
+        runtime.AlbumApply.Changed += OnBackgroundTaskChanged;
     }
 
     public override IBinder? OnBind(Intent? intent) => null;
 
     public override StartCommandResult OnStartCommand(Intent? intent, StartCommandFlags flags, int startId)
     {
+        permissionDirty = true;
         if (!foreground)
         {
             using var notification = BuildNotification();
@@ -132,12 +154,26 @@ public sealed class LyricsOverlayService : Service
         if (intent?.Action == StopAction)
         {
             runtime.Log.Debug("AndroidOverlay", "Foreground command: stop overlay.");
-            runtime.AlbumApply.Cancel();
+            explicitStop = true;
+            runtime.Batch.Pause();
+            runtime.AlbumApply.Cancel(clearPersistedJob: true);
+            runtime.OverlayRunning = false;
             StopSelf();
             return StartCommandResult.NotSticky;
         }
+        if (intent?.Action == StopOverlayAction)
+        {
+            runtime.OverlayRunning = false;
+            StopDrawing();
+            runtime.OverlayIssue = null;
+            runtime.Notify();
+            OnBackgroundTaskChanged();
+            return StartCommandResult.NotSticky;
+        }
 
-        runtime.OverlayRunning = true;
+        if (intent?.Action is StartAction or VisibleAction or LockAction or TranslationAction or CenterAction
+            or ThemeAction or SizeAction or AppearanceAction or OffsetAction or MenuAction)
+            runtime.OverlayRunning = true;
         switch (intent?.Action)
         {
             case StartAction: runtime.Log.Debug("AndroidOverlay", "Foreground command: start overlay."); break;
@@ -182,7 +218,9 @@ public sealed class LyricsOverlayService : Service
                     else if (intent.HasExtra("deltaMs")) runtime.AdjustSongOffset(intent.GetIntExtra("deltaMs", 0));
                 }
                 break;
+            case AlbumApplyAction: break;
             case ImportAction:
+                activeImports++;
                 _ = ImportDesktop(intent.GetStringExtra("path"));
                 break;
             case BatchAction:
@@ -196,7 +234,16 @@ public sealed class LyricsOverlayService : Service
             case PrefetchAlbumAction:
                 runtime.Log.Debug("AndroidOverlay", "Foreground command: prefetch album.");
                 int cap = runtime.Settings.BatchMaxPerRun;
-                runtime.Batch.Start("album", null, cap > 0 ? cap : null);
+                var expectedTitle = intent.GetStringExtra("expectedTitle");
+                var expectedArtist = intent.GetStringExtra("expectedArtist");
+                var expectedAlbum = intent.GetStringExtra("expectedAlbum");
+                var startResult = BatchStartResult.MissingAlbum;
+                if (!string.IsNullOrWhiteSpace(expectedTitle) && !string.IsNullOrWhiteSpace(expectedAlbum))
+                {
+                    var expectedTrack = new Track(expectedTitle, expectedArtist ?? "", expectedAlbum, null);
+                    startResult = runtime.Batch.Start("album", null, cap > 0 ? cap : null, expectedTrack);
+                }
+                Toast.MakeText(this, AndroidBatchPrefetchController.AlbumStartMessage(startResult), ToastLength.Short)?.Show();
                 break;
             case CancelAlbumApplyAction: runtime.AlbumApply.Cancel(); break;
             case PauseBatchAction: runtime.Batch.Pause(); break;
@@ -206,6 +253,7 @@ public sealed class LyricsOverlayService : Service
         }
         runtime.Notify();
         if (intent?.Action == MenuAction) ToggleMenu();
+        OnBackgroundTaskChanged();
         return StartCommandResult.NotSticky;
     }
 
@@ -239,13 +287,13 @@ public sealed class LyricsOverlayService : Service
 
     private async Task ImportDesktop(string? path)
     {
-        if (string.IsNullOrWhiteSpace(path))
-        {
-            global::Android.Util.Log.Warn("LumaLyrics", "Desktop import requires a path.");
-            return;
-        }
         try
         {
+            if (string.IsNullOrWhiteSpace(path))
+            {
+                global::Android.Util.Log.Warn("LumaLyrics", "Desktop import requires a path.");
+                return;
+            }
             var result = await runtime.ImportDesktopAsync(path, lifetime.Token);
             global::Android.Util.Log.Info("LumaLyrics", $"Desktop import complete ({result.SourceKind}): lyrics={result.ImportedLyrics}, skippedLyrics={result.SkippedLyrics}, translations={result.ImportedTranslations}, skippedTranslations={result.SkippedTranslations}");
         }
@@ -253,6 +301,40 @@ public sealed class LyricsOverlayService : Service
         {
             global::Android.Util.Log.Warn("LumaLyrics", $"Desktop import ended: {e.GetType().Name}");
         }
+        finally
+        {
+            activeImports--;
+            ScheduleAutoStopCheck();
+        }
+    }
+
+    private bool Idle => !runtime.OverlayRunning && !runtime.Batch.IsRunning &&
+        !runtime.AlbumApply.IsRunning && activeImports == 0;
+
+    private void OnBackgroundTaskChanged()
+    {
+        if (destroying) return;
+        UpdateNotification();
+        ScheduleAutoStopCheck();
+    }
+
+    private void ScheduleAutoStopCheck()
+    {
+        if (destroying) return;
+        handler.RemoveCallbacks(autoStopCheck);
+        if (Idle) handler.Post(autoStopCheck);
+    }
+
+    private void CheckAutoStop()
+    {
+        if (!destroying && Idle) StopSelf();
+    }
+
+    private void StopDrawing()
+    {
+        handler.RemoveCallbacks(drawFrame);
+        handler.RemoveCallbacks(notificationPoll);
+        Detach();
     }
 
     public override void OnConfigurationChanged(global::Android.Content.Res.Configuration? newConfig)
@@ -264,11 +346,17 @@ public sealed class LyricsOverlayService : Service
         CloseMenu(immediate: true);
         AndroidMotion.Cancel(ref positionAnimator);
         dragging = false;
+        pendingFractionAlign = false;
         applied = null;
         lastViewport = default;
+        viewportDirty = true;
         Refresh();
         if (foreground && !runtime.OverlayRunning) UpdateNotification();
-        handler.PostDelayed(Refresh, 80);
+        handler.PostDelayed(() =>
+        {
+            viewportDirty = true;
+            Refresh();
+        }, 80);
     }
 
     private bool IsSystemNightMode() =>
@@ -278,24 +366,35 @@ public sealed class LyricsOverlayService : Service
     private Notification BuildNotification()
     {
         bool isNight = IsSystemNightMode();
-        Color primaryTextColor = Color.ParseColor(isNight ? "#F4F6FA" : "#181C24");
-        Color secondaryTextColor = Color.ParseColor(isNight ? "#B8C0CF" : "#5A6270");
-        Color iconTintColor = Color.ParseColor(isNight ? "#F0F3F8" : "#1C222D");
-        Color activeTextColor = Color.ParseColor(isNight ? "#FFFFFF" : "#1D4ED8");
+        using var config = new global::Android.Content.Res.Configuration(Resources!.Configuration!);
+        config.UiMode = (config.UiMode & ~global::Android.Content.Res.UiMode.NightMask) |
+            (isNight ? global::Android.Content.Res.UiMode.NightYes : global::Android.Content.Res.UiMode.NightNo);
+        using var colorContext = CreateConfigurationContext(config)!;
+        Color ReadColor(int id) => new(colorContext.GetColor(id));
+        Color primaryTextColor = ReadColor(Resource.Color.notif_text_primary);
+        Color secondaryTextColor = ReadColor(Resource.Color.notif_text_secondary);
+        Color iconTintColor = ReadColor(Resource.Color.notif_icon_tint);
+        Color activeTextColor = ReadColor(Resource.Color.notif_btn_active_text);
+        Color accentColor = ReadColor(Resource.Color.notif_accent);
         int buttonBackground = isNight ? Resource.Drawable.bg_notif_btn_dark : Resource.Drawable.bg_notif_btn_light;
         int activeButtonBackground = isNight ? Resource.Drawable.bg_notif_btn_active_dark : Resource.Drawable.bg_notif_btn_active_light;
         var settings = runtime.Settings;
         var progress = runtime.Batch.Progress;
         bool batchRunning = runtime.Batch.IsRunning;
-        var albumProgress = !batchRunning && runtime.AlbumApply.IsRunning ? runtime.AlbumApply.Progress : null;
+        var albumProgress = runtime.AlbumApply.IsRunning ? runtime.AlbumApply.Progress : null;
         bool albumRunning = albumProgress != null;
+        bool bothRunning = batchRunning && albumRunning;
+        string bothSummary = bothRunning
+            ? $"批量 {Math.Max(0, progress.Total - progress.Pending)}/{progress.Total} · 专辑 {albumProgress!.Completed}/{albumProgress.Total}"
+            : "";
         bool immersiveHidden = !batchRunning && !albumRunning && runtime.OverlayIssue is null
             && settings.OverlayVisible && runtime.ImmersiveActive;
         var media = runtime.Media.Latest;
         var track = media?.Track;
         var title = track is null ? "Luma Lyrics"
             : string.IsNullOrEmpty(track.Artist) ? track.Title : $"{track.Title} · {track.Artist}";
-        var status = batchRunning ? $"批量获取中 · 动态 {progress.Synced}/{progress.Total} · 待处理 {progress.Pending}"
+        var status = bothRunning ? bothSummary
+            : batchRunning ? $"批量获取中 · 动态 {progress.Synced}/{progress.Total} · 待处理 {progress.Pending}"
             : albumProgress != null ? $"整专辑应用中 · {albumProgress.Completed}/{albumProgress.Total}"
             : immersiveHidden ? "沉浸歌词中 · 悬浮已暂隐"
             : runtime.OverlayIssue ?? (!settings.OverlayVisible ? "悬浮歌词已隐藏"
@@ -306,7 +405,7 @@ public sealed class LyricsOverlayService : Service
         using var style = new Notification.DecoratedCustomViewStyle();
         using var builder = new Notification.Builder(this, ChannelId)
             .SetSmallIcon(Resource.Drawable.ic_stat_luma)!
-            .SetColor(Color.ParseColor(isNight ? "#7EB6FF" : "#2563EB").ToArgb())!
+            .SetColor(accentColor.ToArgb())!
             .SetStyle(style)!
             .SetContentTitle(title)!
             .SetContentText(status)!
@@ -314,7 +413,11 @@ public sealed class LyricsOverlayService : Service
             .SetVisibility(NotificationVisibility.Public)!
             .SetOngoing(true)!
             .SetOnlyAlertOnce(true)!;
-        if (batchRunning) builder.SetProgress(progress.Total, Math.Max(0, progress.Total - progress.Pending), progress.Total == 0);
+        if (bothRunning)
+            builder.SetProgress(progress.Total + albumProgress!.Total,
+                Math.Max(0, progress.Total - progress.Pending) + albumProgress.Completed,
+                progress.Total == 0 || albumProgress.Total == 0);
+        else if (batchRunning) builder.SetProgress(progress.Total, Math.Max(0, progress.Total - progress.Pending), progress.Total == 0);
         else if (albumProgress != null) builder.SetProgress(albumProgress.Total, albumProgress.Completed, albumProgress.Total == 0);
 
         using var compact = new RemoteViews(PackageName, Resource.Layout.notification_overlay_compact);
@@ -347,7 +450,8 @@ public sealed class LyricsOverlayService : Service
         expanded.SetTextViewText(Resource.Id.notif_expanded_title, title);
         expanded.SetTextColor(Resource.Id.notif_expanded_title, primaryTextColor);
         expanded.SetOnClickPendingIntent(Resource.Id.notif_expanded_title, content);
-        expanded.SetTextViewText(Resource.Id.notif_subtitle, batchRunning ? progress.Message : albumProgress != null ? albumProgress.Message :
+        expanded.SetTextViewText(Resource.Id.notif_subtitle, bothRunning ? bothSummary
+            : batchRunning ? progress.Message : albumProgress != null ? albumProgress.Message :
             immersiveHidden ? status : line.Length > 0 ? line : runtime.OverlayIssue ?? offsetStatus);
         expanded.SetTextColor(Resource.Id.notif_subtitle, secondaryTextColor);
 
@@ -362,8 +466,18 @@ public sealed class LyricsOverlayService : Service
         BindExpanded(Resource.Id.btn_notif_offset_minus, 9, OffsetAction, "-0.5s", deltaMs: -500);
         BindExpanded(Resource.Id.btn_notif_offset_plus, 10, OffsetAction, "+0.5s", deltaMs: 500);
         BindActivity(Resource.Id.btn_notif_appearance, 11, intent => intent.PutExtra("tab", 2).PutExtra("focusOverlay", true));
-        BindExpanded(Resource.Id.btn_notif_stop_or_pause_batch, 12, batchRunning ? PauseBatchAction : albumRunning ? CancelAlbumApplyAction : StopAction,
-            batchRunning ? "暂停批量" : albumRunning ? "停止专辑" : "停止");
+        expanded.SetViewVisibility(Resource.Id.notif_parallel_task_row, bothRunning ? ViewStates.Visible : ViewStates.Gone);
+        if (bothRunning)
+        {
+            BindExpanded(Resource.Id.btn_notif_parallel_pause_batch, 17, PauseBatchAction, "暂停批量");
+            BindExpanded(Resource.Id.btn_notif_parallel_stop_album, 18, CancelAlbumApplyAction, "停止专辑");
+            BindExpanded(Resource.Id.btn_notif_stop_or_pause_batch, 12, StopAction, "停止");
+        }
+        else
+        {
+            BindExpanded(Resource.Id.btn_notif_stop_or_pause_batch, 12, batchRunning ? PauseBatchAction : albumRunning ? CancelAlbumApplyAction : StopAction,
+                batchRunning ? "暂停批量" : albumRunning ? "停止专辑" : "停止");
+        }
         BindCompact(Resource.Id.btn_compact_visible, 13, VisibleAction, $"{visibility}悬浮歌词",
             settings.OverlayVisible ? Resource.Drawable.ic_notif_eye : Resource.Drawable.ic_notif_eye_off, settings.OverlayVisible);
         BindCompact(Resource.Id.btn_compact_lock, 14, LockAction, $"{locking}悬浮歌词",
@@ -421,7 +535,7 @@ public sealed class LyricsOverlayService : Service
 
     private void Refresh()
     {
-        if (!runtime.OverlayRunning) return;
+        if (!runtime.OverlayRunning) { StopDrawing(); return; }
         handler.RemoveCallbacksAndMessages(null);
         var previousIssue = runtime.OverlayIssue;
         RenderFrame(updateLyricNotification: false);
@@ -432,12 +546,36 @@ public sealed class LyricsOverlayService : Service
 
     private void DrawFrame() => RenderFrame(updateLyricNotification: true);
 
+    private void ScheduleNotificationPoll(long delayMs)
+    {
+        handler.RemoveCallbacks(notificationPoll);
+        handler.PostDelayed(notificationPoll, delayMs);
+    }
+
     private void PollNotificationLine()
     {
+        if (destroying || !runtime.OverlayRunning) { Detach(); return; }
+        bool waitingForPermission = !cachedOverlayPermitted || runtime.OverlayIssue == "需要悬浮窗权限";
+        if (waitingForPermission)
+        {
+            long now = System.Environment.TickCount64;
+            if (now - lastPermissionCheckedAt >= 500)
+            {
+                lastPermissionCheckedAt = now;
+                cachedOverlayPermitted = global::Android.Provider.Settings.CanDrawOverlays(this);
+                if (cachedOverlayPermitted)
+                {
+                    permissionDirty = true;
+                    Refresh();
+                    return;
+                }
+            }
+            ScheduleNotificationPoll(500);
+        }
         var frame = runtime.Frame();
         if (frame.PlayState != PlayState.Playing || frame.Instrumental || frame.CurrentTrack is null) return;
         MaybeUpdateLyricNotification(frame.PrimaryLine);
-        handler.PostDelayed(PollNotificationLine, 250);
+        if (!waitingForPermission) ScheduleNotificationPoll(250);
     }
 
     private void MaybeUpdateLyricNotification(string primary)
@@ -449,20 +587,26 @@ public sealed class LyricsOverlayService : Service
 
     private void RenderFrame(bool updateLyricNotification)
     {
-        if (destroying) return;
+        if (destroying || !runtime.OverlayRunning) { Detach(); return; }
         var frame = runtime.Frame();
         bool playing = frame.PlayState == PlayState.Playing;
         string primary = frame.PrimaryLine;
         if (updateLyricNotification && playing) MaybeUpdateLyricNotification(primary);
 
         var settings = runtime.Settings;
-        bool permitted = global::Android.Provider.Settings.CanDrawOverlays(this);
-        if (!permitted)
+        long permissionNow = System.Environment.TickCount64;
+        if (permissionDirty || permissionNow - lastPermissionCheckedAt >= (cachedOverlayPermitted ? 1000 : 250))
+        {
+            cachedOverlayPermitted = global::Android.Provider.Settings.CanDrawOverlays(this);
+            lastPermissionCheckedAt = permissionNow;
+            permissionDirty = false;
+        }
+        if (!cachedOverlayPermitted)
         {
             if (runtime.OverlayIssue is null) runtime.Log.Warn("AndroidOverlay", "Overlay permission is required.");
             runtime.OverlayIssue = "需要悬浮窗权限";
             Detach();
-            if (playing) handler.PostDelayed(PollNotificationLine, 250);
+            ScheduleNotificationPoll(500);
             return;
         }
         runtime.OverlayIssue = null;
@@ -476,7 +620,7 @@ public sealed class LyricsOverlayService : Service
         if (!settings.OverlayVisible || runtime.ImmersiveActive || frame.Instrumental || frame.CurrentTrack is null)
         {
             Detach();
-            if (playing && frame.CurrentTrack is not null && !frame.Instrumental) handler.PostDelayed(PollNotificationLine, 250);
+            if (playing && frame.CurrentTrack is not null && !frame.Instrumental) ScheduleNotificationPoll(250);
             return;
         }
 
@@ -501,7 +645,7 @@ public sealed class LyricsOverlayService : Service
             if (settings.OverlayBlankHideSeconds > 0 && now - blankSinceTick.Value >= settings.OverlayBlankHideSeconds * 1000L)
             {
                 Detach();
-                if (frame.PlayState == PlayState.Playing) handler.PostDelayed(DrawFrame, 250);
+                if (frame.PlayState == PlayState.Playing) handler.PostDelayed(drawFrame, runtime.NextOverlayDelayMs(frame));
                 return;
             }
 
@@ -520,8 +664,10 @@ public sealed class LyricsOverlayService : Service
                 dragging = false;
                 CloseMenu(immediate: true);
             }
-            var viewport = GetDisplayViewport();
-            bool changed = blurAppearanceDirty || !SameAppearance(applied, settings) || viewport != lastViewport;
+            if (!attached) viewportDirty = true;
+            var viewport = GetCachedDisplayViewport();
+            bool changed = blurAppearanceDirty || !SameAppearance(applied, settings) || viewport != lastViewport ||
+                lastDensity != Resources!.DisplayMetrics!.Density;
             if (changed) ApplyAppearance(settings, viewport);
             content.ShowLines(primary, translation, next);
             if (!attached)
@@ -536,18 +682,37 @@ public sealed class LyricsOverlayService : Service
         }
         catch (Exception e) when (e is Java.Lang.SecurityException or WindowManagerBadTokenException or Java.Lang.IllegalArgumentException)
         {
+            permissionDirty = true;
             runtime.Log.Warn("AndroidOverlay", "Could not display the overlay window.", e);
             runtime.OverlayIssue = "悬浮窗暂不可用";
             Detach();
-            if (playing) handler.PostDelayed(PollNotificationLine, 250);
+            if (playing) ScheduleNotificationPoll(250);
             return;
         }
 
-        if (playing) handler.PostDelayed(DrawFrame, 33);
+        if (playing)
+        {
+            long? blankRemainingMs = !hasText && !placeholder && settings.OverlayBlankHideSeconds > 0 && blankSinceTick.HasValue
+                ? Math.Max(0L, settings.OverlayBlankHideSeconds * 1000L - (System.Environment.TickCount64 - blankSinceTick.Value))
+                : null;
+            handler.PostDelayed(drawFrame, runtime.NextOverlayDelayMs(frame, blankRemainingMs));
+        }
     }
 
     private int Dp(float value) => (int)Math.Round(value * Resources!.DisplayMetrics!.Density);
     private bool MotionEnabled => runtime.EffectiveOverlayAppearance.Animations && AndroidMotion.SystemEnabled;
+
+    private DisplayViewport GetCachedDisplayViewport()
+    {
+        long now = System.Environment.TickCount64;
+        if (viewportDirty || now - lastViewportCheckedAt >= 1000)
+        {
+            cachedViewport = GetDisplayViewport();
+            lastViewportCheckedAt = now;
+            viewportDirty = false;
+        }
+        return cachedViewport;
+    }
 
     private DisplayViewport GetDisplayViewport()
     {
@@ -583,6 +748,12 @@ public sealed class LyricsOverlayService : Service
             if (!attached) return;
             var viewport = GetDisplayViewport();
             int x = layout!.X, y = layout.Y;
+            if (pendingFractionAlign && !dragging && positionAnimator is null && card is { Height: > 0 } &&
+                viewport == pendingViewport && lastDensity == Resources!.DisplayMetrics!.Density)
+            {
+                pendingFractionAlign = false;
+                layout.Y = FractionY(viewport, Math.Max(Dp(28), card.Height), pendingFraction);
+            }
             ClampPosition(viewport, center: positionAnimator is null);
             if (x != layout.X || y != layout.Y) UpdateHostLayout();
             ScheduleMenuPlacement();
@@ -740,11 +911,23 @@ public sealed class LyricsOverlayService : Service
         old.OverlayX == current.OverlayX && old.OverlayY == current.OverlayY && old.OverlayYFraction == current.OverlayYFraction &&
         old.LandscapeOverlayWidthPercent == current.LandscapeOverlayWidthPercent &&
         old.LandscapeOverlayX == current.LandscapeOverlayX && old.LandscapeOverlayY == current.LandscapeOverlayY &&
-        old.LandscapeOverlayYFraction == current.LandscapeOverlayYFraction;
+        old.LandscapeOverlayYFraction == current.LandscapeOverlayYFraction &&
+        old.OverlayViewportHeight == current.OverlayViewportHeight &&
+        old.OverlayViewportDensity == current.OverlayViewportDensity &&
+        old.LandscapeOverlayViewportHeight == current.LandscapeOverlayViewportHeight &&
+        old.LandscapeOverlayViewportDensity == current.LandscapeOverlayViewportDensity;
+
+    private int FractionY(DisplayViewport viewport, int height, float fraction)
+    {
+        int minY = viewport.SafeTop + Dp(4);
+        int maxY = Math.Max(minY, viewport.SafeBottom - Dp(4) - height);
+        return minY + (int)Math.Round((maxY - minY) * Math.Clamp(fraction, 0f, 1f));
+    }
 
     private void ApplyAppearance(AndroidSettings settings, DisplayViewport viewport)
     {
-        bool viewportChanged = lastViewport.Width != viewport.Width || lastViewport.Height != viewport.Height;
+        float density = Resources!.DisplayMetrics!.Density;
+        bool viewportChanged = lastViewport != viewport || lastDensity != density;
         bool animateCenter = attached && !dragging && !viewportChanged && applied is { OverlayCenterMode: false } &&
             settings.OverlayCenterMode && MotionEnabled;
         int previousX = layout!.X, previousY = layout.Y;
@@ -753,13 +936,18 @@ public sealed class LyricsOverlayService : Service
         bool positionChanged = applied is null || viewportChanged || applied.OverlayCenterMode != settings.OverlayCenterMode ||
             (viewport.IsLandscape
                 ? applied.LandscapeOverlayX != settings.LandscapeOverlayX || applied.LandscapeOverlayY != settings.LandscapeOverlayY ||
+                    applied.LandscapeOverlayViewportHeight != settings.LandscapeOverlayViewportHeight ||
+                    applied.LandscapeOverlayViewportDensity != settings.LandscapeOverlayViewportDensity ||
                     applied.LandscapeOverlayYFraction != settings.LandscapeOverlayYFraction
                 : applied.OverlayX != settings.OverlayX || applied.OverlayY != settings.OverlayY ||
+                    applied.OverlayViewportHeight != settings.OverlayViewportHeight ||
+                    applied.OverlayViewportDensity != settings.OverlayViewportDensity ||
                     applied.OverlayYFraction != settings.OverlayYFraction);
-        if (positionChanged || viewport != lastViewport || settings.OverlayLocked || !MotionEnabled)
+        if (positionChanged || settings.OverlayLocked || !MotionEnabled)
             AndroidMotion.Cancel(ref positionAnimator);
         applied = settings;
         lastViewport = viewport;
+        lastDensity = density;
         int max = Math.Max(1, viewport.SafeWidth - Dp(12));
         int widthPercent = viewport.IsLandscape
             ? (settings.LandscapeOverlayWidthPercent is int lw
@@ -776,14 +964,29 @@ public sealed class LyricsOverlayService : Service
             ? (GetSystemService(InputService) as InputManager)?.MaximumObscuringOpacityForTouch ?? .8f : 1f;
         if (positionChanged && !dragging)
         {
-            int cardH = Math.Max(Dp(56), card?.Height ?? Dp(72));
-            int travelY = Math.Max(0, viewport.SafeHeight - cardH - Dp(8));
+            int estimatedHeight = Math.Max(Dp(28), card?.Height ?? 0);
             int centeredX = viewport.SafeLeft + (viewport.SafeWidth - layout.Width) / 2;
             int? savedX = viewport.IsLandscape ? settings.LandscapeOverlayX : settings.OverlayX;
             int? savedY = viewport.IsLandscape ? settings.LandscapeOverlayY : settings.OverlayY;
-            float fraction = viewport.IsLandscape ? settings.LandscapeOverlayYFraction ?? settings.OverlayYFraction : settings.OverlayYFraction;
+            int? savedH = viewport.IsLandscape ? settings.LandscapeOverlayViewportHeight : settings.OverlayViewportHeight;
+            float? savedD = viewport.IsLandscape ? settings.LandscapeOverlayViewportDensity : settings.OverlayViewportDensity;
+            bool hasExplicitFraction = !viewport.IsLandscape || settings.LandscapeOverlayYFraction.HasValue;
+            float fraction = viewport.IsLandscape && hasExplicitFraction
+                ? settings.LandscapeOverlayYFraction.GetValueOrDefault() : settings.OverlayYFraction;
             layout.X = settings.OverlayCenterMode ? centeredX : savedX ?? centeredX;
-            layout.Y = savedY ?? (viewport.SafeTop + Dp(4) + (int)Math.Round(travelY * Math.Clamp(fraction, 0f, 1f)));
+            if (savedY is int py && (savedH is null || savedD is null ||
+                (Math.Abs(viewport.SafeHeight - savedH.Value) <= 2 && Math.Abs(density - savedD.Value) <= 0.01f)))
+            {
+                layout.Y = py;
+                pendingFractionAlign = false;
+            }
+            else
+            {
+                layout.Y = FractionY(viewport, estimatedHeight, fraction);
+                pendingViewport = viewport;
+                pendingFraction = fraction;
+                pendingFractionAlign = true;
+            }
         }
         ClampPosition(viewport, center: positionAnimator is null);
         if (animateCenter)
@@ -795,7 +998,6 @@ public sealed class LyricsOverlayService : Service
             MoveCardTo(targetX, targetY, viewport);
         }
         var appearance = AndroidAppRuntime.NormalizeOverlayAppearance(settings.OverlayAppearance);
-        float density = Resources!.DisplayMetrics!.Density;
         float effect = (float)appearance.BackgroundEffectOpacity();
         liquidCornerRatio = appearance.CornerRatio ?? 0;
         drawRoundedLiquidOnCard = appearance.Material == "liquid" && liquidCornerRatio > 0;
@@ -1221,6 +1423,7 @@ public sealed class LyricsOverlayService : Service
         switch (touch.ActionMasked)
         {
             case MotionEventActions.Down:
+                pendingFractionAlign = false;
                 AndroidMotion.Cancel(ref positionAnimator);
                 dragging = true;
                 moved = false;
@@ -1251,23 +1454,29 @@ public sealed class LyricsOverlayService : Service
                     int minY = viewport.SafeTop + Dp(4);
                     int maxY = Math.Max(minY, viewport.SafeBottom - Dp(4) - Math.Max(Dp(28), card.Height));
                     float fraction = maxY > minY ? Math.Clamp((layout.Y - minY) / (float)(maxY - minY), 0f, 1f) : 0f;
+                    float density = Resources!.DisplayMetrics!.Density;
                     runtime.UpdateSettings(s => viewport.IsLandscape
                         ? s with
                         {
                             LandscapeOverlayX = s.OverlayCenterMode ? s.LandscapeOverlayX : layout.X,
                             LandscapeOverlayY = layout.Y,
-                            LandscapeOverlayYFraction = fraction
+                            LandscapeOverlayYFraction = fraction,
+                            LandscapeOverlayViewportHeight = viewport.SafeBottom - viewport.SafeTop,
+                            LandscapeOverlayViewportDensity = density
                         }
                         : s with
                         {
                             OverlayX = s.OverlayCenterMode ? s.OverlayX : layout.X,
                             OverlayY = layout.Y,
-                            OverlayYFraction = fraction
+                            OverlayYFraction = fraction,
+                            OverlayViewportHeight = viewport.SafeBottom - viewport.SafeTop,
+                            OverlayViewportDensity = density
                         });
                 }
                 else card.PerformClick();
                 break;
             case MotionEventActions.PointerDown or MotionEventActions.Cancel when dragging:
+                pendingFractionAlign = false;
                 dragging = false;
                 var bounds = GetDisplayViewport();
                 int draggedX = layout.X, draggedY = layout.Y;
@@ -1288,6 +1497,7 @@ public sealed class LyricsOverlayService : Service
         CloseMenu(immediate: true);
         AndroidMotion.Cancel(ref positionAnimator);
         dragging = false;
+        pendingFractionAlign = false;
         applied = null;
         if (card is not null) AndroidMotion.Reset(card);
         try
@@ -1303,12 +1513,18 @@ public sealed class LyricsOverlayService : Service
     public override void OnDestroy()
     {
         destroying = true;
+        pendingFractionAlign = false;
         lifetime.Cancel();
         lifetime.Dispose();
         runtime.Changed -= Refresh;
-        runtime.Batch.Changed -= UpdateNotification;
-        runtime.AlbumApply.Changed -= UpdateNotification;
-        runtime.AlbumApply.Cancel();
+        runtime.ReleaseMediaConsumer();
+        runtime.Batch.Changed -= OnBackgroundTaskChanged;
+        runtime.AlbumApply.Changed -= OnBackgroundTaskChanged;
+        if (!explicitStop)
+        {
+            runtime.AlbumApply.SuspendForShutdown();
+            runtime.Batch.Pause();
+        }
         handler.RemoveCallbacksAndMessages(null);
         Detach();
         if (overlayDialog is not null)
@@ -1319,9 +1535,11 @@ public sealed class LyricsOverlayService : Service
         }
         roundedBlurBackground?.Dispose();
         roundedBlurBackground = null;
+        notificationPoll.Dispose();
         menuTimeout?.Dispose();
         menuPlacement?.Dispose();
-        runtime.Batch.Pause();
+        autoStopCheck.Dispose();
+        drawFrame.Dispose();
         runtime.OverlayRunning = false;
         runtime.OverlayIssue = null;
         runtime.Notify();

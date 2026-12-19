@@ -1,14 +1,26 @@
+using System.Text.Json;
 using LumaLyrics.Core;
 using LumaLyrics.Infrastructure;
 using Handler = Android.OS.Handler;
 
 namespace LumaLyrics.Android;
 
+public enum AlbumSourceStartResult { Started, SavedOnlyWaitingForWifi }
+
+public sealed record PersistedAlbumApplyJob(Track SeedTrack, string AlbumKey, string PreferenceId,
+    long LyricsGeneration, long TranslationGeneration, AlbumSourceApplyMode Mode, bool TranslateSeed,
+    DateTimeOffset CreatedUtc);
+
 // Lifecycle and events belong to the main thread. Workers only post results for their own run.
 public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAlbumCatalog catalog,
     PlaybackHistoryStore history, Func<bool> foregroundBusy, Func<bool> wifiOnly, Func<bool> isOnWifi,
-    Handler main, AppLog log)
+    Handler main, AppLog log, string dataRoot, Func<CancellationToken, Task<bool>> ensureOverridesFlushed,
+    Func<bool> hasPendingOverrides)
 {
+    private sealed class OverrideProtectionBlockedException : Exception { }
+    private const string BlockedMessage = "存在待同步的手动保护记录，整专辑应用已暂缓";
+    private readonly string jobPath = Path.Combine(dataRoot, "album-apply-job.json");
+    private readonly object jobLock = new();
     long activeRunId;
     CancellationTokenSource? run;
     string? albumKey;
@@ -18,9 +30,58 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
     public event Action<Track, bool>? TrackUpdated;
     public event Action? Finished;
 
-    public void Start(Track seed, AlbumSourcePreference preference, AlbumSourceApplyMode mode, bool translateSeed)
+    internal PersistedAlbumApplyJob? ReadJob()
     {
-        Cancel();
+        lock (jobLock)
+        {
+            try
+            {
+                var job = JsonSerializer.Deserialize<PersistedAlbumApplyJob>(File.ReadAllText(jobPath));
+                if (job?.SeedTrack == null || string.IsNullOrWhiteSpace(job.AlbumKey) ||
+                    string.IsNullOrWhiteSpace(job.PreferenceId) || job.CreatedUtc == default || !Enum.IsDefined(job.Mode))
+                    throw new JsonException();
+                return job;
+            }
+            catch (FileNotFoundException) { return null; }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+            {
+                log.Warn("AndroidAlbum", $"Could not read album job ({e.GetType().Name}).");
+                return null;
+            }
+        }
+    }
+
+    internal bool MatchesJob(PersistedAlbumApplyJob job) => ReadJob() is { } current &&
+        current.AlbumKey == job.AlbumKey && current.PreferenceId == job.PreferenceId &&
+        current.LyricsGeneration == job.LyricsGeneration && current.TranslationGeneration == job.TranslationGeneration &&
+        current.Mode == job.Mode && current.CreatedUtc == job.CreatedUtc;
+
+    internal void DeleteJob(PersistedAlbumApplyJob job)
+    {
+        lock (jobLock)
+        {
+            if (!MatchesJob(job)) return;
+            try { File.Delete(jobPath); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                log.Warn("AndroidAlbum", $"Could not remove album job ({e.GetType().Name}).");
+            }
+        }
+    }
+
+    public AlbumSourceStartResult Start(Track seed, AlbumSourcePreference preference, AlbumSourceApplyMode mode, bool translateSeed,
+        DateTimeOffset? existingCreatedUtc = null)
+    {
+        bool isResume = existingCreatedUtc.HasValue;
+        Cancel(clearPersistedJob: !isResume);
+        var job = new PersistedAlbumApplyJob(seed, preference.AlbumKey, preference.PreferenceId,
+            preference.LyricsGeneration, preference.TranslationGeneration, mode, translateSeed,
+            existingCreatedUtc ?? DateTimeOffset.UtcNow);
+        try { lock (jobLock) AndroidData.Write(jobPath, job); }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or JsonException)
+        {
+            log.Warn("AndroidAlbum", $"Could not persist album job ({e.GetType().Name}).");
+        }
         long id = Interlocked.Increment(ref activeRunId);
         var source = (mode == AlbumSourceApplyMode.TranslationOnly ? preference.TranslationSource : preference.LyricsSource)!.Value;
         var initial = new AlbumSourceProgress(true, preference.Album, source, mode, 0, 0, 0, 0, 0, 0,
@@ -30,7 +91,7 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
             Progress = initial with { Running = false, Message = "已保存当前曲目与专辑偏好；已开启仅 Wi-Fi 获取，当前未连接 Wi-Fi" };
             Changed?.Invoke();
             Finished?.Invoke();
-            return;
+            return AlbumSourceStartResult.SavedOnlyWaitingForWifi;
         }
         var cancellation = run = new CancellationTokenSource();
         albumKey = preference.AlbumKey;
@@ -43,6 +104,13 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
             using var monitor = CancellationTokenSource.CreateLinkedTokenSource(token);
             var current = initial;
             bool OwnsRun() => Volatile.Read(ref activeRunId) == id;
+            bool blockedByOverrides = false;
+            bool CanCommit()
+            {
+                if (!OwnsRun()) return false;
+                if (hasPendingOverrides()) Volatile.Write(ref blockedByOverrides, true);
+                return !Volatile.Read(ref blockedByOverrides);
+            }
             void CheckWifi()
             {
                 token.ThrowIfCancellationRequested();
@@ -65,6 +133,12 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
             {
                 while (foregroundBusy()) await Task.Delay(250, ct);
                 CheckWifi();
+                if (!await ensureOverridesFlushed(ct))
+                {
+                    Volatile.Write(ref blockedByOverrides, true);
+                    throw new OverrideProtectionBlockedException();
+                }
+                CheckWifi();
             }
             void Report(AlbumSourceProgress p)
             {
@@ -77,17 +151,24 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
                 });
             }
             var watching = WatchWifi();
+            bool completed = false;
             string message;
             try
             {
                 await BeforeTrack(token);
-                current = await applier.ApplyAlbumBatchAsync(seed, new(preference, mode, OwnsRun), catalog, tracks,
+                current = await applier.ApplyAlbumBatchAsync(seed, new(preference, mode, CanCommit), catalog, tracks,
                     token, Report, BeforeTrack, (track, result) => main.Post(() =>
                     {
                         if (OwnsRun()) TrackUpdated?.Invoke(track, result.OriginalChanged);
                     }), translateSeed);
                 token.ThrowIfCancellationRequested();
+                if (Volatile.Read(ref blockedByOverrides)) throw new OverrideProtectionBlockedException();
+                completed = true;
                 message = Summary(current);
+            }
+            catch (OverrideProtectionBlockedException)
+            {
+                message = BlockedMessage;
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested)
             {
@@ -108,6 +189,8 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
             {
                 cancellation.Dispose();
                 if (!OwnsRun()) return;
+                if (completed && !Volatile.Read(ref blockedByOverrides) && !token.IsCancellationRequested)
+                    DeleteJob(job);
                 run = null;
                 albumKey = null;
                 Progress = current with { Running = false, Message = message };
@@ -115,6 +198,7 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
                 Finished?.Invoke();
             });
         });
+        return AlbumSourceStartResult.Started;
     }
 
     static string Summary(AlbumSourceProgress p)
@@ -129,17 +213,26 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
 
     public void CancelIfAlbum(string key)
     {
-        if (albumKey == key) Cancel();
+        if (ReadJob() is { } job && job.AlbumKey == key) DeleteJob(job);
+        if (albumKey == key) Cancel(clearPersistedJob: false);
     }
 
-    public void Cancel()
+    public void Cancel(bool clearPersistedJob = true)
+    {
+        if (clearPersistedJob && ReadJob() is { } job) DeleteJob(job);
+        StopRun(suspended: false);
+    }
+
+    public void SuspendForShutdown() => StopRun(suspended: true);
+
+    private void StopRun(bool suspended)
     {
         if (run is not { } cancellation || Progress is not { } p) return;
         Interlocked.Increment(ref activeRunId);
         run = null;
         albumKey = null;
         cancellation.Cancel();
-        Progress = p with { Running = false, Message = $"已停止《{p.Album}》的整专辑应用（已更新 {p.Updated} 首）" };
+        Progress = p with { Running = false, Message = suspended ? "后台任务已中断，将在恢复后继续" : $"已停止《{p.Album}》的整专辑应用（已更新 {p.Updated} 首）" };
         Changed?.Invoke();
         Finished?.Invoke();
     }
