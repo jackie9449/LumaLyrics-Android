@@ -32,6 +32,10 @@ public partial class OverlayWindow : Window
     internal bool CanDrag=>!instrumental && (!IsLocked || appearanceEditing);
     internal bool AppearanceEditing=>appearanceEditing;
     internal bool GlassHostVisible=>backdrop.HostVisible;
+    internal bool GlassUsingEffectPipeline=>backdrop.GlassUsingEffectPipeline;
+    internal float GlassBlurAmount=>backdrop.GlassBlurAmount;
+    internal float GlassSaturation=>backdrop.GlassSaturation;
+    internal string? GlassEffectError=>backdrop.GlassEffectError;
     internal bool GlassHostInputTransparent=>backdrop.HostInputTransparent;
     internal nint GlassHostHandle=>backdrop.HostHandle;
     internal float GlassHostOpacity=>backdrop.HostOpacity;
@@ -144,7 +148,7 @@ public partial class OverlayWindow : Window
     {
         if(closed || interactiveMove || !IsVisible || instrumental){StopContrastSampling();return;}
         var a=CurrentAppearance;
-        if(!a.AdaptiveContrast || a.Material!="liquid" || a.Transparent){StopContrastSampling();return;}
+        if(!a.AdaptiveContrast || a.Material!="liquid" || a.Transparent || a.Opacity<=0){StopContrastSampling();return;}
         bool alreadyScheduled=contrastTimer.IsEnabled;
         contrastTimer.Start();
         if(contrastSampling || (alreadyScheduled && !timerTick))return;

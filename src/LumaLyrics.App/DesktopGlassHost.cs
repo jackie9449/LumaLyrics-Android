@@ -3,6 +3,7 @@ using System.Numerics;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
+using System.Windows.Threading;
 using LumaLyrics.Infrastructure;
 using Windows.UI.Composition;
 using Windows.UI.Composition.Desktop;
@@ -24,6 +25,14 @@ internal sealed class DesktopGlassHost : IDisposable
     DesktopWindowTarget? target;
     SpriteVisual? surface;
     CompositionBackdropBrush? brush;
+    CompositionEffectBrush? effectBrush;
+    CompositionEffectFactory? effectFactory;
+    DispatcherTimer? pendingFactory;
+    BackdropEffectParameters parameters;
+    internal bool UsingEffectPipeline=>effectBrush is not null;
+    internal float CurrentBlurAmount=>parameters.BlurAmount;
+    internal float CurrentSaturation=>parameters.Saturation;
+    internal string? EffectError {get;private set;}
     CompositionRoundedRectangleGeometry? geometry;
     CompositionGeometricClip? clip;
     (int Width,int Height,int RadiusX,int RadiusY) regionSize;
@@ -38,7 +47,7 @@ internal sealed class DesktopGlassHost : IDisposable
     internal float Opacity=>surface?.Opacity??0;
     public DesktopGlassHost(Window foreground)=>this.foreground=foreground;
 
-    void Create()
+    void Create(BackdropEffectParameters initial)
     {
         if(handle!=0)return;
         if(global::Windows.System.DispatcherQueue.GetForCurrentThread() is null && queueController==0)
@@ -77,13 +86,34 @@ internal sealed class DesktopGlassHost : IDisposable
         }
         compositor=new();compositor.As<ICompositorDesktopInterop>().CreateDesktopWindowTarget(handle,true,out var raw);
         try{target=MarshalInterface<DesktopWindowTarget>.FromAbi(raw);}finally{Marshal.Release(raw);}
-        brush=compositor.CreateHostBackdropBrush();surface=compositor.CreateSpriteVisual();surface.Brush=brush;
+        brush=compositor.CreateHostBackdropBrush();surface=compositor.CreateSpriteVisual();
+        if(CompositionBackdropEffects.TryCreateBrush(compositor,brush,initial,out effectFactory,out effectBrush,out var error))
+        {
+            try
+            {
+                surface.Brush=effectBrush;
+                parameters=initial;
+                CheckFactory();
+            }
+            catch(Exception ex){UseHostBackdrop(ex);}
+        }
+        else {surface.Brush=brush;EffectError=error;}
         geometry=compositor.CreateRoundedRectangleGeometry();clip=compositor.CreateGeometricClip(geometry);surface.Clip=clip;target.Root=surface;
     }
     public void Update(OverlayAppearance appearance)
     {
         if(!foreground.IsVisible){Hide();return;}
-        Create();
+        var nextParameters=CompositionBackdropEffects.ComputeParameters(appearance);
+        Create(nextParameters);
+        if(effectBrush is not null && parameters!=nextParameters)
+        {
+            try
+            {
+                CompositionBackdropEffects.ApplyParameters(effectBrush,nextParameters);
+                parameters=nextParameters;
+            }
+            catch(Exception ex){UseHostBackdrop(ex);}
+        }
         if(!GetWindowRect(NativeWindow.Handle(foreground),out var bounds))throw new Win32Exception();
         int width=bounds.Right-bounds.Left,height=bounds.Bottom-bounds.Top;if(width<=0 || height<=0){Hide();return;}
         var dpi=VisualTreeHelper.GetDpi(foreground);
@@ -120,10 +150,46 @@ internal sealed class DesktopGlassHost : IDisposable
         }
     }
     public void Hide(){if(IsVisible)ShowWindow(handle,0);}
+    // Factory loading can finish after CreateBrush, even when the overlay stays stationary.
+    void CheckFactory()
+    {
+        if(effectFactory is null)return;
+        var status=effectFactory.LoadStatus;
+        if(status==CompositionEffectFactoryLoadStatus.Pending)
+        {
+            pendingFactory??=new(TimeSpan.FromMilliseconds(100),DispatcherPriority.Background,FactoryTick,foreground.Dispatcher);
+            return;
+        }
+        StopFactoryCheck();
+        if(status!=CompositionEffectFactoryLoadStatus.Success)
+            throw effectFactory.ExtendedError??new InvalidOperationException(status.ToString());
+    }
+    void FactoryTick(object? sender,EventArgs e)
+    {
+        try{CheckFactory();}
+        catch(Exception ex){UseHostBackdrop(ex);}
+    }
+    void StopFactoryCheck()
+    {
+        if(pendingFactory is null)return;
+        pendingFactory.Stop();pendingFactory.Tick-=FactoryTick;pendingFactory=null;
+    }
+    void UseHostBackdrop(Exception ex)
+    {
+        EffectError=$"0x{ex.HResult:X8} {ex.Message}";
+        surface!.Brush=brush;
+        DisposeEffects();
+    }
+    void DisposeEffects()
+    {
+        StopFactoryCheck();
+        effectBrush?.Dispose();effectFactory?.Dispose();
+        effectBrush=null;effectFactory=null;parameters=default;
+    }
     public void Dispose()
     {
         Hide();if(target is not null)target.Root=null;
-        surface?.Dispose();clip?.Dispose();geometry?.Dispose();brush?.Dispose();target?.Dispose();compositor?.Dispose();
+        surface?.Dispose();DisposeEffects();clip?.Dispose();geometry?.Dispose();brush?.Dispose();target?.Dispose();compositor?.Dispose();
         surface=null;clip=null;geometry=null;brush=null;target=null;compositor=null;
         if(handle!=0){DestroyWindow(handle);handle=0;}
     }

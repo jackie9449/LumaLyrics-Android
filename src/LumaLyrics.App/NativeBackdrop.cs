@@ -28,6 +28,10 @@ internal sealed class NativeBackdrop : IDisposable
     }
     void OpacityChanged(object? sender,EventArgs e)=>Refresh();
     internal bool HostVisible=>host?.IsVisible==true;
+    internal bool GlassUsingEffectPipeline=>host?.UsingEffectPipeline==true;
+    internal float GlassBlurAmount=>host?.CurrentBlurAmount??0;
+    internal float GlassSaturation=>host?.CurrentSaturation??0;
+    internal string? GlassEffectError=>host?.EffectError;
     internal bool HostInputTransparent=>host?.IsInputTransparent==true;
     internal nint HostHandle=>host?.Handle??0;
     internal float HostOpacity=>HostVisible?host?.Opacity??0:0;

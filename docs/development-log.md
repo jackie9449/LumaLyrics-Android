@@ -2,6 +2,20 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-22 · 桌面端 Batch 2：悬浮歌词路线一 · A（Composition 效果管线、字形对比描边与纯透明保护）
+
+- **改动范围**（零新增 NuGet 依赖，未改 `src/LumaLyrics.Android/`、`Directory.Build.props`、`packages.lock.json` 与持久化结构）：
+  - `src/LumaLyrics.Infrastructure/OverlayContrast.cs` 与 `tests/LumaLyrics.Infrastructure.Tests/OverlayContrastTests.cs`：保留原有 `UseDarkText`、`Paint` 签名与行为；新增 `RelativeLuminance`、`OverlayTextProtection` 与 `ResolveTextProtection`（覆盖液态玻璃浅/深字描边、自适应深字柔白晕、纯透明/零不透明度静态对比保护、小字次行缩放及其他材质不变）并补 10 项单测。
+  - `src/LumaLyrics.App/CompositionBackdropEffects.cs`（新增）、`DesktopGlassHost.cs`、`NativeBackdrop.cs`、`OverlayWindow.xaml.cs`、`GlassMaterialSurface.cs`：零 `unsafe` 托管 CCW 实现 `IGraphicsEffectD2D1Interop` 两级效果链（`GaussianBlur` → `Saturation`），接入 `HostBackdropBrush` 并按材质与 `GlassIntensity` 增量更新参数，异常安全回退原画刷；透出诊断属性并强化 `"liquid"` 边缘高光、内倒角亮环与暗弯月面层次。
+  - `src/LumaLyrics.App/ContrastOutlineEffect.cs`（新增）与 `OverlaySurface.xaml.cs`：运行时通过 `d3dcompiler_47.dll!D3DCompile` 编译缓存 `ps_3_0` 字形对比描边着色器（`c4` 物理像素步长、12 方向外圈、6 点内圈与 8 方向柔光晕，预乘 Alpha 合成），在液态玻璃与纯透明/零不透明度模式按每行实际字号、透明度、CJK 标识与 DPI 挂载并保留原有 8 个 `TextBlock` 布局，同步调整预览模糊半径。
+  - `src/LumaLyrics.App/OverlayBackdropVerification.cs`（新增）与 `UiThemeVerification.cs`：注册 `--verify-overlay-backdrop` 离线验收并导出 5 张实景对比截图。
+- **实际验证结果**：
+  - Release 构建：`dotnet build LumaLyrics.slnx -c Release --no-restore -p:NuGetAudit=false` **0 警告、0 错误**。
+  - 全量单测：`dotnet test LumaLyrics.slnx -c Release --no-build -p:NuGetAudit=false` **1,909/1,909 通过**（Core **582/582**、Infrastructure **1,327/1,327**，0 失败、0 跳过）。
+  - 真实桌面 DWM `--verify-overlay-backdrop`：退出码 `0`，**12/12 全部通过**（`backdrop.foregroundOnlyCaptures=[]`，`effectError=null`，`outline.compileError=null`；Liquid `Blur=7.42` / `Saturation=1.34` / `varianceRatio=0.0475` / `cornerDelta=0`；Frost `Blur=21.36` / `Saturation=1.0624` / `varianceRatio=0.00039` / `cornerDelta=0`；纯透明 `transparentSampleDelta=0`、`transparentDarkEdgePixels=5310`；5 张截图均人工核查清晰无黑边/方角/裁切）。
+  - 真实桌面完整 `--verify-ui`：退出码 `0`，无 `failure.txt`，**1,943/1,943 全部通过**（`overlayCorners.liquid` 31/31、`overlayCorners.frost` 31/31、`overlayAdjustments.*` 45/45、`glassVisuals.*` 4/4）。
+- **未验证范围**：尚未在真实桌面 Apple Music 播放视频／网页／浅色与深色壁纸切换场景下做长时间功耗与高刷新率拖动主观观感实测；尚未打包安装器。
+
 ## 2026-12-22 · 桌面端 Batch 1：对齐 1.4.0 基线、拆分 Windows 文档、补齐分发隐私校验与解锁桌面 UI 回归
 
 - **改动范围**：
