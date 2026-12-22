@@ -2,6 +2,22 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-22 · 桌面端 Batch 1：对齐 1.4.0 基线、拆分 Windows 文档、补齐分发隐私校验与解锁桌面 UI 回归
+
+- **改动范围**：
+  - `Directory.Build.props`：`<Version>` 由 `1.3.0` 对齐为 `1.4.0`（与本地已打标签的 `v1.4.0@87117a4` 一致，后续批次收尾时统一升 `1.5.0`）。
+  - `README.Windows.md`（新增）与 `scripts/publish-ui.ps1`：保留根目录 `README.md` 给 Android 端，新增独立 Windows 说明（去除宣传标语，补充 1.4.0 之后已同步能力说明，并明确永久排除 Apple Music API 完整模式）；`publish-ui.ps1` 打包时将 `README.Windows.md` 复制为发行包内的 `README.md`，核对 36 条本地链接及脚本中 85 项 `docs/...` 路径全部存在。
+  - `docs/release-notes.md`：顶部补回 `# 1.4.0 正式版 · 2026-12-07` 条目，与当前桌面版本基线对齐。
+  - `scripts/verify-distribution.ps1` 与 `scripts/test-distribution.ps1`：`$privateName` 新增拦截 `pending-individual-overrides.json`、`album-apply-job.json` 及两者带 GUID 后缀的 `.tmp` / `.part` 文件，并补充 4 条测试用例。
+- **实际验证结果**：
+  - 分发隐私校验：`scripts/test-distribution.ps1` 退出码 `0`（2 项合法软件夹具 + 80 项私有文件用例通过）。
+  - 构建与版本号：`dotnet restore --locked-mode` 与 `dotnet build -c Release --no-restore -p:NuGetAudit=false` **0 警告、0 错误**，`src/LumaLyrics.App/bin/Release/net10.0-windows10.0.19041.0/LumaLyrics.dll` 文件版本确认为 `1.4.0.0`。
+  - 全量单测：`dotnet test -c Release --no-build -p:NuGetAudit=false` **1,899/1,899 通过**（Core **582/582**、Infrastructure **1,317/1,317**，0 失败、0 跳过）。
+  - 解锁桌面完整 `--verify-ui`（隔离 `--data-dir`，无 `failure.txt`）：
+    - 首轮（`16:07:06`）：退出码 `0`，**1,942/1,943** 通过，唯一失败 `overlayCorners.frost.doesNotActivate`（同期 `liquid`、`frost-roundtrip`、`frost.fadeDoesNotActivate` 均为 `True`）。
+    - 复跑（`16:12:09`）：退出码 `0`，**1,938/1,943** 通过，首轮失败项已通过，本次失败为 4 项 `fontPreview.*` 与 `nativeSurface.excessiveSurfaceFailsClosed`；两次失败项零重叠、并集覆盖 **1,943/1,943**，确认 12 月 20 日锁屏环境下的 64 项异常已恢复，偶发失败源于交互式桌面焦点/悬停干扰（本批未修改任何 C# 应用逻辑）。
+- **未验证范围**：未连接真实桌面 Apple Music 实时媒体会话与线上接口做人工听音回归，也未实际执行完整便携包/安装器打包。
+
 ## 2026-12-20 · 桌面端同步 Android 近期跨平台更新（v1.3.25 / v1.3.31–v1.3.36）
 
 - **共享编排层（`src/LumaLyrics.Infrastructure/`）**：新增 `AnchoredAlbumLookup.cs`、`CommunityTranslationService.cs`（四阶段准备、AMLL/QQ/酷狗回退、平台机翻与 Argos 升级、仅 `previousLookup.Count > 0` 且无任何译文时允许替换自动原词、手动搜译文与成对切换守卫）、`AlbumOperationCoordinator.cs`（外层 `OperationGate` → 内层 `AlbumSourceApplier.Coordinator` 两层零重入锁序、三态持久待补偿队列 `pending-individual-overrides.json`、跨库备份互斥、24h TTL 与 `JobInstanceId` 防误删任务持久化）；扩展 `PairedLyricsCommit.cs`（`SaveManualPair` 校验 `expectedLibrary` 与 `string? expectedBindingId`）、`TranslationRepository.cs`（`SaveManualSelectionChecked`、`RequeueMachineTranslations`）、`TranslationWorkflow.cs`（`OriginalReplaced` 与预期绑定校验）、`TranslationPreparation.cs`（社区服务、专辑偏好与互斥注入）、`LibraryPrefetcher.cs`（`albumPreferenceLookup` 优先查询钩子）。未升级 SQLite 版本（`lyrics.db=5`、`translations.db=2`、`PolicyVersion=37`），未修改 `ResilientLyricsProvider` 默认构造参数（`preferNetEase: false, community: null`）与 `src/LumaLyrics.Android/`。

@@ -26,7 +26,8 @@ $launcherCompiler=Join-Path $dotnetRoot "sdk/$sdkVersion/Roslyn/bincore/csc.dll"
 $launcherVersion=Join-Path $projectRoot '.tools/launcher-version.cs'
 "[assembly:System.Reflection.AssemblyVersion(`"$releaseVersion.0`")]`n[assembly:System.Reflection.AssemblyFileVersion(`"$releaseVersion.0`")]`n[assembly:System.Reflection.AssemblyProduct(`"浮光歌词 LumaLyrics`")]" | Set-Content -LiteralPath $launcherVersion -Encoding utf8
 Invoke-Dotnet $launcherCompiler /nologo /nostdlib /target:winexe /platform:x64 /optimize+ /deterministic+ /codepage:65001 "/win32icon:$projectRoot/src/LumaLyrics.App/Assets/luma.ico" "/out:$destination/浮光歌词.exe" "/reference:$frameworkReference/mscorlib.dll" "/reference:$frameworkReference/System.dll" "/reference:$frameworkReference/System.Windows.Forms.dll" (Join-Path $projectRoot 'launcher/Program.cs') $launcherVersion
-Copy-Item -LiteralPath README.md,THIRD-PARTY-NOTICES.md -Destination $destination -Force
+Copy-Item -LiteralPath README.Windows.md -Destination (Join-Path $destination 'README.md') -Force
+Copy-Item -LiteralPath THIRD-PARTY-NOTICES.md -Destination $destination -Force
 Copy-Item -LiteralPath licenses -Destination $destination -Recurse -Force
 $guide = Join-Path $destination 'docs'
 New-Item -ItemType Directory -Force -Path $guide | Out-Null
