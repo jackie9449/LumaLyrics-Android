@@ -2,6 +2,27 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-23 · 桌面端 Batch 5：个人备份完整性与 Windows → Android 互通（5 张整专辑表可读 JSON 导出与冲突安全合并）
+
+- **改动范围**（直接实施，未调用 Codex，零新增 NuGet 依赖，未改 `Directory.Build.props` 与 Android 版本号）：
+  - **5 张整专辑表可读 JSON 导出与校验（`LumaLyrics.Infrastructure`）**：
+    - `AlbumSourceBackup.cs`（新增）：参照 `TranslationJobBackup.cs`，以 `schemaVersion = 1` 结构化信封从一致快照导出 `album-state/<TableName>.json`（覆盖 `state/lyrics.db` 的 `AlbumAppliedBindings` 与 `state/translations.db` 的 `AlbumSourcePreferences`、`AlbumSourceKnownTracks`、`AlbumAppliedTranslations`、`AlbumSourceAttempts`，按稳定主键排序），排除 `album-apply-job.json` 与 `pending-individual-overrides.json` 等运行期队列文件；5 表均无行时不生成空文件；校验阶段核验信封字段、行内容与 SQLite `JsonElement.DeepEquals` 一致，并核验跨表引用完整性；未向 `manifest.Warnings` 追加条目。
+    - `PersonalLibraryArchive.cs`：`ReadManifest` 保持 `Version is 1 or 2` 兼容旧备份并允许 `kind: "album-state"`；`ValidateFolder` 接入 `AlbumSourceBackup.Validate`；导出 `README.md` 补充 `album-state/` 说明。
+    - `PersonalLibrarySnapshot.cs`：在双库快照与校验完成后调用 `AlbumSourceBackup.Export`。
+    - `PersonalLibraryManifest.cs`：保持 `PersonalLibrarySummary` 与清单 JSON 字段不变，新增 `[JsonIgnore] AlbumStateFileCount`。
+  - **Windows → Android 冲突安全合并**：
+    - `AlbumSourcePreferenceStore.cs`：新增 `DesktopAlbumKnownTrack`、`DesktopAlbumAttempt` 与 `TranslationRepository.MergeDesktopAlbumPreference`；在 Android 目标库检测 `AlbumKey`、`AppleAlbumId`、专辑+艺人及 `KnownTracks` 指纹/时长兼容冲突，命中任一冲突则跳过以保留 Android 已有偏好；无冲突时生成独立 `PreferenceId` 与新代次，写入曲目目录并将桌面当前代次 `Attempts`（含单曲覆盖保护记录）重映射到新代次，**绝不写入 `AlbumAppliedBindings` 或 `AlbumAppliedTranslations`**，避免转移整专辑归属导致本机或导入歌词被后续批处理覆盖。
+    - `DesktopLyricsImport.cs`：`DesktopImportResult` 新增 `{ get; init; }` 字段 `ImportedAlbumPreferences`、`SkippedAlbumPreferences`、`ImportedAlbumOverrides`（默认 `0` 保持既有 5 参比较兼容）；从含 `AlbumSourcePreferences` 的来源库读取偏好、目录及当前代次 `Attempts` 并合并，缺少专辑表的旧库静默跳过。
+    - `src/LumaLyrics.Android/AndroidAppRuntime.cs`：导入完成提示在存在专辑偏好同步或保留记录时追加简洁摘要（均为空时文案不变）。
+  - **测试**：新增 `tests/LumaLyrics.Infrastructure.Tests/AlbumBackupInteropTests.cs`（5 项：文件夹/ZIP 全 5 表往返与跨库一致性、篡改 JSON 且同步哈希仍被拦截、旧版无 `album-state/` v2 备份兼容、冲突安全合并与幂等及不转移归属、缺表旧库导入）；更新 `AlbumSourceApplyTests.cs` 的 `FullSnapshotKeepsPreferencesWhileMergeDoesNotTransferOwnership` 以断言偏好导入、覆盖保护保留且归属不转移。
+- **实际验证结果**：
+  - Release 构建：`dotnet build LumaLyrics.slnx -c Release --no-restore -p:NuGetAudit=false` **0 警告、0 错误**。
+  - 全量单测：`dotnet test LumaLyrics.slnx -c Release --no-build -p:NuGetAudit=false` **1,934/1,934 通过**（Core **582/582**、Infrastructure **1,352/1,352**，0 失败、0 跳过；首轮新增夹具时长 `120–140s` 与 `8s` 样本歌词不匹配导致 `QualityOf` 拒绝，对齐至 `10000 ms` 后全过）。
+  - 分发隐私校验：`scripts/test-distribution.ps1` 退出码 `0`（2 项合法夹具 + 80 项私有文件用例通过）。
+  - 真实桌面 `--verify-album-sources`：退出码 `0`，**203/203 全部通过**，临时目录已清理。
+  - Android 编译检查：`scripts/build-android.ps1 -Configuration Debug -Rid android-x64` 退出码 `0`，**0 警告、0 错误**。
+- **未验证范围**：尚未在 Android 真机/模拟器安装运行验证「导入桌面备份」后的界面文案与实时播放行为；尚未在真实用户大库上做导出/恢复耗时压测。
+
 ## 2026-12-23 · 桌面端 Batch 4：整专辑与多源译文闭环（暂时失败重试、续跑提示、覆盖确认、并发守卫与完整双语预览）
 
 - **改动范围**（直接实施，未调用 Codex，零新增 NuGet 依赖，未改 `src/LumaLyrics.Android/` 与 `Directory.Build.props`）：

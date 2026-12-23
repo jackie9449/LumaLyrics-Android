@@ -519,6 +519,9 @@ public sealed partial class AndroidAppRuntime
                 if (result is not null)
                 {
                     LastImportStatus = $"已导入 {result.ImportedLyrics} 首原词、{result.ImportedTranslations} 条译文，跳过 {result.SkippedLyrics} 首原词、{result.SkippedTranslations} 条译文。";
+                    if (result.ImportedAlbumPreferences > 0 || result.SkippedAlbumPreferences > 0)
+                        LastImportStatus = LastImportStatus.TrimEnd('。') + $"，同步 {result.ImportedAlbumPreferences} 项专辑来源偏好"
+                            + (result.SkippedAlbumPreferences > 0 ? $"（保留本机 {result.SkippedAlbumPreferences} 项）" : "") + "。";
                     if (result.ImportedFontPreferences is { } synced)
                     {
                         LastImportStatus = LastImportStatus.TrimEnd('。') + "，已同步桌面多语言字体。";

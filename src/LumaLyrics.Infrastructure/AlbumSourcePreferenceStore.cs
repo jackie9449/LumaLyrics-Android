@@ -2,6 +2,9 @@ using LumaLyrics.Core;
 
 namespace LumaLyrics.Infrastructure;
 
+internal sealed record DesktopAlbumKnownTrack(string Fingerprint, long DurationBucket, double? DurationMs);
+internal sealed record DesktopAlbumAttempt(string Fingerprint, long DurationBucket, double? DurationMs, string Slot, string OriginalHash);
+
 public sealed partial class TranslationRepository
 {
     readonly bool albumsAvailable, appliedAvailable;
@@ -198,5 +201,99 @@ public sealed partial class TranslationRepository
             ("$s",originalHash == null ? "Lyrics":"Translation"),("$h",originalHash ?? ""),
             ("$g",originalHash == null ? p.LyricsGeneration:p.TranslationGeneration),
             ("$b",AlbumSourceInfo.DurationBucket(track.DurationMs)),("$d",track.DurationMs));
+    }
+
+    // Conflict-safe desktop -> Android merge. Never writes AlbumAppliedBindings or AlbumAppliedTranslations.
+    internal bool MergeDesktopAlbumPreference(
+        AlbumSourcePreference source,
+        IReadOnlyList<DesktopAlbumKnownTrack> knownTracks,
+        IReadOnlyList<DesktopAlbumAttempt> liveAttempts,
+        out int importedOverrides)
+    {
+        importedOverrides = 0;
+        if (!albumsAvailable ||
+            string.IsNullOrWhiteSpace(source.AlbumKey) ||
+            string.IsNullOrWhiteSpace(source.Album) ||
+            string.IsNullOrWhiteSpace(source.Artist))
+            return false;
+
+        if (source.LyricsSource == null && source.TranslationSource == null) return false;
+        if (source.LyricsSource is {} l && !Enum.IsDefined(l)) return false;
+        if (source.TranslationSource is {} t && (!Enum.IsDefined(t) || !AlbumSourceInfo.SupportsTranslation(t)))
+            return false;
+
+        using var tx = db.BeginTransaction(deferred:false);
+        var existing = GetAllPreferences();
+        foreach (var item in existing)
+        {
+            if (item.AlbumKey == source.AlbumKey) return false;
+            if (source.AppleAlbumId is > 0 && item.AppleAlbumId == source.AppleAlbumId) return false;
+            if (MatchRules.CatalogAlbumMatches(item.Album, source.Album) && ArtistMatch(item.Artist, source.Artist))
+                return false;
+        }
+
+        if (knownTracks.Count > 0)
+        {
+            using var query = Command("SELECT DurationMs FROM AlbumSourceKnownTracks WHERE Fingerprint=$f");
+            query.Transaction = tx;
+            var fpParam = query.Parameters.Add("$f", Microsoft.Data.Sqlite.SqliteType.Text);
+            foreach (var track in knownTracks)
+            {
+                if (string.IsNullOrWhiteSpace(track.Fingerprint)) continue;
+                fpParam.Value = track.Fingerprint;
+                using var r = query.ExecuteReader();
+                while (r.Read())
+                {
+                    var existingDuration = r.IsDBNull(0) ? (double?)null : r.GetDouble(0);
+                    if (AlbumSourceInfo.Compatible(existingDuration, track.DurationMs))
+                        return false;
+                }
+            }
+        }
+
+        var newPreferenceId = Guid.NewGuid().ToString("N");
+        long lyricsGen = source.LyricsSource != null ? 1L : 0L;
+        long transGen = source.TranslationSource != null ? 1L : 0L;
+        var updatedUtc = source.UpdatedUtc == default ? DateTimeOffset.UtcNow : source.UpdatedUtc;
+
+        Execute("INSERT INTO AlbumSourcePreferences VALUES($k,$i,$a,$r,$id,$l,$lg,$t,$tg,$u)",
+            ("$k",source.AlbumKey),("$i",newPreferenceId),("$a",source.Album),("$r",source.Artist),
+            ("$id",source.AppleAlbumId is > 0 ? source.AppleAlbumId : null),
+            ("$l",source.LyricsSource?.ToString()),("$lg",lyricsGen),
+            ("$t",source.TranslationSource?.ToString()),("$tg",transGen),
+            ("$u",updatedUtc.ToString("O")));
+
+        foreach (var track in knownTracks)
+        {
+            if (string.IsNullOrWhiteSpace(track.Fingerprint)) continue;
+            Execute("INSERT OR REPLACE INTO AlbumSourceKnownTracks VALUES($k,$f,$b,$d)",
+                ("$k",source.AlbumKey),("$f",track.Fingerprint),("$b",track.DurationBucket),("$d",track.DurationMs));
+        }
+
+        foreach (var attempt in liveAttempts)
+        {
+            if (string.IsNullOrWhiteSpace(attempt.Fingerprint)) continue;
+            if (attempt.Slot == "Lyrics")
+            {
+                if (source.LyricsSource == null || attempt.OriginalHash.Length != 0) continue;
+                Execute("INSERT OR REPLACE INTO AlbumSourceAttempts VALUES($k,$i,$f,$b,$d,$s,$h,$g)",
+                    ("$k",source.AlbumKey),("$i",newPreferenceId),("$f",attempt.Fingerprint),
+                    ("$b",attempt.DurationBucket),("$d",attempt.DurationMs),
+                    ("$s","Lyrics"),("$h",""),("$g",lyricsGen));
+                importedOverrides++;
+            }
+            else if (attempt.Slot == "Translation")
+            {
+                if (source.TranslationSource == null || string.IsNullOrEmpty(attempt.OriginalHash)) continue;
+                Execute("INSERT OR REPLACE INTO AlbumSourceAttempts VALUES($k,$i,$f,$b,$d,$s,$h,$g)",
+                    ("$k",source.AlbumKey),("$i",newPreferenceId),("$f",attempt.Fingerprint),
+                    ("$b",attempt.DurationBucket),("$d",attempt.DurationMs),
+                    ("$s","Translation"),("$h",attempt.OriginalHash),("$g",transGen));
+                importedOverrides++;
+            }
+        }
+
+        tx.Commit();
+        return true;
     }
 }

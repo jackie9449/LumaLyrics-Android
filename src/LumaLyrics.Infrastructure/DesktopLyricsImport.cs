@@ -11,6 +11,9 @@ public sealed record DesktopImportResult(int ImportedLyrics, int SkippedLyrics, 
     int SkippedTranslations, string SourceKind)
 {
     public DesktopFontPreferences? ImportedFontPreferences { get; init; }
+    public int ImportedAlbumPreferences { get; init; }
+    public int SkippedAlbumPreferences { get; init; }
+    public int ImportedAlbumOverrides { get; init; }
 }
 
 public static class DesktopLyricsImport
@@ -81,6 +84,7 @@ public static class DesktopLyricsImport
             PersonalLibraryArchive.EnsureOutsideSoftware(targetDataRoot);
             Directory.CreateDirectory(targetDataRoot);
             int importedLyrics = 0, skippedLyrics = 0, importedTranslations = 0, skippedTranslations = 0;
+            int importedAlbumPrefs = 0, skippedAlbumPrefs = 0, importedAlbumOverrides = 0;
             foreach (var (path, lyrics, translations) in databases)
             {
                 token.ThrowIfCancellationRequested();
@@ -123,11 +127,21 @@ public static class DesktopLyricsImport
                         if (target.MergeDesktop(track, translation, rows.GetBoolean(5))) importedTranslations++;
                         else skippedTranslations++;
                     }
+                    if (LyricsSchemaLookup.HasTable(source, "AlbumSourcePreferences"))
+                    {
+                        var (imp, skip, ov) = MergeAlbumPreferences(source, target, token);
+                        importedAlbumPrefs += imp;
+                        skippedAlbumPrefs += skip;
+                        importedAlbumOverrides += ov;
+                    }
                 }
             }
             return new(importedLyrics, skippedLyrics, importedTranslations, skippedTranslations, kind)
             {
-                ImportedFontPreferences = settingsRoot is null ? null : ReadFontPreferences(settingsRoot, token)
+                ImportedFontPreferences = settingsRoot is null ? null : ReadFontPreferences(settingsRoot, token),
+                ImportedAlbumPreferences = importedAlbumPrefs,
+                SkippedAlbumPreferences = skippedAlbumPrefs,
+                ImportedAlbumOverrides = importedAlbumOverrides
             };
         }
         catch (Exception e) when (e is SqliteException or JsonException)
@@ -138,6 +152,101 @@ public static class DesktopLyricsImport
         {
             if (staging is not null && Directory.Exists(staging)) Directory.Delete(staging, recursive: true);
         }
+    }
+
+    private static (int Imported, int Skipped, int Overrides) MergeAlbumPreferences(
+        SqliteConnection source, TranslationRepository target, CancellationToken token)
+    {
+        var prefs = new List<AlbumSourcePreference>();
+        using (var query = source.CreateCommand())
+        {
+            query.CommandText = """
+                SELECT AlbumKey,PreferenceId,Album,Artist,AppleAlbumId,LyricsSource,LyricsGeneration,
+                       TranslationSource,TranslationGeneration,UpdatedUtc
+                FROM AlbumSourcePreferences ORDER BY UpdatedUtc DESC
+                """;
+            using var rows = query.ExecuteReader();
+            while (rows.Read())
+            {
+                token.ThrowIfCancellationRequested();
+                AlbumLyricSource? ParseSource(int i)
+                {
+                    if (rows.IsDBNull(i)) return null;
+                    var raw = rows.GetString(i);
+                    return Enum.TryParse<AlbumLyricSource>(raw, out var parsed) && Enum.IsDefined(parsed) ? parsed : null;
+                }
+                bool invalidLyrics = !rows.IsDBNull(5) && ParseSource(5) == null;
+                bool invalidTrans = !rows.IsDBNull(7) && ParseSource(7) == null;
+                if (invalidLyrics || invalidTrans) continue;
+                if (!DateTimeOffset.TryParse(rows.GetString(9), out var updatedUtc)) continue;
+                prefs.Add(new(
+                    rows.GetString(0), rows.GetString(1), rows.GetString(2), rows.GetString(3),
+                    rows.IsDBNull(4) ? null : rows.GetInt64(4),
+                    ParseSource(5), rows.GetInt64(6),
+                    ParseSource(7), rows.GetInt64(8),
+                    updatedUtc));
+            }
+        }
+        if (prefs.Count == 0) return (0, 0, 0);
+
+        var knownByAlbum = new Dictionary<string, List<DesktopAlbumKnownTrack>>(StringComparer.Ordinal);
+        if (LyricsSchemaLookup.HasTable(source, "AlbumSourceKnownTracks"))
+        {
+            using var query = source.CreateCommand();
+            query.CommandText = "SELECT AlbumKey,Fingerprint,DurationBucket,DurationMs FROM AlbumSourceKnownTracks";
+            using var rows = query.ExecuteReader();
+            while (rows.Read())
+            {
+                token.ThrowIfCancellationRequested();
+                var key = rows.GetString(0);
+                if (!knownByAlbum.TryGetValue(key, out var list)) knownByAlbum[key] = list = [];
+                list.Add(new(rows.GetString(1), rows.GetInt64(2), rows.IsDBNull(3) ? null : rows.GetDouble(3)));
+            }
+        }
+
+        var attemptsByPref = new Dictionary<(string AlbumKey, string PreferenceId), List<DesktopAlbumAttempt>>();
+        var prefLookup = prefs.ToDictionary(p => (p.AlbumKey, p.PreferenceId));
+        if (LyricsSchemaLookup.HasTable(source, "AlbumSourceAttempts"))
+        {
+            using var query = source.CreateCommand();
+            query.CommandText = """
+                SELECT AlbumKey,PreferenceId,Fingerprint,DurationBucket,DurationMs,Slot,OriginalHash,Generation
+                FROM AlbumSourceAttempts
+                """;
+            using var rows = query.ExecuteReader();
+            while (rows.Read())
+            {
+                token.ThrowIfCancellationRequested();
+                var pairKey = (rows.GetString(0), rows.GetString(1));
+                if (!prefLookup.TryGetValue(pairKey, out var pref)) continue;
+                var slot = rows.GetString(5);
+                var generation = rows.GetInt64(7);
+                bool live = (slot == "Lyrics" && generation == pref.LyricsGeneration) ||
+                            (slot == "Translation" && generation == pref.TranslationGeneration);
+                if (!live) continue;
+                if (!attemptsByPref.TryGetValue(pairKey, out var list)) attemptsByPref[pairKey] = list = [];
+                list.Add(new(rows.GetString(2), rows.GetInt64(3), rows.IsDBNull(4) ? null : rows.GetDouble(4),
+                    slot, rows.GetString(6)));
+            }
+        }
+
+        int imported = 0, skipped = 0, overrides = 0;
+        foreach (var pref in prefs)
+        {
+            token.ThrowIfCancellationRequested();
+            IReadOnlyList<DesktopAlbumKnownTrack> known = knownByAlbum.TryGetValue(pref.AlbumKey, out var k) ? k : [];
+            IReadOnlyList<DesktopAlbumAttempt> attempts = attemptsByPref.TryGetValue((pref.AlbumKey, pref.PreferenceId), out var a) ? a : [];
+            if (target.MergeDesktopAlbumPreference(pref, known, attempts, out int ov))
+            {
+                imported++;
+                overrides += ov;
+            }
+            else
+            {
+                skipped++;
+            }
+        }
+        return (imported, skipped, overrides);
     }
 
     private static Track ReadTrack(SqliteDataReader rows, int start) => new(

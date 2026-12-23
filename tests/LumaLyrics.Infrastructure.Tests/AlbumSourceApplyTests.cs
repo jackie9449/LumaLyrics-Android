@@ -713,7 +713,12 @@ public sealed class AlbumSourceApplyTests : IDisposable
         DesktopLyricsImport.Import(archive,merge);
         using var merged = new TranslationRepository(merge,true);
         using var originals = new LyricsRepository(Path.Combine(merge,"lyrics.db"),true);
-        Assert.Null(merged.FindForTrack(Song));
+        var mergedPref = merged.FindForTrack(Song);
+        Assert.NotNull(mergedPref);
+        Assert.Equal(p.LyricsSource,mergedPref!.LyricsSource);
+        Assert.Equal(p.TranslationSource,mergedPref.TranslationSource);
+        Assert.True(merged.HasAttempt(mergedPref,Song,null));
+        Assert.True(merged.HasAttempt(mergedPref,Song,result.RawHash));
         Assert.False(originals.IsAlbumAppliedBinding(originals.FindReadOnly(Song)!.Id));
         Assert.False(merged.IsAlbumAppliedTranslation(Song,Parse(Raw),merged.FindActive(Song,Parse(Raw))!.Revision));
     }
