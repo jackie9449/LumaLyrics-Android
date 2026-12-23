@@ -40,6 +40,7 @@ public sealed class AppSettings
     public string OverlayFontWeight { get; set; } = "SemiBold";
     public bool OverlayTransparent { get; set; }
     public bool OverlaySystemBlur { get; set; } = true;
+    public bool OverlayLiquidRefraction { get; set; }
     public bool OverlayBorder { get; set; } = true;
     public double OverlayCornerRadius { get; set; } = 24;
     public double? OverlayCornerRatio { get; set; }

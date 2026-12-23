@@ -43,6 +43,14 @@ public partial class OverlayWindow : Window
     internal bool AppearanceEditing=>appearanceEditing;
     internal bool GlassHostVisible=>backdrop.HostVisible;
     internal bool GlassUsingEffectPipeline=>backdrop.GlassUsingEffectPipeline;
+    internal bool UsingLiquidRefraction=>backdrop.UsingLiquidRefraction;
+    internal LiquidRefractionFallbackReason RefractionFallbackReason=>backdrop.RefractionFallbackReason;
+    internal string? RefractionError=>backdrop.RefractionError;
+    internal long RefractionCapturedFrames=>backdrop.RefractionCapturedFrames;
+    internal long RefractionRenderedFrames=>backdrop.RefractionRenderedFrames;
+    internal bool DisplayAffinityApplied=>backdrop.DisplayAffinityApplied;
+    internal RegionLuminanceSummary? LatestRegionLuminance=>backdrop.LatestRegionLuminance;
+    internal void SimulateRefractionFallback(LiquidRefractionFallbackReason reason)=>backdrop.SimulateRefractionFallback(reason);
     internal float GlassBlurAmount=>backdrop.GlassBlurAmount;
     internal float GlassSaturation=>backdrop.GlassSaturation;
     internal string? GlassEffectError=>backdrop.GlassEffectError;
@@ -60,7 +68,7 @@ public partial class OverlayWindow : Window
         InitializeComponent(); this.owner=owner; this.settings=settings;this.transport=transport??owner.ControlOverlayPlaybackAsync;
         this.offsetState=offsetState??owner.GetOverlayOffsetState;
         this.adjustOffset=adjustOffset??(delta=>{if(delta.HasValue)owner.AdjustOverlayOffset(delta.Value);else owner.ResetOverlayOffset();});
-        DataContext=vm;backdrop=new(this);RefreshTranslationToggle();RefreshOffsetDisplay();
+        DataContext=vm;backdrop=new(this);backdrop.RegionLuminanceUpdated+=ApplyGpuRegionLuminance;RefreshTranslationToggle();RefreshOffsetDisplay();
         LyricSurface.HeightTransitionRequested=StartHeightTransition;
         heightAnimTimer.Tick+=(_,_)=>OnHeightTransitionFrame();
         ToolbarPopup.CustomPopupPlacementCallback=(popup,target,offset)=>PlaceHoverPopup(popup,target);
@@ -77,7 +85,7 @@ public partial class OverlayWindow : Window
         SourceInitialized+=(_,_)=>{NativeWindow.NoActivate(this);nativeSource=HwndSource.FromHwnd(NativeWindow.Handle(this));nativeSource.AddHook(MoveHook);EnsureVisibleBounds();};
         Loaded+=(_,_)=> {var left=settings.OverlayLeft;var top=settings.OverlayTop;ApplyStyle();UpdateLayout();NativeWindow.Place(this,left,top,true,DefaultBottomInset());placed=true;RememberPosition();};
         MouseEnter+=(_,_)=>{if(interactiveMove)return;ShowHoverControls();LyricSurface.SetInteraction(new(.35,0),true);};
-        MouseMove+=(_,e)=>{if(interactiveMove)return;var p=e.GetPosition(LyricSurface);LyricSurface.SetInteraction(new(p.X/Math.Max(1,LyricSurface.ActualWidth),p.Y/Math.Max(1,LyricSurface.ActualHeight)),true);};
+        MouseMove+=(_,e)=>{if(interactiveMove)return;var p=e.GetPosition(LyricSurface);double nx=p.X/Math.Max(1,LyricSurface.ActualWidth),ny=p.Y/Math.Max(1,LyricSurface.ActualHeight);LyricSurface.SetInteraction(new(nx,0),true);if(CurrentAppearance.Animations&&!settings.ReduceMotion)backdrop.SetLightPosition(nx,ny);};
         MouseLeave+=(_,_)=>{if(interactiveMove)return;toolbarDelay.Start();LyricSurface.SetInteraction(new(.25,0),false);};
         toolbarDelay.Tick+=(_,_)=>{
             toolbarDelay.Stop();
@@ -89,7 +97,7 @@ public partial class OverlayWindow : Window
         SizeChanged+=(_,_)=> { if(placed && !heightAnimating) {settings.OverlayWidth=ActualWidth;}RoundRegion();QueueGeometryRefresh();backdrop.Refresh();};
         DpiChanged+=(_,_)=>Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(()=>{if(closed)return;EnsureVisibleBounds();RoundRegion();backdrop.Refresh();}));
         contrastTimer.Tick+=(_,_)=>UpdateAdaptiveText(timerTick:true);
-        Closed+=(_,_)=>{closed=true;StopHeightTransition();ClearPauseFadeClock();geometryRefresh?.Abort();nativeSource?.RemoveHook(MoveHook);nativeSource=null;HideHoverControls();StopContrastSampling();backdrop.Dispose();};
+        Closed+=(_,_)=>{closed=true;StopHeightTransition();ClearPauseFadeClock();geometryRefresh?.Abort();nativeSource?.RemoveHook(MoveHook);nativeSource=null;HideHoverControls();StopContrastSampling();backdrop.RegionLuminanceUpdated-=ApplyGpuRegionLuminance;backdrop.Dispose();};
     }
     nint MoveHook(nint handle,int message,nint w,nint l,ref bool handled)
     {
@@ -228,11 +236,21 @@ public partial class OverlayWindow : Window
         contrastTimer.Stop();
         contrastCancellation?.Cancel();
     }
+    void ApplyGpuRegionLuminance(RegionLuminanceSummary summary)
+    {
+        if(closed || interactiveMove || !IsVisible || IsSuppressed)return;
+        var a=CurrentAppearance;
+        if(!a.AdaptiveContrast || a.Material!="liquid" || a.Transparent || a.Opacity<=0)return;
+        bool next=OverlayContrast.UseDarkText(summary.WeightedLuminance,darkAdaptiveText);
+        if(next==darkAdaptiveText)return;
+        darkAdaptiveText=next;
+        LyricSurface.Apply(OverlayContrast.Paint(a,next),settings.ReduceMotion);
+    }
     void UpdateAdaptiveText(bool timerTick=false)
     {
         if(closed || interactiveMove || !IsVisible || IsSuppressed){StopContrastSampling();return;}
         var a=CurrentAppearance;
-        if(!a.AdaptiveContrast || a.Material!="liquid" || a.Transparent || a.Opacity<=0){StopContrastSampling();return;}
+        if(!a.AdaptiveContrast || a.Material!="liquid" || a.Transparent || a.Opacity<=0 || backdrop.UsingLiquidRefraction){StopContrastSampling();return;}
         bool alreadyScheduled=contrastTimer.IsEnabled;
         contrastTimer.Start();
         if(contrastSampling || (alreadyScheduled && !timerTick))return;

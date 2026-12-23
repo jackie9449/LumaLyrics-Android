@@ -2,6 +2,30 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-23 · 桌面端 Batch 6：悬浮歌词路线二 · 可选「真·液态光学折射」（`WDA_EXCLUDEFROMCAPTURE` + D3D11/DXGI + HLSL SDF 折射色散）
+
+- **改动范围**（直接实施，未调用 Codex，零新增 NuGet 依赖，零 `unsafe` 代码块，未改 `src/LumaLyrics.Android/` 与 `Directory.Build.props`）：
+  - **配置与策略（`LumaLyrics.Infrastructure`）**：
+    - `SettingsStore.cs` 与 `OverlayAppearance.cs`：新增显式 opt-in 开关 `OverlayLiquidRefraction` / `LiquidRefraction`（默认 `false`），自动随 `OverlayThemeProfiles` 独立记忆。
+    - `LiquidRefractionPolicy.cs`（新增）：定义 `LiquidRefractionFallbackReason`、`LiquidRefractionParameters`、`RegionLuminanceSummary`、`EvaluateEligibility`、`ComputeParameters` 与中心加权 `EvaluateRegionLuminance`。
+  - **零 `unsafe` D3D11 + DXGI Desktop Duplication + DirectComposition 引擎（`LumaLyrics.App`）**：
+    - `D3D11Native.cs`（新增）：封装 `D3D11CreateDevice`、`D3DCompile`、`SetWindowDisplayAffinity` / `GetWindowDisplayAffinity`、`MonitorFromWindow`、`[PreserveSig] ICompositorInterop` 及 `IDXGIDevice` / `IDXGIAdapter` / `IDXGIOutput1` / `IDXGIOutputDuplication` / `IDXGIFactory2` / `IDXGISwapChain` / `ID3D11Device` / `ID3D11DeviceContext` vtable 调用。
+    - `LiquidRefractionEngine.cs`（新增）：静态编译缓存 `vs_4_0` 全屏三角形与 `ps_4_0` 液态折射着色器（圆角矩形 SDF 抗锯齿、沿 SDF 法线凸透镜边缘折射、RGB 边缘色散、双环 21 采样光学模糊、Rec.709 饱和度微提、Fresnel 边缘高光与随指针方向的暗弯月面），以及 `8×2` GPU 分区亮度下采样着色器（仅回读 64 字节）；仅在显存内通过 `CopySubresourceRegion` 复制悬浮窗外扩 32px 区域，不保存或上传任何桌面像素。
+    - **实测关键修正**：首轮实机验证中发现 Windows DXGI 会对含 `WDA_EXCLUDEFROMCAPTURE` 窗口的帧置位 `ProtectedContentMaskedOut`，仅凭该标志会误触发回退；现细化为置位且 `8×2` GPU 下采样确认背景区域全黑（真实受保护视频/DRM 黑帧）时才触发 `DrmBlackFrame` 回退。
+  - **合成宿主、设置面板与文档**：
+    - `DesktopGlassHost.cs`、`NativeBackdrop.cs`、`OverlayWindow.xaml.cs`：通过 `CreateCompositionSurfaceForSwapChain` 复用同一 `SpriteVisual` 挂载折射表面；开启时对背景层和前景窗口设 `WDA_EXCLUDEFROMCAPTURE`，关闭或回退时立即恢复 `WDA_NONE` 并零闪烁切回路线一；路线二活跃时用 GPU 分区亮度替代 GDI `OverlayAmbientContrast` 采样；默认关闭时零 D3D11 设备创建、零 `SetWindowDisplayAffinity` 调用。
+    - `AppearanceEditor.cs`：在「背景与布局」页签新增「液态光学折射（实验性）」开关与隐私边界说明（仅液态玻璃 + 系统模糊 + 非透明时启用）。
+    - `overlay-controls.{zh-Hant,en,ja}.json`：检查无键冲突后补齐 5 条新文案；`docs/glass-materials.md` 新增路线二隐私边界与回退说明。
+  - **测试与验证入口**：新增 `tests/LumaLyrics.Infrastructure.Tests/LiquidRefractionPolicyTests.cs`（4 项）；新增 `src/LumaLyrics.App/OverlayRefractionVerification.cs`（`--verify-overlay-refraction`）并纳入 `--verify-overlay-suite`。
+- **实际验证结果**：
+  - Release 构建：`dotnet build LumaLyrics.slnx -c Release --no-restore -p:NuGetAudit=false` **0 警告、0 错误**。
+  - 全量单测：`dotnet test LumaLyrics.slnx -c Release --no-build -p:NuGetAudit=false` **1,938/1,938 通过**（Core **582/582**、Infrastructure **1,356/1,356**，0 失败、0 跳过）。
+  - 真实 GPU `--verify-overlay-refraction`：退出码 `0`，**14/14 全部通过**（`shaderCompiled=true`、`live.active=true`、`live.affinityExcluded=true`、`live.error=null`、`capturedFrames=10`、`renderedFrames=12`；离屏 GPU 光学测量 `edgeDiff=94.38`、`maxRbDispersion=183`、`centerVarianceRatio=0.2827`、`gradientLeftLum=0.808` / `rightLum=0.21` / `spread=0.598`、`rimLum=201.2` vs `innerLum=154`；DRM/捕获不可用/关闭/frost/透明 5 项回退全过）。
+  - 真实桌面 `--verify-overlay-suite`：退出码 `0`，**424/424 全部通过**（路线一 410 项 + 路线二 14 项，零回归）。
+  - 真实桌面 `--verify-localization`：退出码 `0`，**143/143 全部通过**。
+  - 截图自检：已人工核查 `refraction-comparison.png`、`refraction-checker.png` 与 `refraction-gradient.png`；升级双环 21 采样后中心无格点重影、边缘折射与色散清晰、圆角外全透明无黑边、左上 Fresnel 高光与右下暗弯月面自然。
+- **未验证范围**：尚未在真实受保护视频（如 Netflix/Apple TV+ DRM 全屏窗口）与多显卡笔记本混合输出（iGPU + dGPU）下做长期功耗与兼容性实测；尚未在真实 Apple Music 播放视频/壁纸动态切换下做主观观感测试。
+
 ## 2026-12-23 · 桌面端 Batch 5：个人备份完整性与 Windows → Android 互通（5 张整专辑表可读 JSON 导出与冲突安全合并）
 
 - **改动范围**（直接实施，未调用 Codex，零新增 NuGet 依赖，未改 `Directory.Build.props` 与 Android 版本号）：

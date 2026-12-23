@@ -29,7 +29,26 @@ internal sealed class DesktopGlassHost : IDisposable
     CompositionEffectFactory? effectFactory;
     DispatcherTimer? pendingFactory;
     BackdropEffectParameters parameters;
+    LiquidRefractionEngine? refractionEngine;
+    ICompositionSurface? refractionSurface;
+    CompositionSurfaceBrush? refractionBrush;
+    DispatcherTimer? refractionTimer;
+    DateTimeOffset nextRefractionRetryUtc;
+    OverlayAppearance currentAppearance = new();
+    float lightX = 0.25f, lightY = 0.2f;
+    long lastLuminanceTick;
+    bool usingRefraction;
+    bool displayAffinityApplied;
+    bool simulateFallbackActive;
     internal bool UsingEffectPipeline=>effectBrush is not null;
+    internal bool UsingLiquidRefraction=>usingRefraction;
+    internal LiquidRefractionFallbackReason RefractionFallbackReason {get;private set;}=LiquidRefractionFallbackReason.Disabled;
+    internal string? RefractionError {get;private set;}
+    internal long RefractionCapturedFrames=>refractionEngine?.CapturedFrames??0;
+    internal long RefractionRenderedFrames=>refractionEngine?.RenderedFrames??0;
+    internal bool DisplayAffinityApplied=>displayAffinityApplied;
+    internal RegionLuminanceSummary? LatestRegionLuminance=>refractionEngine?.LatestLuminance;
+    internal event Action<RegionLuminanceSummary>? RegionLuminanceUpdated;
     internal float CurrentBlurAmount=>parameters.BlurAmount;
     internal float CurrentSaturation=>parameters.Saturation;
     internal string? EffectError {get;private set;}
@@ -102,6 +121,7 @@ internal sealed class DesktopGlassHost : IDisposable
     }
     public void Update(OverlayAppearance appearance)
     {
+        currentAppearance=appearance;
         if(!foreground.IsVisible){Hide();return;}
         var nextParameters=CompositionBackdropEffects.ComputeParameters(appearance);
         Create(nextParameters);
@@ -148,8 +168,205 @@ internal sealed class DesktopGlassHost : IDisposable
             PositionUpdates++;if(!SetWindowPos(handle,NativeWindow.Handle(foreground),bounds.Left,bounds.Top,width,height,flags))throw new Win32Exception();
             placement=next;
         }
+        SyncRefractionState(appearance,bounds.Left,bounds.Top,width,height,Math.Min(rx,ry));
     }
-    public void Hide(){if(IsVisible)ShowWindow(handle,0);}
+    internal void SetLightPosition(double x,double y)
+    {
+        lightX=(float)Math.Clamp(x,0,1);
+        lightY=(float)Math.Clamp(y,0,1);
+    }
+    internal void SimulateRefractionFallback(LiquidRefractionFallbackReason reason)
+    {
+        simulateFallbackActive=true;
+        FallbackFromRefraction(reason,$"Simulated fallback: {reason}");
+    }
+    void SyncRefractionState(OverlayAppearance appearance,int left,int top,int width,int height,float cornerRadiusPx)
+    {
+        if(!appearance.LiquidRefraction)
+        {
+            simulateFallbackActive=false;
+            StopRefraction(LiquidRefractionFallbackReason.Disabled,null);
+            return;
+        }
+        if(simulateFallbackActive)return;
+        bool osSupported=OperatingSystem.IsWindowsVersionAtLeast(10,0,19041);
+        var eligibility=LiquidRefractionPolicy.EvaluateEligibility(appearance,SystemParameters.HighContrast,true,osSupported);
+        if(eligibility!=LiquidRefractionFallbackReason.None)
+        {
+            StopRefraction(eligibility,null);
+            return;
+        }
+        if(!usingRefraction)
+        {
+            if(DateTimeOffset.UtcNow<nextRefractionRetryUtc)return;
+            if(!TryStartRefraction(width,height,out var failReason))
+            {
+                FallbackFromRefraction(failReason,refractionEngine?.LastError??failReason.ToString());
+                return;
+            }
+        }
+        RenderRefractionFrame(left,top,width,height,cornerRadiusPx,forceLuminance:true);
+    }
+    bool TryStartRefraction(int width,int height,out LiquidRefractionFallbackReason failReason)
+    {
+        failReason=LiquidRefractionFallbackReason.None;
+        if(compositor is null || surface is null || handle==0)
+        {
+            failReason=LiquidRefractionFallbackReason.RenderError;
+            return false;
+        }
+        try
+        {
+            SetCaptureAffinity(true);
+            refractionEngine??=new();
+            if(!refractionEngine.TryInitialize(out failReason))
+            {
+                SetCaptureAffinity(false);
+                return false;
+            }
+            if(!refractionEngine.EnsureSwapChain(width,height,out bool recreated,out failReason))
+            {
+                SetCaptureAffinity(false);
+                return false;
+            }
+            if(recreated || refractionBrush is null)
+            {
+                (refractionSurface as IDisposable)?.Dispose();refractionBrush?.Dispose();
+                refractionSurface=null;refractionBrush=null;
+                int hr=compositor.As<D3D11Native.ICompositorInterop>()
+                    .CreateCompositionSurfaceForSwapChain(refractionEngine.SwapChain,out nint rawSurface);
+                if(hr<0)
+                {
+                    failReason=LiquidRefractionFallbackReason.RenderError;
+                    RefractionError=$"CreateCompositionSurfaceForSwapChain 0x{hr:X8}";
+                    SetCaptureAffinity(false);
+                    return false;
+                }
+                try{refractionSurface=MarshalInterface<ICompositionSurface>.FromAbi(rawSurface);}
+                finally{D3D11Native.SafeRelease(ref rawSurface);}
+                refractionBrush=compositor.CreateSurfaceBrush(refractionSurface);
+                refractionBrush.Stretch=CompositionStretch.Fill;
+            }
+            surface.Brush=refractionBrush;
+            usingRefraction=true;
+            RefractionFallbackReason=LiquidRefractionFallbackReason.None;
+            RefractionError=null;
+            StartRefractionTimer();
+            return true;
+        }
+        catch(Exception ex)
+        {
+            failReason=LiquidRefractionFallbackReason.RenderError;
+            RefractionError=$"0x{ex.HResult:X8} {ex.Message}";
+            SetCaptureAffinity(false);
+            return false;
+        }
+    }
+    void RenderRefractionFrame(int left,int top,int width,int height,float cornerRadiusPx,bool forceLuminance)
+    {
+        if(!usingRefraction || refractionEngine is null || surface is null)return;
+        if(!refractionEngine.EnsureSwapChain(width,height,out bool recreated,out var failReason))
+        {
+            FallbackFromRefraction(failReason,refractionEngine.LastError);
+            return;
+        }
+        if(recreated)
+        {
+            if(compositor is null)return;
+            (refractionSurface as IDisposable)?.Dispose();refractionBrush?.Dispose();
+            int hr=compositor.As<D3D11Native.ICompositorInterop>()
+                .CreateCompositionSurfaceForSwapChain(refractionEngine.SwapChain,out nint rawSurface);
+            if(hr<0){FallbackFromRefraction(LiquidRefractionFallbackReason.RenderError,$"CreateCompositionSurfaceForSwapChain 0x{hr:X8}");return;}
+            try{refractionSurface=MarshalInterface<ICompositionSurface>.FromAbi(rawSurface);}
+            finally{D3D11Native.SafeRelease(ref rawSurface);}
+            refractionBrush=compositor.CreateSurfaceBrush(refractionSurface);
+            refractionBrush.Stretch=CompositionStretch.Fill;
+            surface.Brush=refractionBrush;
+        }
+        long now=Environment.TickCount64;
+        bool wantLum=forceLuminance || now-lastLuminanceTick>=350;
+        if(!refractionEngine.CaptureAndRender(handle,left,top,width,height,cornerRadiusPx,lightX,lightY,currentAppearance,wantLum,out var errReason))
+        {
+            FallbackFromRefraction(errReason,refractionEngine.LastError);
+            return;
+        }
+        if(wantLum && refractionEngine.LatestLuminance is {} lum)
+        {
+            lastLuminanceTick=now;
+            RegionLuminanceUpdated?.Invoke(lum);
+        }
+    }
+    void StartRefractionTimer()
+    {
+        if(refractionTimer is null)
+        {
+            refractionTimer=new(DispatcherPriority.Render,foreground.Dispatcher){Interval=TimeSpan.FromMilliseconds(33)};
+            refractionTimer.Tick+=RefractionTick;
+        }
+        refractionTimer.Start();
+    }
+    void StopRefractionTimer()=>refractionTimer?.Stop();
+    void RefractionTick(object? sender,EventArgs e)
+    {
+        if(!usingRefraction || !foreground.IsVisible || handle==0){StopRefractionTimer();return;}
+        if(!GetWindowRect(NativeWindow.Handle(foreground),out var bounds))return;
+        int width=bounds.Right-bounds.Left,height=bounds.Bottom-bounds.Top;
+        if(width<=0 || height<=0)return;
+        var dpi=VisualTreeHelper.GetDpi(foreground);
+        double radius=currentAppearance.ResolveCornerRadius(foreground.ActualWidth,foreground.ActualHeight);
+        float rPx=(float)Math.Min(Math.Min(radius*dpi.DpiScaleX,width/2d),Math.Min(radius*dpi.DpiScaleY,height/2d));
+        RenderRefractionFrame(bounds.Left,bounds.Top,width,height,rPx,forceLuminance:false);
+    }
+    void FallbackFromRefraction(LiquidRefractionFallbackReason reason,string? error)
+    {
+        nextRefractionRetryUtc=DateTimeOffset.UtcNow.AddSeconds(2);
+        StopRefraction(reason,error);
+    }
+    void StopRefraction(LiquidRefractionFallbackReason reason,string? error)
+    {
+        bool wasActive=usingRefraction;
+        usingRefraction=false;
+        RefractionFallbackReason=reason;
+        RefractionError=error;
+        StopRefractionTimer();
+        if(surface is not null && (wasActive || ReferenceEquals(surface.Brush,refractionBrush)))
+            surface.Brush=(CompositionBrush?)effectBrush??brush;
+        SetCaptureAffinity(false);
+        if(reason==LiquidRefractionFallbackReason.Disabled)
+        {
+            nextRefractionRetryUtc=DateTimeOffset.MinValue;
+            DisposeRefraction();
+        }
+        else if(reason==LiquidRefractionFallbackReason.DeviceLost)
+        {
+            DisposeRefraction();
+        }
+    }
+    void SetCaptureAffinity(bool exclude)
+    {
+        uint desired=exclude?D3D11Native.WDA_EXCLUDEFROMCAPTURE:D3D11Native.WDA_NONE;
+        if(exclude)
+        {
+            bool okSub=handle!=0 && D3D11Native.SetWindowDisplayAffinity(handle,desired);
+            nint fg=NativeWindow.Handle(foreground);
+            bool okFg=fg!=0 && D3D11Native.SetWindowDisplayAffinity(fg,desired);
+            displayAffinityApplied=okSub && okFg;
+        }
+        else if(displayAffinityApplied)
+        {
+            if(handle!=0)D3D11Native.SetWindowDisplayAffinity(handle,D3D11Native.WDA_NONE);
+            nint fg=NativeWindow.Handle(foreground);
+            if(fg!=0)D3D11Native.SetWindowDisplayAffinity(fg,D3D11Native.WDA_NONE);
+            displayAffinityApplied=false;
+        }
+    }
+    void DisposeRefraction()
+    {
+        StopRefractionTimer();
+        refractionBrush?.Dispose();(refractionSurface as IDisposable)?.Dispose();refractionEngine?.Dispose();
+        refractionBrush=null;refractionSurface=null;refractionEngine=null;
+    }
+    public void Hide(){StopRefractionTimer();if(IsVisible)ShowWindow(handle,0);}
     // Factory loading can finish after CreateBrush, even when the overlay stays stationary.
     void CheckFactory()
     {
@@ -188,6 +405,7 @@ internal sealed class DesktopGlassHost : IDisposable
     }
     public void Dispose()
     {
+        StopRefraction(LiquidRefractionFallbackReason.Disabled,null);
         Hide();if(target is not null)target.Root=null;
         surface?.Dispose();DisposeEffects();clip?.Dispose();geometry?.Dispose();brush?.Dispose();target?.Dispose();compositor?.Dispose();
         surface=null;clip=null;geometry=null;brush=null;target=null;compositor=null;

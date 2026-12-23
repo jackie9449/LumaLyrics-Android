@@ -26,6 +26,13 @@ public partial class MainWindow
             await VerifyOverlayTransportAsync(directory,checks);
             await VerifyOverlayBackdropAsync(directory,checks);
             await VerifyOverlayEnhancementsAsync(directory,checks);
+            await VerifyOverlayRefractionAsync(directory,checks);
+            File.WriteAllText(Path.Combine(directory,"ui-check.json"),JsonSerializer.Serialize(checks,new JsonSerializerOptions{WriteIndented=true}));
+            return;
+        }
+        if(Environment.GetCommandLineArgs().Contains("--verify-overlay-refraction"))
+        {
+            await VerifyOverlayRefractionAsync(directory,checks);
             File.WriteAllText(Path.Combine(directory,"ui-check.json"),JsonSerializer.Serialize(checks,new JsonSerializerOptions{WriteIndented=true}));
             return;
         }
