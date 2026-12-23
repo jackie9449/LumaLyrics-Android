@@ -188,6 +188,9 @@ public sealed record PersistedAlbumApplyJob(Track SeedTrack, string AlbumKey, st
     long LyricsGeneration, long TranslationGeneration, AlbumSourceApplyMode Mode, bool TranslateSeed,
     DateTimeOffset CreatedUtc, Guid JobInstanceId);
 
+public enum AlbumApplyJobInspectionStatus { None, Valid, Expired, Invalid }
+public sealed record AlbumApplyJobInspection(AlbumApplyJobInspectionStatus Status, PersistedAlbumApplyJob? Job);
+
 public sealed class AlbumApplyJobStore(string root)
 {
     static readonly object JobLock = new();
@@ -218,22 +221,34 @@ public sealed class AlbumApplyJobStore(string root)
         }
     }
 
-    public PersistedAlbumApplyJob? ReadValid(AlbumSourcePreference preference, DateTimeOffset? now = null)
+    public AlbumApplyJobInspection Inspect(AlbumSourcePreference? preference, DateTimeOffset? now = null)
     {
         var job = ReadJob();
-        if (job?.SeedTrack == null || job.JobInstanceId == Guid.Empty || !Enum.IsDefined(job.Mode) ||
+        if (job == null) return new(AlbumApplyJobInspectionStatus.None, null);
+        if (preference == null || job.SeedTrack == null || job.JobInstanceId == Guid.Empty || !Enum.IsDefined(job.Mode) ||
             string.IsNullOrWhiteSpace(job.AlbumKey) || string.IsNullOrWhiteSpace(job.PreferenceId) ||
             job.AlbumKey != preference.AlbumKey || job.PreferenceId != preference.PreferenceId ||
             job.LyricsGeneration != preference.LyricsGeneration || job.TranslationGeneration != preference.TranslationGeneration ||
-            job.TranslateSeed && job.Mode != AlbumSourceApplyMode.LyricsAndTranslation) return null;
+            job.TranslateSeed && job.Mode != AlbumSourceApplyMode.LyricsAndTranslation)
+            return new(AlbumApplyJobInspectionStatus.Invalid, job);
         var age = (now ?? DateTimeOffset.UtcNow) - job.CreatedUtc;
-        if (age < TimeSpan.Zero || age > TimeSpan.FromHours(24)) return null;
+        if (age < TimeSpan.Zero)
+            return new(AlbumApplyJobInspectionStatus.Invalid, job);
         if (job.Mode != AlbumSourceApplyMode.TranslationOnly &&
-            (preference.LyricsSource is not {} lyrics || !Enum.IsDefined(lyrics))) return null;
+            (preference.LyricsSource is not {} lyrics || !Enum.IsDefined(lyrics)))
+            return new(AlbumApplyJobInspectionStatus.Invalid, job);
         if (job.Mode != AlbumSourceApplyMode.LyricsOnly &&
             (preference.TranslationSource is not {} translation || !Enum.IsDefined(translation) ||
-             !AlbumSourceInfo.SupportsTranslation(translation))) return null;
-        return job.Mode == AlbumSourceApplyMode.LyricsAndTranslation &&
-            preference.LyricsSource != preference.TranslationSource ? null : job;
+             !AlbumSourceInfo.SupportsTranslation(translation)))
+            return new(AlbumApplyJobInspectionStatus.Invalid, job);
+        if (job.Mode == AlbumSourceApplyMode.LyricsAndTranslation &&
+            preference.LyricsSource != preference.TranslationSource)
+            return new(AlbumApplyJobInspectionStatus.Invalid, job);
+        if (age > TimeSpan.FromHours(24))
+            return new(AlbumApplyJobInspectionStatus.Expired, job);
+        return new(AlbumApplyJobInspectionStatus.Valid, job);
     }
+
+    public PersistedAlbumApplyJob? ReadValid(AlbumSourcePreference preference, DateTimeOffset? now = null) =>
+        Inspect(preference, now) is { Status: AlbumApplyJobInspectionStatus.Valid, Job: {} job } ? job : null;
 }

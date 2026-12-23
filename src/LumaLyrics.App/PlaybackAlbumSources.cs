@@ -93,7 +93,7 @@ public sealed partial class PlaybackCoordinator
 
     void ResumeAlbumIfEnabled()
     {
-        if(!autoResume || disposed || !Settings.OnlineLookup || albumRunner.CanStop)return;
+        if(!autoResume || disposed || albumRunner.CanStop)return;
         _ = TrackWork(Task.Run(async () =>
         {
             try
@@ -101,14 +101,28 @@ public sealed partial class PlaybackCoordinator
                 await albumOps.OperationGate.WaitAsync(lifetime.Token);
                 try
                 {
-                    await albumOps.RequireOverridesFlushedAsync(lifetime.Token);
-                    albumRunner.Resume();
+                    albumRunner.CheckPendingResume();
                 }
                 finally { albumOps.OperationGate.Release(); }
             }
             catch(OperationCanceledException) { }
-            catch(Exception e) { Logger.Warn("DesktopLyrics","Album resume unavailable",e); }
+            catch(Exception e) { Logger.Warn("DesktopLyrics","Album resume check unavailable",e); }
         }));
+    }
+
+    internal Task<bool> ConfirmPendingAlbumResumeAsync(CancellationToken token=default) =>
+        AlbumOperationAsync(_=>Task.FromResult(albumRunner.ConfirmPendingResume()),token);
+
+    internal void DiscardPendingAlbumResume() => albumRunner.DiscardPendingResume();
+
+    internal Task<bool> RetryFailedAlbumApplyAsync(CancellationToken token=default) =>
+        AlbumOperationAsync(_=>Task.FromResult(albumRunner.RetryFailed()),token);
+
+    internal AlbumOriginalExpectation CaptureAlbumOriginalExpectation(Track track)
+    {
+        using var lyrics=new LyricsRepository(LyricsPath,true);
+        using var repo=new TranslationRepository(DataRoot,true);
+        return repo.CaptureAlbumExpectation(lyrics,track);
     }
 
     readonly Dictionary<Track,AlbumSourcePreference?> trackPreferences = [];

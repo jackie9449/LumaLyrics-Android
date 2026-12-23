@@ -13,28 +13,55 @@ namespace LumaLyrics.App;
 
 public partial class MainWindow
 {
-    sealed class AlbumFixture : HttpMessageHandler,ITranslationProvider
+    sealed class AlbumFixture : HttpMessageHandler,ITranslationProvider,ILyricsProvider
     {
         internal static readonly Track Song=new("Own song","Own artist","Own album",10000);
+        internal static readonly Track RetrySong1=new("Retry one","Retry artist","Retry album",10000);
+        internal static readonly Track RetrySong2=new("Retry two","Retry artist","Retry album",10000);
         internal const string Raw="[00:01]We sail home\n[00:04]Across the quiet bay\n[00:08]The stars will guide us";
         internal const string Other="[00:01]We sail away\n[00:04]Across the quiet bay\n[00:08]The stars will guide us";
         const string Chinese="[00:01]我们驶向家乡\n[00:04]穿过宁静海湾\n[00:08]星光为我们引路";
+        internal static readonly string RichRaw=string.Join("\n",Enumerable.Range(1,14)
+            .Select(i=>$"[00:{i*600/1000:00}.{i*600%1000:000}]Verse line {i} across the quiet bay"));
+        static readonly string RichChinese=string.Join("\n",Enumerable.Range(1,14)
+            .Select(i=>i is 2 or 4?$"[00:{i*600/1000:00}.{i*600%1000:000}]":$"[00:{i*600/1000:00}.{i*600%1000:000}]第{i}句穿过宁静海湾"));
         internal readonly ConcurrentQueue<string> Calls=new();
-        internal readonly TaskCompletionSource CatalogEntered=new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal readonly TaskCompletionSource CatalogCancelled=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal volatile bool ImmediateCatalog;
+        internal volatile bool FailRetrySong2;
+        internal volatile bool ReturnRichPreview;
+        internal TaskCompletionSource CatalogEntered=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource CatalogCancelled=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal void ResetCatalogGate()
+        {
+            CatalogEntered=new(TaskCreationOptions.RunContinuationsAsynchronously);
+            CatalogCancelled=new(TaskCreationOptions.RunContinuationsAsynchronously);
+        }
         public Task<IReadOnlyList<TranslationCandidate>> LookupAsync(Track query,CancellationToken token)
         {
             Calls.Enqueue("NetEase");
+            if(FailRetrySong2 && query.Title==RetrySong2.Title)
+                throw new HttpRequestException("transient retry fixture");
+            if(ReturnRichPreview)
+                return Task.FromResult<IReadOnlyList<TranslationCandidate>>([
+                    new(99,query,RichRaw,RichChinese,"https://example.org/rich"){CatalogAlbumId=99}]);
+            if(query.Title is "Retry one" or "Retry two")
+                return Task.FromResult<IReadOnlyList<TranslationCandidate>>([
+                    new(query.Title=="Retry one"?71:72,query,Raw,Chinese,"https://example.org/retry"){CatalogAlbumId=77}]);
             return Task.FromResult<IReadOnlyList<TranslationCandidate>>([
                 new(42,Song,Raw,Chinese,"https://example.org/own"){CatalogAlbumId=55},
                 new(43,Song,Other,Chinese,"https://example.org/other"){CatalogAlbumId=55}]);
         }
+
+        Task<IReadOnlyList<LyricsCandidate>> ILyricsProvider.LookupAsync(Track query,CancellationToken token) =>
+            Task.FromResult<IReadOnlyList<LyricsCandidate>>([]);
 
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request,CancellationToken token)
         {
             var host=request.RequestUri!.Host;
             if(host.EndsWith(".apple.com",StringComparison.Ordinal))
             {
+                if(ImmediateCatalog)
+                    return new(HttpStatusCode.OK){Content=new StringContent("""{"resultCount":0,"results":[]}""")};
                 CatalogEntered.TrySetResult();
                 try{await Task.Delay(Timeout.Infinite,token);}
                 finally{CatalogCancelled.TrySetResult();}
@@ -65,7 +92,8 @@ public partial class MainWindow
             {ProviderName=key}).ToArray();
         var provider=new ManualLyricsFixtureProvider(choices[0])
             {Handler=(_,_)=>Task.FromResult<IReadOnlyList<LyricsCandidate>>(choices)};
-        return new(Dispatcher,store,settings,provider,community:fixtureSources,appleCatalog:fixtureCatalog);
+        var albumProvider=new ResilientLyricsProvider(albumFixture,albumFixture,preferNetEase:true,community:fixtureSources);
+        return new(Dispatcher,store,settings,provider,community:fixtureSources,appleCatalog:fixtureCatalog,albumProvider:albumProvider);
     }
 
     static async Task AlbumWait(Func<bool> condition,string stage)
@@ -86,7 +114,7 @@ public partial class MainWindow
         button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
     }
 
-    async Task VerifyAlbumSourcesAsync(Dictionary<string,object?> checks)
+    async Task VerifyAlbumSourcesAsync(string directory,Dictionary<string,object?> checks)
     {
         var track=AlbumFixture.Song;
         settings.LibraryPath="own-album";
@@ -154,6 +182,10 @@ public partial class MainWindow
                 && translations.HasAttempt(preference,track,null)
                 && translations.HasAttempt(preference,track,switched.Record.Translation.SourceHash) && !coordinator.HasPendingOverrideProtection;
             await VerifyAlbumProtectionAsync(checks);
+            await VerifyAlbumRetryAndResumeAsync(directory,checks,lyrics,translations);
+            await VerifyAlbumOverwriteConfirmAsync(checks);
+            await VerifyCandidateExpectationGuardAsync(checks,lyrics);
+            await VerifyRichTranslationPreviewAsync(directory,checks);
         }
         finally
         {
@@ -209,7 +241,19 @@ public partial class MainWindow
             foreach(var key in new[]{"手动搜译文","手动搜译文…","来源筛选","全部来源","网易云音乐","QQ 音乐","LRCLIB",
                 "AMLL TTML","酷狗音乐","搜索","搜索中…","与当前原词对应","原词版本不同 · 可同时切换","使用所选译文",
                 "应用到整张专辑…","仅应用原词","应用原词与译文","仅应用译文","专辑来源偏好","展开其余 {0} 项","关闭",
-                "平台机翻","显著缺段","局部对齐：{0}/{1}","关键词","预览"})UiText.T(key);
+                "平台机翻","显著缺段","局部对齐：{0}/{1}","关键词","预览",
+                "重试失败","继续","放弃","整专辑应用：{0} ({1}/{2} · 暂时失败 {3})","整专辑应用已停止：{0} ({1}/{2})",
+                "整专辑应用完成：{0} · {1}","成功 {0}","受保护跳过 {0}","未找到 {0}","暂时失败 {0}",
+                "检测到未完成的整专辑任务：{0}（{1}）","检测到未完成的整专辑任务：{0}",
+                "上次整专辑任务已超过 24 小时并过期：{0}",
+                "已有正在运行的整专辑任务：{0}。启动新任务将停止并替换它。",
+                "已有待续跑的整专辑任务：{0}。启动新任务将替换它。",
+                "覆盖整专辑任务",
+                "当前已有整专辑任务「{0}」正在运行，确定停止并替换为新任务吗？",
+                "当前已有待续跑的整专辑任务「{0}」，确定放弃并替换为新任务吗？",
+                "仅看缺译","下一缺段","缺译",
+                "覆盖率 {0:P0}（{1}/{2} 行 · 缺译 {3} 行）","覆盖率 {0:P0}（{1}/{2} 行 · 无缺译）",
+                "当前无需要翻译的行","当前没有缺译行。"})UiText.T(key);
             ManualTranslationSearchButton.Content=UiText.T("搜译文");
             AlbumPreferenceAction.Content=UiText.T("清除");
             RefreshAlbumControls();
@@ -360,5 +404,228 @@ public partial class MainWindow
         checks["album.protected"]=blocked && subject.HasPendingOverrideProtection && repo.FindForTrack(track)==pref
             && subject.AlbumApply.Progress==null && File.ReadAllText(queue)=="[broken";
         checks["album.backupBlocked"]=refused && !exported;
+    }
+
+    async Task VerifyAlbumRetryAndResumeAsync(string directory,Dictionary<string,object?> checks,
+        LyricsRepository lyrics,TranslationRepository translations)
+    {
+        var jobPath=Path.Combine(store.Root,"album-apply-job.json");
+        var retry1=AlbumFixture.RetrySong1;
+        var retry2=AlbumFixture.RetrySong2;
+        lyrics.SyncLibrary(new("own-album",2,[new("r1",retry1),new("r2",retry2)],"own"));
+        albumFixture!.ImmediateCatalog=true;
+        albumFixture.FailRetrySong2=true;
+        var seedCandidate=new TranslationCandidate(71,retry1,AlbumFixture.Raw,"","https://example.org/retry"){CatalogAlbumId=77}.OriginalCandidate;
+        await coordinator.ApplyManualLyricsToAlbumAsync(retry1,seedCandidate,AlbumSourceApplyMode.LyricsOnly);
+        await AlbumWait(()=>!coordinator.AlbumApply.CanStop && coordinator.AlbumApply.Progress?.Running==false,"retry initial fail");
+        await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);
+        UpdateLayout();
+        var failed=coordinator.AlbumApply.Progress!;
+        checks["album.retry.failedCounts"]=failed.Total==2 && failed.Completed==1 && failed.Failed==1 && failed.NotFound==0
+            && File.Exists(jobPath) && coordinator.AlbumApply.CanRetry;
+        checks["album.retry.uiVisible"]=AlbumApplyProgressBar.IsVisible && AlbumApplyRetryAction.IsVisible
+            && AlbumApplyProgressText.Text.Contains(UiText.F($"暂时失败 {1}"));
+        Width=1220;await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);UpdateLayout();
+        VisualVerification.Save((FrameworkElement)Content,Path.Combine(directory,"album-retry-bar.png"),true);
+        Width=820;await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);UpdateLayout();
+        checks["album.retry.narrowLabelsFit"]=LabelsFit(LyricsPage);
+        AuditButtonBounds(LyricsPage,checks,"album.retry.narrow");
+        VisualVerification.Save((FrameworkElement)Content,Path.Combine(directory,"album-retry-bar-820.png"),true);
+        Width=1220;
+
+        albumFixture.FailRetrySong2=false;
+        AlbumClick(AlbumApplyRetryAction);
+        await AlbumWait(()=>!coordinator.AlbumApply.CanStop && coordinator.AlbumApply.Progress?.Failed==0,"retry success");
+        await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);
+        UpdateLayout();
+        var recovered=coordinator.AlbumApply.Progress!;
+        checks["album.retry.recovered"]=recovered.Total==2 && recovered.Completed==2 && recovered.Updated==1
+            && recovered.Failed==0 && recovered.NotFound==0 && !File.Exists(jobPath) && !AlbumApplyRetryAction.IsVisible
+            && AlbumApplyProgressText.Text.Contains(UiText.F($"成功 {1}"));
+        AlbumClick(AlbumApplyProgressAction);
+        await AlbumWait(()=>!AlbumApplyProgressBar.IsVisible,"retry dismiss");
+
+        var pref=translations.FindForTrack(retry1)!;
+        var storeJobs=new AlbumApplyJobStore(store.Root);
+        var validJob=new PersistedAlbumApplyJob(retry1,pref.AlbumKey,pref.PreferenceId,
+            pref.LyricsGeneration,pref.TranslationGeneration,AlbumSourceApplyMode.LyricsOnly,false,
+            DateTimeOffset.UtcNow.AddHours(-1),Guid.NewGuid());
+        storeJobs.Save(validJob);
+        coordinator.AlbumApply.CheckPendingResume();
+        await AlbumWait(()=>AlbumResumeBar.IsVisible,"resume prompt visible");
+        await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);UpdateLayout();
+        checks["album.resume.promptVisible"]=AlbumResumeContinueAction.IsVisible && AlbumResumeContinueAction.IsEnabled
+            && Equals(AlbumResumeDiscardAction.Content,UiText.T("放弃"))
+            && AlbumResumeText.Text.Contains(pref.Album);
+        VisualVerification.Save((FrameworkElement)Content,Path.Combine(directory,"album-resume-bar.png"),true);
+        Width=820;await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);UpdateLayout();
+        checks["album.resume.narrowLabelsFit"]=LabelsFit(LyricsPage);
+        AuditButtonBounds(LyricsPage,checks,"album.resume.narrow");
+        VisualVerification.Save((FrameworkElement)Content,Path.Combine(directory,"album-resume-bar-820.png"),true);
+        Width=1220;
+        AlbumClick(AlbumResumeDiscardAction);
+        await AlbumWait(()=>!AlbumResumeBar.IsVisible,"resume discard");
+        checks["album.resume.discarded"]=!File.Exists(jobPath) && coordinator.AlbumApply.PendingResume==null;
+
+        storeJobs.Save(validJob with { JobInstanceId=Guid.NewGuid() });
+        coordinator.AlbumApply.CheckPendingResume();
+        await AlbumWait(()=>AlbumResumeBar.IsVisible,"resume confirm visible");
+        AlbumClick(AlbumResumeContinueAction);
+        await AlbumWait(()=>!AlbumResumeBar.IsVisible && coordinator.AlbumApply.Progress?.Running==false
+            && coordinator.AlbumApply.Progress.Completed==2,"resume continued");
+        checks["album.resume.continued"]=!File.Exists(jobPath) && coordinator.AlbumApply.PendingResume==null;
+        if(AlbumApplyProgressBar.IsVisible)AlbumClick(AlbumApplyProgressAction);
+
+        storeJobs.Save(validJob with { JobInstanceId=Guid.NewGuid(), CreatedUtc=DateTimeOffset.UtcNow.AddHours(-25) });
+        coordinator.AlbumApply.CheckPendingResume();
+        await AlbumWait(()=>AlbumResumeBar.IsVisible,"resume expired visible");
+        checks["album.resume.expired"]=!AlbumResumeContinueAction.IsVisible && !File.Exists(jobPath)
+            && Equals(AlbumResumeDiscardAction.Content,UiText.T("关闭"))
+            && AlbumResumeText.Text.Contains(UiText.F($"上次整专辑任务已超过 24 小时并过期：{pref.Album}"));
+        AlbumClick(AlbumResumeDiscardAction);
+        await AlbumWait(()=>!AlbumResumeBar.IsVisible,"resume expired dismissed");
+    }
+
+    async Task VerifyAlbumOverwriteConfirmAsync(Dictionary<string,object?> checks)
+    {
+        albumFixture!.ImmediateCatalog=false;
+        albumFixture.ResetCatalogGate();
+        var track=AlbumFixture.Song;
+        var seed=new TranslationCandidate(42,track,AlbumFixture.Raw,"","https://example.org/own"){CatalogAlbumId=55}.OriginalCandidate;
+        await coordinator.ApplyManualLyricsToAlbumAsync(track,seed,AlbumSourceApplyMode.LyricsOnly);
+        await albumFixture.CatalogEntered.Task.WaitAsync(TimeSpan.FromSeconds(6));
+
+        async Task<AlbumSourceApplyMode?> OpenAndAnswer(string buttonLabel)
+        {
+            AlbumSourceApplyMode? chosen=null;
+            var done=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _=Dispatcher.BeginInvoke(async()=>{
+                try
+                {
+                    await AlbumWait(()=>Application.Current.Windows.OfType<Window>()
+                        .Any(w=>w.Owner==this && w.Title==UiText.T("应用到整张专辑")),"overwrite confirm window");
+                    var confirm=Application.Current.Windows.OfType<Window>()
+                        .Single(w=>w.Owner==this && w.Title==UiText.T("应用到整张专辑"));
+                    _=Dispatcher.BeginInvoke(async()=>{
+                        await AlbumWait(()=>Application.Current.Windows.OfType<Window>()
+                            .Any(w=>w.Owner==confirm && w.Title==UiText.T("覆盖整专辑任务")),"overwrite messagebox");
+                        var box=Application.Current.Windows.OfType<Window>()
+                            .Single(w=>w.Owner==confirm && w.Title==UiText.T("覆盖整专辑任务"));
+                        AlbumClick(AlbumButton(box,buttonLabel));
+                    });
+                    AlbumClick(AlbumButton(confirm,"仅应用原词"));
+                    await AlbumWait(()=>!Application.Current.Windows.OfType<Window>()
+                        .Any(w=>w.Owner==confirm && w.Title==UiText.T("覆盖整专辑任务")),"overwrite messagebox closed");
+                    if(confirm.IsVisible)confirm.Close();
+                    done.SetResult();
+                }
+                catch(Exception e){done.SetException(e);}
+            });
+            chosen=AlbumSourceUi.Confirm(this,track with { Album="New album" },AlbumSourceApplyMode.LyricsOnly,true,coordinator);
+            await done.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            return chosen;
+        }
+
+        var cancelled=await OpenAndAnswer("取消");
+        checks["album.overwrite.cancelKeepsJob"]=cancelled==null && coordinator.AlbumApply.CanStop;
+        var confirmed=await OpenAndAnswer("确定");
+        checks["album.overwrite.confirmAllowsReplace"]=confirmed==AlbumSourceApplyMode.LyricsOnly;
+        coordinator.AlbumApply.Stop();
+        await coordinator.AlbumApply.Completion.WaitAsync(TimeSpan.FromSeconds(5));
+        await AlbumWait(()=>Equals(AlbumApplyProgressAction.Content,UiText.T("关闭")),"overwrite cleanup");
+        AlbumClick(AlbumApplyProgressAction);
+        albumFixture.ImmediateCatalog=true;
+    }
+
+    async Task VerifyCandidateExpectationGuardAsync(Dictionary<string,object?> checks,LyricsRepository lyrics)
+    {
+        var track=AlbumFixture.Song;
+        coordinator.Import(track,AlbumFixture.Raw,"guard-initial",false);
+        coordinator.SetTranslationVerificationSnapshot(track,1000);
+        var dialog=new CandidateWindow(coordinator){Owner=this};
+        dialog.Show();
+        try
+        {
+            var list=Descendants<ListBox>(dialog).Single();
+            var filter=Descendants<ComboBox>(dialog).Single();
+            filter.SelectedIndex=1;
+            await AlbumWait(()=>list.Items.Count==1,"guard candidate");
+            list.SelectedIndex=0;
+            lyrics.Save(track,AlbumFixture.Other,"concurrent-writer",true);
+            _=Dispatcher.BeginInvoke(async()=>{
+                await AlbumWait(()=>Application.Current.Windows.OfType<Window>()
+                    .Any(w=>w.Owner==dialog && w.Title==UiText.T("应用到整张专辑")),"guard prompt");
+                var prompt=Application.Current.Windows.OfType<Window>()
+                    .Single(w=>w.Owner==dialog && w.Title==UiText.T("应用到整张专辑"));
+                AlbumClick(AlbumButton(prompt,"仅应用原词"));
+            });
+            AlbumClick(AlbumButton(dialog,"应用到整张专辑…"));
+            await AlbumWait(()=>Descendants<TextBlock>(dialog)
+                .Any(t=>t.Text.Contains(UiText.T("原词或译文已变化，无法应用到整张专辑。"))),"guard rejection");
+            checks["candidate.expectationGuard"]=dialog.IsVisible && lyrics.FindReadOnly(track)?.Raw==AlbumFixture.Other;
+        }
+        finally{dialog.Close();}
+    }
+
+    async Task VerifyRichTranslationPreviewAsync(string directory,Dictionary<string,object?> checks)
+    {
+        var track=AlbumFixture.Song;
+        coordinator.Import(track,AlbumFixture.RichRaw,"rich-preview",false);
+        coordinator.SetTranslationVerificationSnapshot(track,1000);
+        albumFixture!.ReturnRichPreview=true;
+        try
+        {
+            var done=new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _=Dispatcher.BeginInvoke(async()=>{
+                TranslationSearchWindow? dialog=null;
+                try
+                {
+                    await AlbumWait(()=>Application.Current.Windows.OfType<TranslationSearchWindow>().Any(w=>w.IsVisible),"rich dialog");
+                    dialog=Application.Current.Windows.OfType<TranslationSearchWindow>().Single();
+                    var lists=Descendants<ListBox>(dialog).ToArray();
+                    var preview=Descendants<TextBox>(dialog).Single(t=>t.IsReadOnly);
+                    var onlyMissing=Descendants<CheckBox>(dialog).Single();
+                    var nextMissing=AlbumButton(dialog,"下一缺段");
+                    await AlbumWait(()=>lists[0].HasItems,"rich candidates");
+                    lists[0].SelectedIndex=0;
+                    await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);
+                    dialog.UpdateLayout();
+                    var missingTag=$"[{UiText.T("缺译")}]";
+                    checks["translation.rich.fullUnclipped"]=preview.Text.Contains("Verse line 1 ")
+                        && preview.Text.Contains("Verse line 14 ")
+                        && preview.Text.Contains("第1句穿过宁静海湾")
+                        && preview.Text.Contains("第14句穿过宁静海湾")
+                        && preview.Text.Split(missingTag).Length-1==2;
+                    checks["translation.rich.coverageShown"]=Descendants<TextBlock>(dialog)
+                        .Any(t=>t.Text==UiText.F($"覆盖率 {12.0/14.0:P0}（{12}/{14} 行 · 缺译 {2} 行）"));
+                    VisualVerification.Save(dialog,Path.Combine(directory,"translation-preview-full.png"));
+
+                    AlbumClick(nextMissing);
+                    var firstStart=preview.SelectionStart;
+                    var firstSelected=preview.SelectedText;
+                    AlbumClick(nextMissing);
+                    var secondStart=preview.SelectionStart;
+                    var secondSelected=preview.SelectedText;
+                    AlbumClick(nextMissing);
+                    checks["translation.rich.nextMissingCycles"]=firstSelected==missingTag && secondSelected==missingTag
+                        && secondStart>firstStart && preview.SelectionStart==firstStart;
+
+                    onlyMissing.IsChecked=true;
+                    await Dispatcher.InvokeAsync(()=>{},DispatcherPriority.ApplicationIdle);
+                    dialog.UpdateLayout();
+                    checks["translation.rich.onlyMissingFilter"]=preview.Text.Contains("Verse line 2 ")
+                        && preview.Text.Contains("Verse line 4 ")
+                        && !preview.Text.Contains("第1句穿过宁静海湾")
+                        && !preview.Text.Contains("第14句穿过宁静海湾");
+                    VisualVerification.Save(dialog,Path.Combine(directory,"translation-preview-missing-only.png"));
+                    dialog.Close();
+                    done.SetResult();
+                }
+                catch(Exception e){dialog?.Close();done.SetException(e);}
+            });
+            AlbumClick(ManualTranslationSearchButton);
+            await done.Task.WaitAsync(TimeSpan.FromSeconds(20));
+        }
+        finally{albumFixture.ReturnRichPreview=false;}
     }
 }

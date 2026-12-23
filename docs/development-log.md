@@ -2,6 +2,30 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-23 · 桌面端 Batch 4：整专辑与多源译文闭环（暂时失败重试、续跑提示、覆盖确认、并发守卫与完整双语预览）
+
+- **改动范围**（直接实施，未调用 Codex，零新增 NuGet 依赖，未改 `src/LumaLyrics.Android/` 与 `Directory.Build.props`）：
+  - **共享层（`LumaLyrics.Infrastructure`）**：
+    - `AlbumSourceApplier.cs`：`ApplyAlbumBatchAsync` 中 `TransientError` 仅递增 `Failed`（不推进 `Completed` 也不计 `NotFound`），未保护的 `NotRequired` 仅递增 `Completed`（重试时已成功/已尝试曲目不误计为 `NotFound`），其余结果正常推进 `Completed`。
+    - `AlbumOperationCoordinator.cs`：新增 `AlbumApplyJobInspectionStatus`（`None`/`Valid`/`Expired`/`Invalid`）、`AlbumApplyJobInspection` 与 `AlbumApplyJobStore.Inspect`，`ReadValid` 委托至 `Inspect` 保持兼容。
+    - `TranslationPreviewBuilder.cs`（新增）：生成全曲完整双语对照行（`Translated`/`Missing`/`Context`）、时间戳格式化、覆盖率与缺译索引列表，中文/空行/署名行不计缺译。
+  - **桌面运行器与协调器（`LumaLyrics.App`）**：
+    - `DesktopAlbumSourceRunner.cs`：新增 `PendingAlbumResume`、`WasStopped`、`CanRetry`、`ActiveOrPendingAlbumName` 与钳位 `Fraction`；仅当 `Total > 0 && Failed == 0 && Completed == Total` 时删除 `album-apply-job.json`，有暂时失败时保留任务以便点击「重试失败」或重启提示续跑；将静默 `Resume()` 改为 `CheckPendingResume` / `ConfirmPendingResume` / `DiscardPendingResume` / `RetryFailed`。
+    - `PlaybackAlbumSources.cs`：`ResumeAlbumIfEnabled` 改为仅检测不自动开跑；新增 `ConfirmPendingAlbumResumeAsync`、`DiscardPendingAlbumResume`、`RetryFailedAlbumApplyAsync` 与 `CaptureAlbumOriginalExpectation`。
+  - **桌面端 UI 与四语本地化**：
+    - `MainWindow.xaml` 与 `MainWindowTranslations.cs`：`AlbumApplyProgressBar` 新增 `AlbumApplyRetryAction` 并展示 `成功 / 受保护跳过 / 未找到 / 暂时失败` 明细与停止态；下方新增 `AlbumResumeBar` 显式提示 24h 内未完成任务（`继续`/`放弃`）与超 24h 过期任务（`关闭`）。
+    - `TranslationSearchWindow.cs`：`AlbumSourceUi.Confirm` 在已有运行中/待续跑整专辑任务时显示提示并弹出 `LocalizedMessageBox` 二次覆盖确认；预览区保持窗口内 2 个 `ListBox` 与 1 个只读 `TextBox` 不变，升级为全曲完整双语对照并增加覆盖率、`仅看缺译` 与循环选中 `[缺译]` 的 `下一缺段` 定位。
+    - `DialogWindows.cs`：`CandidateWindow` 捕获并传递 `AlbumOriginalExpectation` 至 `ApplyManualLyricsToAlbumAsync`，并将 `coordinator` 传入 `AlbumSourceUi.Confirm`。
+    - `src/LumaLyrics.Core/Localization/album-sources.{zh-Hant,en,ja}.json`：检查无键冲突后补齐 26 个新键（复用既有 `关闭`）。
+  - **单测与专项 UI 验证**：新增 `tests/LumaLyrics.Infrastructure.Tests/TranslationPreviewBuilderTests.cs`（3 项）；扩展 `AlbumSourceApplyTests.cs`（+3 项：暂时失败与重试计数、`Inspect` 四态、`expected` 并发守卫）；`UiThemeVerification.cs` 向 `VerifyAlbumSourcesAsync` 传入输出目录；扩展 `AlbumSourcesVerification.cs` 覆盖重试、24h 续跑/过期、覆盖确认、`CandidateWindow` 并发拦截、14 行含 2 行缺译的完整双语预览与 820px 窄宽布局及新本地化键。
+- **实际验证结果**：
+  - Release 构建：`dotnet build LumaLyrics.slnx -c Release --no-restore -p:NuGetAudit=false`（及修复测试夹具后增量构建 `LumaLyrics.App`）**0 警告、0 错误**。
+  - 全量单测：`dotnet test LumaLyrics.slnx -c Release --no-build -p:NuGetAudit=false` **1,929/1,929 通过**（Core **582/582**、Infrastructure **1,347/1,347**，0 失败、0 跳过）。
+  - 真实桌面 `--verify-album-sources`：退出码 `0`，无 `failure.txt`，**203/203 全部通过**（含 4 语 × 6 主题 × 3 宽度布局及新键零缺失、暂时失败保留与重试恢复、24h 续跑/放弃/过期、覆盖确认取消与确定、`CandidateWindow` 并发原词守卫、14 行完整双语预览/`仅看缺译`/`下一缺段`）。
+  - 真实桌面 `--verify-localization`：退出码 `0`，**143/143 全部通过**，`missingKeys: []`。
+  - 截图自检：已人工核查 `album-retry-bar.png`、`album-retry-bar-820.png`、`album-resume-bar.png`、`album-resume-bar-820.png`、`translation-preview-full.png` 与 `translation-preview-missing-only.png`，宽/窄窗下按钮、状态条、覆盖率、`仅看缺译` 开关、`下一缺段` 与 `[缺译]` 标注清晰无重叠无截断。
+- **未验证范围**：尚未在真实桌面 Apple Music 播放与线上多源限流/断网场景下做人工回归；本批次未重跑完整 `--verify-ui` 与 `--verify-overlay-suite`。
+
 ## 2026-12-23 · 桌面端 Batch 3：悬浮歌词路线一 · B（高度圆角缓动、偏移微调面板与短暂器乐段隐藏）
 
 - **改动范围**（直接实施，未调用 Codex，零新增 NuGet 依赖，未改 `src/LumaLyrics.Android/` 与 `Directory.Build.props`）：

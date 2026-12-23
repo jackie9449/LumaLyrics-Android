@@ -77,15 +77,46 @@ internal static class AlbumSourceUi
         return Refresh;
     }
 
-    internal static AlbumSourceApplyMode? Confirm(Window owner,Track track,AlbumSourceApplyMode single,bool both)
+    internal static AlbumSourceApplyMode? Confirm(Window owner,Track track,AlbumSourceApplyMode single,bool both,
+        PlaybackCoordinator? coordinator=null)
     {
         var dialog=new Window{Owner=owner,Title=UiText.T("应用到整张专辑")};
         var body=DialogUi.Panel(dialog,dialog.Title,UiText.T("请选择要如何将所选来源应用到整张专辑。"));
+        var activeAlbum=coordinator?.AlbumApply.ActiveOrPendingAlbumName;
+        var activeRunning=coordinator?.AlbumApply.IsActiveJobRunning==true;
         dialog.MinHeight=240;
-        dialog.Height=310;
-        var row=DialogUi.ActionRow(DialogUi.Card(body,track.Album));
+        dialog.Height=activeAlbum==null?310:370;
+        var card=DialogUi.Card(body,track.Album);
+        if(activeAlbum!=null)
+        {
+            var warning=new TextBlock
+            {
+                Text=activeRunning
+                    ? UiText.F($"已有正在运行的整专辑任务：{activeAlbum}。启动新任务将停止并替换它。")
+                    : UiText.F($"已有待续跑的整专辑任务：{activeAlbum}。启动新任务将替换它。"),
+                TextWrapping=TextWrapping.Wrap,
+                Margin=new(0,0,0,10),
+                FontSize=12
+            };
+            ThemeManager.Bind(warning,TextBlock.ForegroundProperty,"AccentBrush");
+            card.Children.Add(warning);
+        }
+        var row=DialogUi.ActionRow(card);
         AlbumSourceApplyMode? result=null;
-        void Select(AlbumSourceApplyMode mode){result=mode;dialog.DialogResult=true;}
+        void Select(AlbumSourceApplyMode mode)
+        {
+            if(activeAlbum!=null)
+            {
+                var confirmText=activeRunning
+                    ? UiText.F($"当前已有整专辑任务「{activeAlbum}」正在运行，确定停止并替换为新任务吗？")
+                    : UiText.F($"当前已有待续跑的整专辑任务「{activeAlbum}」，确定放弃并替换为新任务吗？");
+                if(LocalizedMessageBox.Show(dialog,confirmText,UiText.T("覆盖整专辑任务"),
+                    MessageBoxButton.OKCancel,MessageBoxImage.Warning)!=MessageBoxResult.OK)
+                    return;
+            }
+            result=mode;
+            dialog.DialogResult=true;
+        }
         DialogUi.ActionButton(row,UiText.T(single==LyricsOnly?"仅应用原词":"仅应用译文"),()=>Select(single));
         if(both)DialogUi.ActionButton(row,UiText.T("应用原词与译文"),()=>Select(LyricsAndTranslation));
         DialogUi.ActionButton(row,UiText.T("关闭"),dialog.Close);
@@ -103,12 +134,17 @@ internal sealed class TranslationSearchWindow : Window
     readonly TextBox query,preview;
     readonly ComboBox filter;
     readonly TextBlock status=new(){TextWrapping=TextWrapping.Wrap};
+    readonly TextBlock previewCoverage=new(){VerticalAlignment=VerticalAlignment.Center,TextTrimming=TextTrimming.CharacterEllipsis,FontSize=12};
+    readonly CheckBox onlyMissingCheck=new(){Content=UiText.T("仅看缺译"),VerticalAlignment=VerticalAlignment.Center,Margin=new(10,0,8,0),IsEnabled=false};
+    readonly Button nextMissingButton=new(){Content=UiText.T("下一缺段"),Padding=new(8,3,8,3),Margin=new(0),FontSize=11,IsEnabled=false};
+    readonly List<(int Start,int Length)> missingSpans=[];
     readonly ListBox same=new(),different=new();
     readonly Button use,album;
     readonly CancellationTokenSource lifetime=new();
     CancellationTokenSource? request;
     ManualTranslationSearch? search;
     object? selection;
+    int missingCursor=-1;
     bool saving,closed;
 
     internal TranslationSearchWindow(PlaybackCoordinator coordinator,Track track,LibraryPreparationTarget? target=null)
@@ -159,7 +195,15 @@ internal sealed class TranslationSearchWindow : Window
         Section(same,"与当前原词对应",different);
         Section(different,"原词版本不同 · 可同时切换",same);
         DialogUi.AddCardHeading(results,UiText.T("预览"));
-        preview=new TextBox{IsReadOnly=true,TextWrapping=TextWrapping.Wrap,Height=145,
+        var previewToolbar=new DockPanel{Margin=new(0,0,0,6)};
+        DockPanel.SetDock(nextMissingButton,Dock.Right);
+        DockPanel.SetDock(onlyMissingCheck,Dock.Right);
+        previewToolbar.Children.Add(nextMissingButton);
+        previewToolbar.Children.Add(onlyMissingCheck);
+        ThemeManager.Bind(previewCoverage,TextBlock.ForegroundProperty,"MutedBrush");
+        previewToolbar.Children.Add(previewCoverage);
+        results.Children.Add(previewToolbar);
+        preview=new TextBox{IsReadOnly=true,TextWrapping=TextWrapping.Wrap,Height=190,
             VerticalScrollBarVisibility=ScrollBarVisibility.Auto};
         results.Children.Add(preview);
         var row=DialogUi.ActionRow(body);
@@ -167,6 +211,9 @@ internal sealed class TranslationSearchWindow : Window
         album=DialogUi.ActionButton(row,UiText.T("应用到整张专辑…"),async()=>await SaveAsync(true));
         DialogUi.ActionButton(row,UiText.T("关闭"),Close);
         use.IsEnabled=album.IsEnabled=false;
+        onlyMissingCheck.Checked+=(_,_)=>RenderPreview();
+        onlyMissingCheck.Unchecked+=(_,_)=>RenderPreview();
+        nextMissingButton.Click+=(_,_)=>JumpToNextMissing();
         query.KeyDown+=async (_,e)=>{if(e.Key==Key.Enter){e.Handled=true;await SearchAsync();}};
         filter.SelectionChanged+=async (_,_)=>await SearchAsync();
         Loaded+=async (_,_)=>await SearchAsync();
@@ -184,6 +231,12 @@ internal sealed class TranslationSearchWindow : Window
         same.Items.Clear();
         different.Items.Clear();
         preview.Clear();
+        missingSpans.Clear();
+        missingCursor=-1;
+        previewCoverage.Text="";
+        onlyMissingCheck.IsChecked=false;
+        onlyMissingCheck.IsEnabled=false;
+        nextMissingButton.IsEnabled=false;
         use.IsEnabled=album.IsEnabled=false;
         status.Text=UiText.T("搜索中…");
         try
@@ -214,29 +267,105 @@ internal sealed class TranslationSearchWindow : Window
 
     void PreviewSelection()
     {
-        if(search==null)return;
+        missingCursor=-1;
+        RenderPreview();
+        if(search==null || selection==null)return;
+        var pair=selection as CommunityPairedTranslationCandidate;
+        var reason=pair==null?null:search.BlockReason(pair);
+        use.IsEnabled=reason==null;
+        album.IsEnabled=!string.IsNullOrWhiteSpace(track.Album) && (pair==null || search.BlockReason(pair,true)==null);
+    }
+
+    void RenderPreview()
+    {
+        missingSpans.Clear();
+        if(search==null || selection==null)
+        {
+            preview.Clear();
+            previewCoverage.Text="";
+            onlyMissingCheck.IsEnabled=false;
+            nextMissingButton.IsEnabled=false;
+            return;
+        }
         var candidate=selection as CommunityTranslationCandidate;
         var pair=selection as CommunityPairedTranslationCandidate;
         var document=pair?.OriginalDocument??search.Original;
         var translation=pair?.Translation??candidate!.Translation;
-        var lines=new List<string>();
-        if(candidate?.IsPlatformMachine==true || translation.PlatformMachine)lines.Add(UiText.T("平台机翻"));
+        var summary=TranslationPreviewBuilder.Build(document,translation);
+        previewCoverage.Text=summary.TotalTranslatableLines==0
+            ? UiText.T("当前无需要翻译的行")
+            : summary.MissingLines>0
+                ? UiText.F($"覆盖率 {summary.Coverage:P0}（{summary.TranslatedLines}/{summary.TotalTranslatableLines} 行 · 缺译 {summary.MissingLines} 行）")
+                : UiText.F($"覆盖率 {summary.Coverage:P0}（{summary.TranslatedLines}/{summary.TotalTranslatableLines} 行 · 无缺译）");
+        onlyMissingCheck.IsEnabled=summary.MissingLines>0;
+        nextMissingButton.IsEnabled=summary.MissingLines>0;
+        if(summary.MissingLines==0 && onlyMissingCheck.IsChecked==true)
+            onlyMissingCheck.IsChecked=false;
+
+        var builder=new System.Text.StringBuilder();
+        void AppendLine(string text)
+        {
+            if(builder.Length>0)builder.Append('\n');
+            builder.Append(text);
+        }
+
+        if(candidate?.IsPlatformMachine==true || translation.PlatformMachine)AppendLine(UiText.T("平台机翻"));
         if(candidate is {MatchedLineCount:{} matched,TotalLineCount:{} total})
-            lines.Add(UiText.F($"局部对齐：{matched}/{total}"));
-        if(pair!=null)lines.Add(UiText.F($"局部对齐：{pair.MatchedAnchorCount}/{pair.LocalLineCount}"));
-        if((pair??candidate?.Paired)?.HasSignificantTruncation==true)lines.Add(UiText.T("显著缺段"));
+            AppendLine(UiText.F($"局部对齐：{matched}/{total}"));
+        if(pair!=null)AppendLine(UiText.F($"局部对齐：{pair.MatchedAnchorCount}/{pair.LocalLineCount}"));
+        if((pair??candidate?.Paired)?.HasSignificantTruncation==true)AppendLine(UiText.T("显著缺段"));
         var reason=pair==null?null:search.BlockReason(pair);
-        if(reason!=null)lines.Add(UiText.Status(reason));
+        if(reason!=null)AppendLine(UiText.Status(reason));
         if(candidate!=null && search.BlockReasonForSameOriginal(candidate) is {} blocked)
         {
-            if(candidate.Paired==null)lines.Add(UiText.Status(blocked));
-            else if(search.BlockReason(candidate.Paired,true) is {} pairedReason)lines.Add(UiText.Status(pairedReason));
+            if(candidate.Paired==null)AppendLine(UiText.Status(blocked));
+            else if(search.BlockReason(candidate.Paired,true) is {} pairedReason)AppendLine(UiText.Status(pairedReason));
         }
-        foreach(var line in translation.Lines.OrderBy(l=>l.GroupIndex).Where(l=>l.GroupIndex>=0 && l.GroupIndex<document.Groups.Count).Take(3))
-            lines.Add(document.Groups[line.GroupIndex].Text+"\n"+line.Text);
-        preview.Text=string.Join("\n",lines);
-        use.IsEnabled=reason==null;
-        album.IsEnabled=!string.IsNullOrWhiteSpace(track.Album) && (pair==null || search.BlockReason(pair,true)==null);
+
+        var onlyMissing=onlyMissingCheck.IsChecked==true;
+        var missingTag=$"[{UiText.T("缺译")}]";
+        var rows=onlyMissing
+            ? summary.Rows.Where(r=>r.Kind==TranslationPreviewRowKind.Missing)
+            : summary.Rows;
+        foreach(var row in rows)
+        {
+            var stamp=$"[{TranslationPreviewBuilder.FormatTimestamp(row.StartMs)}]";
+            if(row.Kind==TranslationPreviewRowKind.Missing)
+            {
+                if(builder.Length>0)builder.Append('\n');
+                builder.Append($"{stamp} {row.OriginalText}  ");
+                var tagStart=builder.Length;
+                builder.Append(missingTag);
+                missingSpans.Add((tagStart,missingTag.Length));
+            }
+            else if(row.Kind==TranslationPreviewRowKind.Translated)
+            {
+                AppendLine($"{stamp} {row.OriginalText}");
+                AppendLine($"    {row.TranslatedText}");
+            }
+            else
+            {
+                AppendLine($"{stamp} {row.OriginalText}");
+            }
+        }
+        preview.Text=builder.ToString();
+        if(missingSpans.Count==0)missingCursor=-1;
+        else if(missingCursor>=missingSpans.Count)missingCursor=0;
+    }
+
+    void JumpToNextMissing()
+    {
+        if(missingSpans.Count==0)
+        {
+            status.Text=UiText.T("当前没有缺译行。");
+            return;
+        }
+        missingCursor=(missingCursor+1)%missingSpans.Count;
+        var (start,length)=missingSpans[missingCursor];
+        preview.Focus();
+        preview.Select(start,length);
+        var lineIndex=preview.GetLineIndexFromCharacterIndex(start);
+        if(lineIndex>=0)preview.ScrollToLine(lineIndex);
     }
 
     async Task SaveAsync(bool wholeAlbum)
@@ -253,7 +382,7 @@ internal sealed class TranslationSearchWindow : Window
                 var canLock=candidate!=null && result.BlockReasonForSameOriginal(candidate)==null;
                 var alternate=pair??candidate?.Paired;
                 var mode=AlbumSourceUi.Confirm(this,track,TranslationOnly,canLock ||
-                    alternate!=null && result.BlockReason(alternate,true)==null);
+                    alternate!=null && result.BlockReason(alternate,true)==null,coordinator);
                 if(mode==null || closed)return;
                 body.IsEnabled=false;
                 if(target!=null)await Task.Run(()=>LibrarySongActions.Check(coordinator.DataRoot,target),token);

@@ -731,4 +731,70 @@ public sealed class AlbumSourceApplyTests : IDisposable
         Assert.Null(translations.FindForTrack(Song));
         Assert.False(translations.IsAlbumAppliedTranslation(Song,Parse(Raw),"none"));
     }
+
+    [Fact]
+    public async Task TransientFailureDoesNotAdvanceCompletedAndRetrySkipsSucceededTracks()
+    {
+        var second = Song with { Title="Track two" };
+        var third = Song with { Title="Track three" };
+        var p = Set();
+        stub.Empty = false;
+        using var catalog = new AppleAlbumCatalog(new Http(_=>new {resultCount=0,results=Array.Empty<object>()}));
+        var seed = await engine.ApplySeedLyricsAsync(Song,Net(Song).OriginalCandidate,LyricsOnly,default);
+        Assert.True(seed.Updated);
+        stub.During = () => { if (stub.Calls == 2) throw new HttpRequestException("temporary"); };
+        // Track two succeeds; track three throws transient error on first pass.
+        var first = await engine.ApplyAlbumBatchAsync(Song,new(seed.Preference!,LyricsOnly),catalog,[second,third],default);
+        Assert.Equal(3,first.Total);
+        Assert.Equal(2,first.Completed);
+        Assert.Equal(1,first.Updated);
+        Assert.Equal(1,first.Failed);
+        Assert.Equal(0,first.NotFound);
+        Assert.True(repo.HasAttempt(seed.Preference!,second,null));
+        Assert.False(repo.HasAttempt(seed.Preference!,third,null));
+
+        stub.During = null;
+        stub.Calls = 0;
+        var retry = await engine.ApplyAlbumBatchAsync(Song,new(seed.Preference!,LyricsOnly),catalog,[second,third],default);
+        Assert.Equal(3,retry.Total);
+        Assert.Equal(3,retry.Completed);
+        Assert.Equal(1,retry.Updated);
+        Assert.Equal(0,retry.Failed);
+        Assert.Equal(0,retry.NotFound);
+        Assert.Equal(1,stub.Calls);
+        Assert.True(repo.HasAttempt(seed.Preference!,third,null));
+    }
+
+    [Fact]
+    public void JobStoreInspectDistinguishesNoneValidExpiredAndInvalid()
+    {
+        var p = Set();
+        var store = new AlbumApplyJobStore(Root);
+        var now = DateTimeOffset.UtcNow;
+        Assert.Equal(AlbumApplyJobInspectionStatus.None,store.Inspect(p,now).Status);
+
+        var job = new PersistedAlbumApplyJob(Song,p.AlbumKey,p.PreferenceId,p.LyricsGeneration,p.TranslationGeneration,
+            LyricsAndTranslation,true,now,Guid.NewGuid());
+        store.Save(job);
+        Assert.Equal(AlbumApplyJobInspectionStatus.Valid,store.Inspect(p,now.AddHours(24)).Status);
+        Assert.Equal(AlbumApplyJobInspectionStatus.Expired,store.Inspect(p,now.AddHours(25)).Status);
+        Assert.Equal(AlbumApplyJobInspectionStatus.Invalid,store.Inspect(p with { LyricsGeneration=p.LyricsGeneration+1 },now).Status);
+        Assert.Equal(AlbumApplyJobInspectionStatus.Invalid,store.Inspect(null,now).Status);
+        Assert.Equal(AlbumApplyJobInspectionStatus.Invalid,store.Inspect(p,now.AddMinutes(-5)).Status);
+        Assert.Null(store.ReadValid(p,now.AddHours(25)));
+    }
+
+    [Fact]
+    public async Task ApplySeedLyricsRejectsStaleExpectationWithoutOverwritingBinding()
+    {
+        var initial = lyrics.Save(Song,Raw,"initial",false);
+        var stale = repo.CaptureAlbumExpectation(lyrics,Song);
+        Assert.Equal(initial.Id,stale.Binding?.Id);
+        var concurrent = lyrics.Save(Song,Other,"concurrent",true);
+        var result = await engine.ApplySeedLyricsAsync(Song,Net(Song).OriginalCandidate,LyricsOnly,default,expected:stale);
+        Assert.False(result.Updated);
+        Assert.Equal(Mismatch,result.Status);
+        Assert.Equal(concurrent.Id,lyrics.FindReadOnly(Song)?.Id);
+        Assert.Equal(Other,lyrics.FindReadOnly(Song)?.Raw);
+    }
 }

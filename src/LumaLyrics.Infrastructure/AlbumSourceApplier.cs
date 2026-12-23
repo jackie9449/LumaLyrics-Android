@@ -301,12 +301,32 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
             {
                 if (beforeTrack != null) await beforeTrack(token);
                 var result = await ApplyTrackForBatchAsync(t,isSeed ? guard with { Mode=TranslationOnly } : guard,token);
-                if (result.Updated) { state = state with { Updated=state.Updated+1 }; changed?.Invoke(t,result); }
-                else if (result.Protected) state = state with { SkippedProtected=state.SkippedProtected+1 };
-                else if (result.Status == TransientError) state = state with { Failed=state.Failed+1 };
-                else state = state with { NotFound=state.NotFound+1 };
+                if (result.Updated)
+                {
+                    state = state with { Updated=state.Updated+1, Completed=state.Completed+1 };
+                    changed?.Invoke(t,result);
+                }
+                else if (result.Protected)
+                {
+                    state = state with { SkippedProtected=state.SkippedProtected+1, Completed=state.Completed+1 };
+                }
+                else if (result.Status == TransientError)
+                {
+                    state = state with { Failed=state.Failed+1 };
+                }
+                else if (result.Status == NotRequired)
+                {
+                    state = state with { Completed=state.Completed+1 };
+                }
+                else
+                {
+                    state = state with { NotFound=state.NotFound+1, Completed=state.Completed+1 };
+                }
             }
-            state = state with { Completed=state.Completed+1 };
+            else
+            {
+                state = state with { Completed=state.Completed+1 };
+            }
             progress?.Invoke(state);
         }
         return state with { Running=false };

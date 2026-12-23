@@ -142,6 +142,7 @@ public sealed class CandidateWindow : Window
 {
     readonly PlaybackCoordinator coordinator;Track? target,searchQuery;readonly PlaybackSnapshot? playbackTarget;
     readonly LibraryPreparationTarget? libraryTarget;
+    AlbumOriginalExpectation? albumExpectation;
     readonly ComboBox filter;readonly Button album;
     readonly ListBox list;readonly TextBox preview;readonly TextBlock status,targetLabel;readonly Button choose;
     readonly CancellationTokenSource searchLifetime=new();CancellationTokenSource? activeSearch;long searchVersion;bool searching,closed;
@@ -153,6 +154,7 @@ public sealed class CandidateWindow : Window
     {
         this.coordinator=coordinator;this.libraryTarget=libraryTarget;
         target=libraryTarget?.Track??coordinator.ActiveTrack;searchQuery=target;playbackTarget=coordinator.Snapshot;
+        albumExpectation=target is null?null:coordinator.CaptureAlbumOriginalExpectation(target);
         Title=UiText.T(libraryTarget is null?"浮光歌词 · 更换歌词":"手动查词");
         var p=DialogUi.Panel(this,UiText.T("选择适合这首歌的版本"),UiText.T("手动搜索只改变搜索条件，所选歌词直接应用到绑定目标。确认后锁定绑定，自动查询不会覆盖你的选择。"));
         var searchCard = DialogUi.Card(p, UiText.T("绑定目标与搜索"));
@@ -170,7 +172,11 @@ public sealed class CandidateWindow : Window
             var query=manualTrack(this);if(query is null || closed)return;
             searchQuery=query;
             // Provider metadata is editable; the live song's binding identity is not.
-            if(libraryTarget is null && playbackTarget is null)target=query;
+            if(libraryTarget is null && playbackTarget is null)
+            {
+                target=query;
+                albumExpectation=coordinator.CaptureAlbumOriginalExpectation(target);
+            }
             targetLabel.Text=TargetText();refreshPreference();
             await SearchAsync(query);
         });
@@ -180,6 +186,7 @@ public sealed class CandidateWindow : Window
             var version=++searchVersion;searching=true;ShowCandidates([],UiText.T("正在恢复自动匹配…"));
             await coordinator.RestoreAutoAsync();
             if(closed || version!=searchVersion)return;
+            albumExpectation=target is null?null:coordinator.CaptureAlbumOriginalExpectation(target);
             searching=false;ShowCandidates(coordinator.Candidates,coordinator.LyricsStatus);
         });
 
@@ -216,14 +223,14 @@ public sealed class CandidateWindow : Window
         {
             if(closed || searching || target is not {} track || list.SelectedItem is not LyricsCandidate c ||
                 !AlbumSourceInfo.TryFromLyricsCandidate(c,out var source))return;
-            var mode=AlbumSourceUi.Confirm(this,track,AlbumSourceApplyMode.LyricsOnly,AlbumSourceInfo.SupportsTranslation(source));
+            var mode=AlbumSourceUi.Confirm(this,track,AlbumSourceApplyMode.LyricsOnly,AlbumSourceInfo.SupportsTranslation(source),coordinator);
             if(mode==null || closed || libraryTarget==null && !ConfirmTarget())return;
             p.IsEnabled=false;
             try
             {
                 var token=searchLifetime.Token;
                 if(libraryTarget!=null)await coordinator.ConfirmLibraryManualTargetAsync(libraryTarget,token);
-                await coordinator.ApplyManualLyricsToAlbumAsync(track,c,mode.Value,token);
+                await coordinator.ApplyManualLyricsToAlbumAsync(track,c,mode.Value,token,expected:albumExpectation);
                 if(!closed)DialogResult=true;
             }
             catch(OperationCanceledException){}

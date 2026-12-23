@@ -103,8 +103,16 @@
             <Border x:Name="AlbumApplyProgressBar" Visibility="Collapsed" Background="{DynamicResource RaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="{DynamicResource ControlRadius}" Padding="7,2" Margin="0,4,0,0">
               <DockPanel>
                 <Button x:Name="AlbumApplyProgressAction" DockPanel.Dock="Right" Content="{local:Loc Text='停止'}" Click="AlbumProgressClicked" FontSize="11" Padding="8,3" Margin="6,0,0,0"/>
+                <Button x:Name="AlbumApplyRetryAction" DockPanel.Dock="Right" Content="{local:Loc Text='重试失败'}" Click="AlbumRetryClicked" Visibility="Collapsed" FontSize="11" Padding="8,3" Margin="6,0,0,0"/>
                 <ProgressBar x:Name="AlbumFraction" DockPanel.Dock="Right" Width="54" Height="5" Maximum="1" Margin="6,0,0,0"/>
                 <TextBlock x:Name="AlbumApplyProgressText" VerticalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
+              </DockPanel>
+            </Border>
+            <Border x:Name="AlbumResumeBar" Visibility="Collapsed" Background="{DynamicResource RaisedBrush}" BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="{DynamicResource ControlRadius}" Padding="7,2" Margin="0,4,0,0">
+              <DockPanel>
+                <Button x:Name="AlbumResumeDiscardAction" DockPanel.Dock="Right" Content="{local:Loc Text='放弃'}" Click="AlbumResumeDiscardClicked" FontSize="11" Padding="8,3" Margin="6,0,0,0"/>
+                <Button x:Name="AlbumResumeContinueAction" DockPanel.Dock="Right" Content="{local:Loc Text='继续'}" Click="AlbumResumeContinueClicked" Style="{StaticResource PrimaryButton}" FontSize="11" Padding="8,3" Margin="6,0,0,0"/>
+                <TextBlock x:Name="AlbumResumeText" VerticalAlignment="Center" FontSize="11" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text,RelativeSource={RelativeSource Self}}"/>
               </DockPanel>
             </Border>
           </StackPanel>
