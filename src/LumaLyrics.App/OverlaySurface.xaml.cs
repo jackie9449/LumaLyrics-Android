@@ -18,6 +18,7 @@ public partial class OverlaySurface : UserControl
     Rect previewViewbox;
     double? previewBrightness;
     DispatcherOperation? pendingText;
+    internal Action<double,double>? HeightTransitionRequested;
     public static readonly DependencyProperty CurrentTextProperty=DependencyProperty.Register(nameof(CurrentText),typeof(string),typeof(OverlaySurface),new PropertyMetadata("",TextChanged));
     public static readonly DependencyProperty NextTextProperty=DependencyProperty.Register(nameof(NextText),typeof(string),typeof(OverlaySurface),new PropertyMetadata("",TextChanged));
     public static readonly DependencyProperty CurrentTranslationProperty=DependencyProperty.Register(nameof(CurrentTranslation),typeof(string),typeof(OverlaySurface),new PropertyMetadata("",TextChanged));
@@ -43,6 +44,7 @@ public partial class OverlaySurface : UserControl
     {
         pendingText?.Abort();pendingText=null;
         bool motion=animate && appearance.Animations && !reduceMotion && SystemParameters.ClientAreaAnimation;
+        double previousHeight=ActualHeight;
         bool showCurrentChinese=!string.IsNullOrEmpty(CurrentTranslation) && !string.IsNullOrEmpty(CurrentText);
         bool showNextChinese=appearance.TwoLines && !string.IsNullOrEmpty(NextTranslation) && !string.IsNullOrEmpty(NextText);
         CurrentChinese.Visibility=CurrentChineseHost.Visibility=showCurrentChinese?Visibility.Visible:Visibility.Collapsed;
@@ -64,6 +66,17 @@ public partial class OverlaySurface : UserControl
             LyricFontRenderer.Apply(line,appearance,LyricFontRenderer.ChineseLanguage(line.Text,appearance.FontLanguage));
         }
         ApplyLineEffects();
+        if(motion && HeightTransitionRequested is not null && IsLoaded && previousHeight>0 && ActualWidth>0)
+        {
+            double contentWidth=Math.Max(1,ActualWidth-Lines.Margin.Left-Lines.Margin.Right);
+            double MeasureLine(TextBlock line){line.InvalidateMeasure();line.Measure(new Size(contentWidth,double.PositiveInfinity));double h=line.DesiredSize.Height;line.InvalidateMeasure();return h;}
+            double targetHeight=Lines.Margin.Top+Lines.Margin.Bottom+MeasureLine(CurrentLine);
+            if(CurrentChineseHost.Visibility==Visibility.Visible)targetHeight+=CurrentChineseHost.Margin.Top+CurrentChineseHost.Margin.Bottom+MeasureLine(CurrentChinese);
+            if(NextHost.Visibility==Visibility.Visible)targetHeight+=NextHost.Margin.Top+NextHost.Margin.Bottom+MeasureLine(NextLine);
+            if(NextChineseHost.Visibility==Visibility.Visible)targetHeight+=NextChineseHost.Margin.Top+NextChineseHost.Margin.Bottom+MeasureLine(NextChinese);
+            if(double.IsFinite(targetHeight) && targetHeight>0 && Math.Abs(targetHeight-previousHeight)>=1.5)
+                HeightTransitionRequested(previousHeight,targetHeight);
+        }
     }
     protected override void OnDpiChanged(DpiScale oldDpi,DpiScale newDpi)
     {

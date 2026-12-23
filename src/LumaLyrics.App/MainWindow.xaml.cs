@@ -25,6 +25,7 @@ public partial class MainWindow : Window
     System.Drawing.Icon? trayIcon;
     SettingsWindow? settingsWindow;
     LyricsDocument? displayed; int currentIndex=-2; DateTime manualUntil, pausedSince; string? hotkeyError;
+    readonly OverlayBlankHideTracker blankHideTracker=new();
     long lastDisplayedPosSec=long.MinValue,lastDisplayedDurSec=long.MinValue;
     int lastQualityKind=-1;
     bool lastMainVisible=true;
@@ -188,6 +189,7 @@ public partial class MainWindow : Window
         vm.IsPlaying=s?.Status==PlayState.Playing;
         vm.LyricStatus=DisplayLyricsStatus();vm.Duration=s?.Track.DurationMs is >0 and var duration && double.IsFinite(duration)?duration:1;
         overlay.RefreshTranslationToggle();
+        overlay.RefreshOffsetDisplay();
         RefreshMainTranslationToggle();
         ChineseScriptHost.Visibility=ChineseScriptVisibility.ShouldShow(coordinator.Document,settings.ShowChineseTranslation)?Visibility.Visible:Visibility.Collapsed;
         ApplyFooterLayout();
@@ -282,6 +284,9 @@ public partial class MainWindow : Window
         if(s?.Status==PlayState.Paused) { if(pausedSince==DateTime.MinValue)pausedSince=DateTime.UtcNow; }else pausedSince=DateTime.MinValue;
         overlay.SetPauseFade(!overlay.AppearanceEditing && settings.FadeOnPause && pausedSince!=DateTime.MinValue && DateTime.UtcNow-pausedSince>TimeSpan.FromSeconds(10));
         int index=displayed?.IsSynced==true && p.HasValue?displayed.FindIndex(p.Value,coordinator.Binding?.OffsetMs ?? 0,settings.GlobalOffsetMs):-1;
+        bool blankActive=s?.Status==PlayState.Playing && displayed?.IsSynced==true && !displayed.Instrumental && p.HasValue && !overlay.AppearanceEditing;
+        bool isBlankInterval=index<0 || index>=displayOriginalLines.Length || string.IsNullOrWhiteSpace(displayOriginalLines[index]);
+        overlay.SetBlankHidden(blankHideTracker.Update(blankActive,isBlankInterval,s?.Track.Fingerprint,settings.OverlayBlankHideSeconds,DateTime.UtcNow));
         if(index!=currentIndex)
         {
             int old=currentIndex;currentIndex=index;
@@ -481,9 +486,12 @@ public partial class MainWindow : Window
         bool allowed=action switch{"previous"=>snapshot.CanPrevious,"next"=>snapshot.CanNext,"pause"=>snapshot.CanPause,"play"=>snapshot.CanPlay,_=>false};
         if(allowed)await ControlAsync(action);
     }
-    void EarlierClicked(object s,RoutedEventArgs e)=>coordinator.SetOffset((coordinator.Binding?.OffsetMs ?? 0)-100);
-    void LaterClicked(object s,RoutedEventArgs e)=>coordinator.SetOffset((coordinator.Binding?.OffsetMs ?? 0)+100);
-    void ResetOffsetClicked(object s,RoutedEventArgs e)=>coordinator.SetOffset(0);
+    internal (bool Available,double OffsetMs) GetOverlayOffsetState()=>(coordinator.Binding is not null,coordinator.Binding?.OffsetMs ?? 0);
+    internal void AdjustOverlayOffset(double deltaMs)=>coordinator.SetOffset((coordinator.Binding?.OffsetMs ?? 0)+deltaMs);
+    internal void ResetOverlayOffset()=>coordinator.SetOffset(0);
+    void EarlierClicked(object s,RoutedEventArgs e)=>AdjustOverlayOffset(-100);
+    void LaterClicked(object s,RoutedEventArgs e)=>AdjustOverlayOffset(100);
+    void ResetOffsetClicked(object s,RoutedEventArgs e)=>ResetOverlayOffset();
     async void RetryClicked(object s,RoutedEventArgs e)=>await coordinator.LookupAsync(true);
     void ImportClicked(object s,RoutedEventArgs e)=>new ImportWindow(coordinator,null){Owner=this}.ShowDialog();
     void OnDragOver(object s,DragEventArgs e) {e.Effects=e.Data.GetDataPresent(DataFormats.FileDrop)?DragDropEffects.Copy:DragDropEffects.None;e.Handled=true;}

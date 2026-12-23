@@ -1,0 +1,16 @@
+{
+  "单曲歌词偏移微调": "Adjust track lyric offset",
+  "悬浮歌词偏移微调": "Floating lyric offset controls",
+  "提前 0.5 秒": "Shift earlier by 0.5 s",
+  "提前 0.1 秒": "Shift earlier by 0.1 s",
+  "延后 0.1 秒": "Shift later by 0.1 s",
+  "延后 0.5 秒": "Shift later by 0.5 s",
+  "重置单曲偏移": "Reset track lyric offset",
+  "短暂器乐段隐藏阈值": "Hide after blank interval",
+  "不隐藏": "Never hide",
+  "5 秒": "5 s",
+  "8 秒": "8 s",
+  "10 秒": "10 s",
+  "15 秒": "15 s",
+  "30 秒": "30 s"
+}

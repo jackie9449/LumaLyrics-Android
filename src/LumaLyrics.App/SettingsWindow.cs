@@ -77,6 +77,14 @@ public sealed class SettingsWindow : Window
         var close=DialogUi.Check(general,UiText.T("关闭主窗口后继续在托盘运行"),settings.CloseToTray);
         var reduce=DialogUi.Check(general,UiText.T("减少界面动画（含歌词切换）"),settings.ReduceMotion);
         var fade=DialogUi.Check(general,UiText.T("暂停 10 秒后淡出悬浮歌词"),settings.FadeOnPause);
+        var blankHideLabel=Text(UiText.T("短暂器乐段隐藏阈值"),12);blankHideLabel.Margin=new(0,4,0,4);general.Children.Add(blankHideLabel);
+        var blankHide=new ComboBox{SelectedValuePath="Tag",Margin=new(0,0,0,8),MinWidth=160,HorizontalAlignment=HorizontalAlignment.Left};
+        AutomationProperties.SetName(blankHide,UiText.T("短暂器乐段隐藏阈值"));
+        foreach(int seconds in OverlayBlankHidePolicy.Presets)
+            blankHide.Items.Add(new ComboBoxItem{Tag=seconds,Content=seconds==0?UiText.T("不隐藏"):UiText.T($"{seconds} 秒")});
+        blankHide.SelectedValue=OverlayBlankHidePolicy.NormalizeSeconds(settings.OverlayBlankHideSeconds);
+        if(blankHide.SelectedIndex<0)blankHide.SelectedValue=10;
+        general.Children.Add(blankHide);
         var offset=DialogUi.Field(general,UiText.T("全局歌词偏移（毫秒；正数延后，负数提前）"),settings.GlobalOffsetMs.ToString());
         bool originalStartup=StartupEnabled();
         var startup=DialogUi.Check(general,UiText.T("登录 Windows 时启动（默认关闭）"),originalStartup);
@@ -88,6 +96,7 @@ public sealed class SettingsWindow : Window
             catch(Exception ex){MessageBox.Show(Owner ?? this,UiText.T("开机启动保存失败：")+UiText.Status(ex.Message));return;}
             settings.AppleMusicOriginalLyrics=nativeOriginal.IsChecked==true;settings.OnlineLookup=online.IsChecked==true;settings.AutoPrefetchLibrary=prefetch.IsChecked==true;
             settings.CloseToTray=close.IsChecked==true;settings.ReduceMotion=reduce.IsChecked==true;settings.FadeOnPause=fade.IsChecked==true;
+            settings.OverlayBlankHideSeconds=blankHide.SelectedValue is int selectedBlank?OverlayBlankHidePolicy.NormalizeSeconds(selectedBlank):10;
             settings.GlobalOffsetMs=off;
             AppMotion.Configure(settings.ReduceMotion);coordinator.SettingsChanged();coordinator.SaveSettings();Close();
         });

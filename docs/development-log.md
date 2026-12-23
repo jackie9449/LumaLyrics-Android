@@ -2,6 +2,23 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+## 2026-12-23 · 桌面端 Batch 3：悬浮歌词路线一 · B（高度圆角缓动、偏移微调面板与短暂器乐段隐藏）
+
+- **改动范围**（直接实施，未调用 Codex，零新增 NuGet 依赖，未改 `src/LumaLyrics.Android/` 与 `Directory.Build.props`）：
+  - **共享策略与单测**：新增 `src/LumaLyrics.Infrastructure/OverlayBlankHidePolicy.cs`（`Presets = [0, 5, 8, 10, 15, 30]`、`NormalizeSeconds`、`OverlayBlankHideTracker`）；更新 `SettingsStore.cs`（`OverlayBlankHideSeconds = 10` 及加载规范化）；新增 `tests/LumaLyrics.Infrastructure.Tests/OverlayBlankHideTests.cs`（14 项测试用例）。
+  - **四语本地化**：新增 `src/LumaLyrics.Core/Localization/overlay-controls.{zh-Hant,en,ja}.json`（14 个新键，复用既有 `重置`）。
+  - **短暂器乐段自动隐藏**：`OverlayWindow.xaml.cs` 新增 `SetBlankHidden` 与统一 `IsSuppressed`（外观编辑期自动覆盖隐藏以便预览，不改变纯音乐标记）；`MainWindow.xaml.cs` 的 `Tick()` 接入 `OverlayBlankHideTracker`；`SettingsWindow.cs` 常规页新增「短暂器乐段隐藏阈值」下拉并持久化。
+  - **悬浮工具栏单曲偏移微调**：`OverlayWindow.xaml` 新增 `OffsetToggle`（`&#xE916;`）与默认折叠的 `OffsetPanel`（`-0.5s` / `-0.1s` / 当前读数 / `+0.1s` / `+0.5s` / `重置`）；`OverlayWindow.xaml.cs` 支持可选注入偏移回调并自动随工具栏收起折叠；`MainWindow.xaml.cs` 新增 `GetOverlayOffsetState` / `AdjustOverlayOffset` / `ResetOverlayOffset` 并在 `Update()` 刷新读数。
+  - **底板尺寸与圆角连续缓动**：`OverlaySurface.xaml.cs` 在 `FlushText` 中仅测量可见 incoming `TextBlock`（`InvalidateMeasure` 还原脏标记，不干扰 `<Canvas>` 内 `Outgoing*`）并通过 `HeightTransitionRequested` 回调目标高度；`OverlayWindow.xaml.cs` 使用 16ms `DispatcherTimer`（不占用 `CompositionTarget.Rendering` 饿死 `ApplicationIdle`，不挂 WPF `Window.Height` 动画时钟）以三次缓出（`120–180 ms`）同步驱动高度、圆角、`SetWindowRgn`、`backdrop.Refresh()` 与工具栏定位，提供内部 `HeightEasingDisabled` 供纯溢出回归测试使用。
+  - **验收与回归入口**：新增 `src/LumaLyrics.App/OverlayEnhancementsVerification.cs`（`--verify-overlay-enhancements`）；在 `UiThemeVerification.cs` 新增聚合全部 8 项悬浮套件的 `--verify-overlay-suite`；在 `OverlayCornerVerification.cs` 将 `CheckPaperContour` 拆分为平滑收缩检查（`shrinkingTransition-*` + `smoothShrinkConverges`）与纯溢出遮罩检查（`overflowSnap-*`，保留 `35c9d95` 原始不变式）。
+- **实际验证结果**：
+  - Release 构建：`dotnet build LumaLyrics.slnx -c Release --no-restore -p:NuGetAudit=false` **0 警告、0 错误**。
+  - 全量单测：`dotnet test LumaLyrics.slnx -c Release --no-build -p:NuGetAudit=false` **1,923/1,923 通过**（Core **582/582**、Infrastructure **1,341/1,341**，0 失败、0 跳过）。
+  - 真实桌面 `--verify-overlay-suite`：退出码 `0`，无 `failure.txt`，**410/410 全部通过**（`overlayCorners.` 82/82、`glassVisuals.` 4/4、`overlayMotion.` 16/16、`overlayIsolation.` 156/156、`overlayAdjustments.` 45/45、`overlayTransport.` 77/77、`backdrop.` 4/4、`outline.` 8/8、`overlayOffset.` 8/8、`overlayHeight.` 5/5、`overlayBlankHide.` 5/5）。
+  - 真实桌面 `--verify-localization`：退出码 `0`，**143/143 全部通过**。
+  - 截图自检：已人工核查 `overlay-toolbar-offset-820.png` 与 `overlay-toolbar-offset-360.png`，宽/窄窗下展开偏移面板布局清晰、无截断无重叠；`overlay-paper-shrinkingTransition-{1,2}.png` 核查圆角对称。
+- **未验证范围**：早期两次尝试运行完整 `--verify-ui` 时分别在无关队列夹具（`AppleMusicQueueReader.cs:117` `VirtualizedItem`、`PlaybackSidebarVerification.cs:54` `NullReferenceException`）中断，因此本次未重跑完整 `--verify-ui`；尚未在真实 Apple Music 播放与壁纸切换场景下做人工听音与主观动效体验验证。
+
 ## 2026-12-22 · 桌面端 Batch 2：悬浮歌词路线一 · A（Composition 效果管线、字形对比描边与纯透明保护）
 
 - **改动范围**（零新增 NuGet 依赖，未改 `src/LumaLyrics.Android/`、`Directory.Build.props`、`packages.lock.json` 与持久化结构）：
