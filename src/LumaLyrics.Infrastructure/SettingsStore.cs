@@ -5,6 +5,8 @@ namespace LumaLyrics.Infrastructure;
 public sealed class AppSettings
 {
     public string UiTheme { get; set; } = AppThemes.Default;
+    public Dictionary<string,DesktopLyricFontProfile> DesktopMainLyricFonts {get;set;}=[];
+    public Dictionary<string,DesktopLyricFontProfile> DesktopImmersiveFonts {get;set;}=[];
     public bool ShowPlaybackQueue { get; set; } = true;
     public bool OnlineLookup { get; set; } = true;
     public bool VerboseDiagnostics { get; set; }
@@ -86,6 +88,8 @@ public sealed class SettingsStore
             string raw=File.ReadAllText(path);var settings=JsonSerializer.Deserialize<AppSettings>(raw)??new();
             if(!ArgosLanguages.IsSelection(settings.OfflineTranslationLanguage))settings.OfflineTranslationLanguage="auto";
             settings.OverlayBlankHideSeconds=OverlayBlankHidePolicy.NormalizeSeconds(settings.OverlayBlankHideSeconds);
+            settings.DesktopMainLyricFonts=DesktopLyricTypography.NormalizeProfiles(settings.DesktopMainLyricFonts);
+            settings.DesktopImmersiveFonts=DesktopLyricTypography.NormalizeProfiles(settings.DesktopImmersiveFonts);
             using var json=JsonDocument.Parse(raw);
             if(json.RootElement.ValueKind==JsonValueKind.Object && !json.RootElement.TryGetProperty(nameof(AppSettings.ShowChineseTranslation),out _) && json.RootElement.TryGetProperty(nameof(AppSettings.OverlayShowChineseTranslation),out var legacy) && legacy.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 settings.ShowChineseTranslation=legacy.GetBoolean();

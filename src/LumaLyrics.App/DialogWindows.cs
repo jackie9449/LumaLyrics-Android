@@ -298,6 +298,7 @@ public sealed class CandidateWindow : Window
 public sealed class DiagnosticsWindow : Window
 {
     internal Action<string> CopyText { get; set; } = Clipboard.SetText;
+    internal DiagnosticLogPanel? FilteredLogs { get; private set; }
 
     public DiagnosticsWindow(PlaybackCoordinator c,SettingsStore store,string? hotkeyError,bool embedded=false)
     {
@@ -321,6 +322,7 @@ public sealed class DiagnosticsWindow : Window
             var s=c.Snapshot;text.Text=UiText.F($"系统：{Environment.OSVersion}\n来源：{s?.SessionId ?? UiText.T("未发现 Apple Music")}\n会话代次：{s?.Generation} / 曲目修订：{s?.Revision}\n原始位置：{s?.PositionMs} ms\n时间轴更新：{s?.TimelineUtc:O}\n插值位置：{c.Position:F0} ms\n快照年龄：{(s is null?0:System.Diagnostics.Stopwatch.GetElapsedTime(s.MonotonicTicks).TotalMilliseconds):F0} ms\n歌词偏移（文件 / 歌曲 / 全局）：{c.Document?.FileOffsetMs} / {c.Binding?.OffsetMs} / {c.Settings.GlobalOffsetMs} ms\n质量：{c.Quality}\nSeek：{s?.CanSeek}\n快捷键：{UiText.Status(hotkeyError ?? UiText.T("已注册"))}\n数据目录：{store.Root}\n歌词状态：{UiText.Status(c.LyricsStatus)}");
             var recent = store.Logger.RecentIssues();
             issues.Text = recent.Count == 0 ? UiText.T("暂无错误或告警") : string.Join(Environment.NewLine, recent.Reverse());
+            FilteredLogs?.RefreshFiles();
             string fileName = Path.GetFileName(store.Logger.CurrentLogPath);
             logStatus.Text = store.Logger.VerboseEnabled
                 ? UiText.F($"详细日志已开启 · {fileName}")
@@ -398,6 +400,9 @@ public sealed class DiagnosticsWindow : Window
         var heading = DialogUi.AddCardHeading(issuesCard, UiText.T("最近错误与告警"));
         System.Windows.Automation.AutomationProperties.SetLabeledBy(issues, heading);
         issuesCard.Children.Add(issues);
+        var filteredCard = DialogUi.Card(p,UiText.T("日志搜索与脱敏导出"));
+        FilteredLogs = new DiagnosticLogPanel(store.Logger,value=>CopyText(value));
+        filteredCard.Children.Add(FilteredLogs);
     }
 }
 public sealed class LibraryWindow : Window

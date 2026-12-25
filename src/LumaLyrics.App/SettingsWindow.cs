@@ -40,6 +40,7 @@ public sealed class SettingsWindow : Window
         appPanel.Children.Add(Text(UiText.T("悬浮歌词拥有自己的外观，不会随这里的选择改变。"),12));
         var gallery=new System.Windows.Controls.Primitives.UniformGrid{Columns=2,Margin=new(-6,6,-6,0)};appPanel.Children.Add(gallery);
         gallery.SizeChanged+=(_,e)=>{int columns=e.NewSize.Width>=590?2:1;if(gallery.Columns!=columns)gallery.Columns=columns;};
+        var desktopFonts=new DesktopLyricFontPanel(coordinator);
         foreach(var theme in AppThemes.All)
         {
             var card=new StackPanel();card.Children.Add(new ThemePreview(theme){Height=106,IsHitTestVisible=false});
@@ -49,9 +50,10 @@ public sealed class SettingsWindow : Window
             var caption=Text(UiText.T(theme.Caption),11);caption.Margin=new(2,6,2,1);caption.TextWrapping=TextWrapping.Wrap;card.Children.Add(caption);
             var option=new RadioButton{Content=card,Tag=theme.Id,GroupName="ApplicationTheme",HorizontalAlignment=HorizontalAlignment.Stretch,Margin=new(6),Padding=new(12),IsChecked=AppThemes.Find(settings.UiTheme).Id==theme.Id};
             option.SetResourceReference(StyleProperty,"ThemeChoice");AutomationProperties.SetName(option,UiText.F($"{UiText.T(theme.Name)}应用主题"));
-            option.Checked+=(_,_)=>changeApplicationTheme(theme.Id);
+            option.Checked+=(_,_)=>{changeApplicationTheme(theme.Id);desktopFonts.SelectTheme(theme.Id);};
             themeChoices.Add(theme.Id,option);gallery.Children.Add(option);
         }
+        appPanel.Children.Add(desktopFonts);
         tabs.Items.Add(Tab(UiText.T("应用界面"),appPanel));
 
         tabs.Items.Add(Tab(UiText.T("悬浮歌词"),overlayHost));

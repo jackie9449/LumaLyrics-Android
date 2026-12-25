@@ -97,7 +97,7 @@ public partial class MainWindow : Window
     {
         var theme=AppThemes.Find(id);settings.UiTheme=theme.Id;ThemeManager.Apply(theme.Id,artworkPalette,applicationScope:Resources);
         ApplyThemeIdentity();
-        StyleLyricLines(-1,currentIndex);
+        StyleLyricLines(-1,currentIndex);SyncImmersiveLyrics();
         if(persist)coordinator.SaveSettings();
     }
     void ClipArtwork()
@@ -205,6 +205,7 @@ public partial class MainWindow : Window
         vm.Offset=UiText.F($"歌词偏移 {(coordinator.Binding?.OffsetMs ?? 0)/1000:+0.0;-0.0;0.0} 秒");
         if(!ReferenceEquals(displayed,coordinator.Document) || !ReferenceEquals(displayedTranslation,coordinator.Translation) || displayedTranslationEnabled!=settings.ShowChineseTranslation || displayedChineseScript!=ChineseScriptDisplay.Normalize(settings.ChineseScript))BuildLyrics();
         if(EmptyState.Visibility==Visibility.Visible)EmptyHint.Text=vm.LyricStatus;
+        RefreshMainTypography();
         Tick();
     }
     void BuildLyrics()
@@ -214,6 +215,7 @@ public partial class MainWindow : Window
         StopLyricScrollAnimation();
         for(int i=0;i<lyricBlocks.Count;i++)ClearLyricRowClocks(lyricBlocks[i],translationBlocks[i]);
         displayed=coordinator.Document;displayedTranslation=coordinator.Translation;displayedTranslationEnabled=settings.ShowChineseTranslation;currentIndex=-2;lyricBlocks.Clear();translationBlocks.Clear();LyricLines.Children.Clear();
+        InvalidateMainTypography();
         displayedChineseScript=ChineseScriptDisplay.Normalize(settings.ChineseScript);
         displayOriginalLines=displayed is null?[]:displayed.IsSynced?displayed.Groups.Select(g=>g.Text).ToArray():displayed.Raw.Split('\n');
         displayTranslationLines=displayed?.IsSynced==true?Enumerable.Range(0,displayed.Groups.Count).Select(i=>displayedTranslation?.TextAt(i)??"").ToArray():[];
@@ -304,7 +306,8 @@ public partial class MainWindow : Window
         bool translate=settings.ShowChineseTranslation && displayed?.Instrumental!=true && displayed?.IsSynced==true && p.HasValue;
         vm.CurrentTranslation=translate && index>=0?displayTranslationLines[index]:"";
         vm.NextTranslation=translate && index+1<displayTranslationLines.Length?displayTranslationLines[index+1]:"";
-        var desired=s?.Status==PlayState.Playing && (mainVisible||overlay.IsVisible)?33:500;
+        SyncImmersiveLyrics();
+        var desired=s?.Status==PlayState.Playing && (mainVisible||overlay.IsVisible||ImmersiveVisible)?33:500;
         if(timer.Interval.TotalMilliseconds!=desired)timer.Interval=TimeSpan.FromMilliseconds(desired);
         lastMainVisible=mainVisible;
     }
@@ -315,6 +318,7 @@ public partial class MainWindow : Window
         bool lineChange=(oldIndex>=0 && newIndex>=0) || (boundaryTransition && (oldIndex>=0 || newIndex>=0));
         bool motion=lineChange && !settings.ReduceMotion && SystemParameters.ClientAreaAnimation;
         var design=ThemeDesign.For(settings.UiTheme);
+        var typography=MainTypography;ApplyMainTypographyIfNeeded(typography);
         var textColor=((SolidColorBrush)FindResource("TextBrush")).Color;
         var mutedColor=((SolidColorBrush)FindResource("MutedBrush")).Color;
         var duration=TimeSpan.FromMilliseconds(260);
@@ -329,11 +333,11 @@ public partial class MainWindow : Window
             if(!motion)ClearLyricRowClocks(line,translated);
             if(!lineChange)
             {
-                line.FontSize=Math.Clamp(34*playbackTextScale*design.LyricScale,27,38.08);
+                line.FontSize=typography.Size is {} customSize?Math.Clamp(customSize*playbackTextScale,18,96):Math.Clamp(34*playbackTextScale*design.LyricScale,27,38.08);
                 line.LineHeight=line.FontSize*1.45;
-                line.FontWeight=design.Id=="bauhaus"?FontWeights.SemiBold:design.Weight;
+                line.FontWeight=DesktopLyricFontRendering.Weight(typography,design.Id);
                 line.Margin=paired?new Thickness(0):new Thickness(0,0,0,14*playbackTextScale);
-                translated.FontSize=19*playbackTextScale;
+                translated.FontSize=typography.Size is {} selectedSize?Math.Max(12,selectedSize*19/34*playbackTextScale):19*playbackTextScale;
                 translated.LineHeight=translated.FontSize*1.5;
                 translated.Margin=new(0,2,0,16*playbackTextScale);
                 line.Foreground=new SolidColorBrush(color);
@@ -551,7 +555,7 @@ public partial class MainWindow : Window
         ++artworkFadeVersion;ArtworkOutgoing.BeginAnimation(OpacityProperty,null);ArtworkOutgoing.Source=null;
         StopLyricScrollAnimation();
         for(int i=0;i<lyricBlocks.Count;i++)ClearLyricRowClocks(lyricBlocks[i],translationBlocks[i]);
-        playbackBridge.HandoffCompleted-=playbackSidebar.RequestRefresh;playbackSidebar.Dispose();musicLibrary?.Dispose();appearanceWindow?.Close();CloseEmbeddedPage();settingsWindow?.Close();overlay.Close();await coordinator.DisposeAsync();Close();System.Windows.Application.Current.Shutdown();
+        playbackBridge.HandoffCompleted-=playbackSidebar.RequestRefresh;playbackSidebar.Dispose();musicLibrary?.Dispose();appearanceWindow?.Close();CloseEmbeddedPage();settingsWindow?.Close();immersiveWindow?.Close();overlay.Close();await coordinator.DisposeAsync();Close();System.Windows.Application.Current.Shutdown();
     }
     async Task CaptureAsync(string directory)
     {

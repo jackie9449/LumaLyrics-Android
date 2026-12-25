@@ -3,6 +3,16 @@
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
 
+
+## 2026-12-25 · 桌面端 Batch 8：独立沉浸歌词窗、主题独立字体、日志搜索与逐行脱敏
+
+- **独立沉浸歌词**：MainWindowImmersiveLyrics / ImmersiveLyricsWindow 使用既有 PlaybackCoordinator 时间轴和显示用简繁/译文数组，不另查词、不改变绑定偏移。无边框最大化独立窗口，滚动居中当前行，保留静态词可读性、纯音乐空白、翻译开关联动；滚轮人工浏览后可回当前行，播放控制、空格、Esc 和 A−/A+，退出不关闭主窗/悬浮歌词。切行仅刷新旧/新行强调，窗口关闭释放引用；边缘渐隐保留主题色。
+- **字体**：新增 DesktopLyricFontProfile / DesktopLyricTypography 并与 Android ImmersiveFontProfiles 及 OverlayAppearance 分离；主窗/沉浸分别按六主题存储语言字体、字重、字号（18–96，缺省维持主窗原规则或沉浸 48）。设置→应用界面提供指定主题/界面、所选语言真实字体预览、重置和复制独立快照。复制其他主窗/沉浸/悬浮主题保留当时字体和语言映射，不联动来源；统一使用 LyricFontRenderer 与既有字形回退，手动配置同值效果一致。只读旧默认设置不迁移或复写浮窗配置；版本、Android 源码、依赖未改。
+- **诊断**：DiagnosticLogPanel 接入 AppLog.ReadFilteredLines，选择当前/历史日志、最低级别、关键词；限末尾 256 KiB/最近 250 条匹配，提示截断。AppLog.BuildRedactedLogExport 逐行处理原有秘密、URL、个人路径及中英文隐私字段，无法确认格式的旧记录遮蔽；预览、复制、保存使用同一快照，关键词变更时旧快照不可导出。对外分享前仍需用户检查，不保证识别所有私人信息。
+- **验证**：Release 0 警告 0 错误；全量单测 **1946/1946**（Core 582、Infrastructure 1364，新增 5）；Android Debug x64 共享兼容编译 0 警告 0 错误，未安装。真实 WPF 隔离验证 **1557/1557** 布尔检查：batch8 29、diagnostics 102、language-fonts 208、responsive-layout 427、translations 145、localization 143、batch7 17、theme-collection 43、local-space 19、overlay-suite 424（含 GPU 折射）。第一轮发现复制下拉框显示内部 record、主题旧夹具没有真实暂停时间轴、隐藏窗口快捷键边界；改正后重新验证受影响套件全过。实际截图核对六主题沉浸窗口、字体设置、诊断结果。分发隐私 2 合法夹具＋80 私有文件用例全过。
+- **未验证**：实际 Apple Music 用户播放、长时大库、混合显示器及真实受保护视频仍需目标环境体验；未安装 Android/未打包 Windows/未推送。下一步 Batch 9：多显示器悬浮、多播放器能力分层、队列共享快照、大库筛选索引缓存。
+
+
 ## 2026-12-25 · 桌面端 Batch 7：当前专辑预缓存、统一后台进度、精细筛选与单曲冷却
 
 - **实施范围**：接续本地 Batch 6 8f640b0，保持版本 1.4.0，无新增依赖、数据库架构迁移、Android 源码变更或 Apple Music API 完整模式。PlaybackAlbumPrecache 以本机原生确认清单和保留版本标识的唯一专辑匹配确定成员，验证来源/当前录音/成员后复用 PrepareWorkspaceAsync（原词及已有来源译文，不导出 agent 任务）；保留手动、可靠绑定及已有译文、沿用 lease/限流/前台礼让和锁，不明身份不启动。暂未加入本机资料库的流式专辑不作猜测。

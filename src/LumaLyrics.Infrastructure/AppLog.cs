@@ -253,6 +253,28 @@ public sealed class AppLog
         return SingleLine(result, MessageBytes);
     }
 
+    // Export from a read snapshot, not the live file. Unknown legacy records are withheld rather
+    // than treating arbitrary file contents as diagnostic data. Every line is independently
+    // sanitized so one secret cannot cause the following safe entries to disappear.
+    static readonly Regex ExportLogPrefix = new(
+        @"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2}) \[(?:DEBUG|INFO|WARN|ERROR)\] \[[^\]\r\n]{0,96}\] \[T\d+\] ",
+        RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+    static readonly Regex ExportPrivateDetail = new(
+        """\b(?:track(?:title|name)?|artist|album|song(?:title|name)?|query|fingerprint|username|user[-_]?id|session[-_]?id|account|phone|email|address|filename|file[-_]?path|path|ocr|raw|lyrics|access[-_]?token|refresh[-_]?token)["']?\s*[:=]|\b[A-Za-z]:[\\/]|\\\\[^\\\s]+\\|/(?:home|Users|data|storage|mnt|sdcard|var|tmp|private|root|Volumes|etc)/|<(?:DataDir|UserProfile|Temp)>[\\/]|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|(?:歌名|歌曲名称|歌曲名|歌手|艺人|專輯|专辑|歌词|歌詞|路径|路徑|用户名|使用者名稱|手机号|電話|电子邮件|電子郵件|账号|帳號|帐号|密码|密碼|令牌)\s*[:=：]""",
+        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+
+    public string RedactLogLineForExport(string? line)
+    {
+        if (string.IsNullOrEmpty(line) || !ExportLogPrefix.IsMatch(line)) return "[redacted]";
+        string safe = Sanitize(line);
+        var detail = ExportPrivateDetail.Match(safe);
+        if (detail.Success) safe = safe[..detail.Index] + "[redacted]";
+        return safe;
+    }
+
+    public string BuildRedactedLogExport(IEnumerable<string> lines) =>
+        string.Join(Environment.NewLine, lines.Select(RedactLogLineForExport));
+
     public string BuildSanitizedSummary(string appVersion, int policyVersion,
         IReadOnlyDictionary<string, string?> statusFields, int maxIssues = 20)
     {

@@ -590,6 +590,7 @@ public sealed partial class PlaybackCoordinator : IAsyncDisposable
         LyricsStatus="查词响应缓存已清理，个人歌词与封面已保留";Updated?.Invoke();
     }
     public void SaveSettings() => store.Save(Settings);
+    internal void SaveDesktopLyricTypography(){SaveSettings();Updated?.Invoke();}
     public void SetVerboseDiagnostics(bool enabled)
     {
         Settings.VerboseDiagnostics = enabled;

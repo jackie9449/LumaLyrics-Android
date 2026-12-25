@@ -6,6 +6,16 @@ public sealed class AppLogDiagnosticsTests : IDisposable
     static readonly DateTimeOffset Start = new(2032, 4, 5, 6, 7, 8, TimeSpan.Zero);
 
     [Fact]
+    public void FilteredExportAlsoRedactsChineseMetadata()
+    {
+        var log=CreateLog();log.Info("Synthetic","歌名：OWN PRIVATE SONG");log.Warn("Synthetic","Own safe remainder");
+        var result=log.ReadFilteredLines();
+        var exported=log.BuildRedactedLogExport(result.Lines);
+        Assert.DoesNotContain("OWN PRIVATE SONG",exported);
+        Assert.Contains("Own safe remainder",exported);
+    }
+
+    [Fact]
     public void ListFilesPutsActiveLogFirstThenSortsByWriteTimeAndName()
     {
         var log = CreateLog();
@@ -139,6 +149,41 @@ public sealed class AppLogDiagnosticsTests : IDisposable
         Assert.Contains("(unavailable)", log.BuildDiagnosticBundle("Example summary"));
         Seed(log, Path.GetFileName(log.CurrentLogPath), "", 0);
         Assert.Contains("(empty)", log.BuildDiagnosticBundle("Example summary"));
+    }
+
+    [Fact]
+    public void FilteredExportRedactsEveryLineWithoutLosingFollowingSafeEntries()
+    {
+        var log=CreateLog();
+        Directory.CreateDirectory(log.LogDirectory);
+        string prefix="2032-04-05T06:07:08.0000000+00:00 [WARN] [Synthetic] [T1] ";
+        File.WriteAllLines(log.CurrentLogPath,
+        [
+            prefix+"match DataDir="+root.FullName,
+            prefix+"match username=private-user@example.invalid",
+            prefix+"match unknown drive X:\\private folder\\secret.lrc",
+            prefix+"match raw token=private-credential",
+            prefix+"match nested path "+Path.Combine(root.FullName,"private title.txt"),
+            prefix+"match track=private metadata",
+            "malformed match private fragment",
+            prefix+"match remaining safe line",
+            prefix+"not selected"
+        ]);
+        var result=log.ReadFilteredLines(minLevel:AppLogLevel.Warn,keyword:"match");
+        Assert.Equal(7,result.TotalMatched); // malformed record has no valid level
+        string export=log.BuildRedactedLogExport(result.Lines);
+        Assert.Equal(7,export.Split(Environment.NewLine).Length);
+        Assert.Contains("<DataDir>",export);
+        Assert.Contains("[redacted]",export);
+        Assert.Contains("remaining safe line",export);
+        Assert.DoesNotContain(root.FullName,export,StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("private-",export);
+        Assert.DoesNotContain("private folder",export);
+        Assert.DoesNotContain("private title",export);
+        Assert.DoesNotContain("private metadata",export);
+        Assert.DoesNotContain("not selected",export);
+        Assert.Equal("[redacted]",log.RedactLogLineForExport("malformed match private fragment"));
+        Assert.Empty(log.BuildRedactedLogExport([]));
     }
 
     AppLog CreateLog() => new(root.FullName, clock: () => Start);
