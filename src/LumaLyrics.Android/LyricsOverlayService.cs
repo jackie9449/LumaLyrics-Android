@@ -81,6 +81,12 @@ public sealed class LyricsOverlayService : Service
     private int backgroundBlurPx, appliedRoundedBlurPx = -1;
     private readonly CancellationTokenSource lifetime = new();
     private bool attached, foreground, dragging, destroying;
+    private bool screenInteractive = true, mediaConsumerHeld;
+    private PowerManager? power;
+    private ScreenStateReceiver? screenReceiver;
+    private bool screenReceiverRegistered;
+    private Track? sleepingNotificationTrack;
+    private PlayState sleepingNotificationState;
     private ValueAnimator? positionAnimator;
     private bool? nightModeOverride;
     private float startX, startY;
@@ -120,7 +126,19 @@ public sealed class LyricsOverlayService : Service
         drawFrame = new Java.Lang.Runnable(DrawFrame);
         notificationPoll = new Java.Lang.Runnable(PollNotificationLine);
         runtime = AndroidAppRuntime.Get(this);
-        runtime.AcquireMediaConsumer();
+        power = GetSystemService(PowerService) as PowerManager;
+        screenInteractive = power?.IsInteractive ?? true;
+        runtime.RecordOverlayScreenState(screenInteractive);
+        screenReceiver = new ScreenStateReceiver(this);
+        using (var filter = new IntentFilter())
+        {
+            filter.AddAction(Intent.ActionScreenOn);
+            filter.AddAction(Intent.ActionScreenOff);
+            if (OperatingSystem.IsAndroidVersionAtLeast(33))
+                RegisterReceiver(screenReceiver, filter, ReceiverFlags.NotExported);
+            else RegisterReceiver(screenReceiver, filter);
+            screenReceiverRegistered = true;
+        }
         touchSlop = ViewConfiguration.Get(this)!.ScaledTouchSlop;
         menuTimeout = new Java.Lang.Runnable(CloseMenu);
         menuPlacement = new Java.Lang.Runnable(PlaceMenu);
@@ -330,6 +348,45 @@ public sealed class LyricsOverlayService : Service
         if (!destroying && Idle) StopSelf();
     }
 
+    // The service owns a media polling consumer only while a lit surface or
+    // its live notification is relevant. Session callbacks remain registered
+    // during screen-off/idle so history and controls are never lost.
+    private void SyncMediaConsumer()
+    {
+        bool wanted = !destroying && screenInteractive && runtime.OverlayRunning;
+        if (wanted == mediaConsumerHeld) return;
+        mediaConsumerHeld = wanted;
+        if (wanted) runtime.AcquireMediaConsumer();
+        else runtime.ReleaseMediaConsumer();
+    }
+
+    private void ScreenStateChanged()
+    {
+        if (destroying) return;
+        bool interactive = power?.IsInteractive ?? true;
+        if (interactive == screenInteractive) return;
+        screenInteractive = interactive;
+        runtime.RecordOverlayScreenState(interactive);
+        SyncMediaConsumer();
+        if (!interactive)
+        {
+            sleepingNotificationTrack = runtime.CurrentTrack;
+            sleepingNotificationState = runtime.Media.Latest?.Status ?? PlayState.Closed;
+            StopDrawing();
+            return;
+        }
+        // This includes lighting the lock screen. Resample and repaint now,
+        // not at the next watchdog tick. Existing notification actions survive.
+        permissionDirty = viewportDirty = true;
+        if (runtime.OverlayRunning) runtime.RefreshMediaAfterScreenWake();
+        else if (foreground) UpdateNotification();
+    }
+
+    private sealed class ScreenStateReceiver(LyricsOverlayService owner) : BroadcastReceiver
+    {
+        public override void OnReceive(Context? context, Intent? intent) => owner.ScreenStateChanged();
+    }
+
     private void StopDrawing()
     {
         handler.RemoveCallbacks(drawFrame);
@@ -535,8 +592,26 @@ public sealed class LyricsOverlayService : Service
 
     private void Refresh()
     {
-        if (!runtime.OverlayRunning) { StopDrawing(); return; }
-        handler.RemoveCallbacksAndMessages(null);
+        if (destroying) return;
+        SyncMediaConsumer();
+        handler.RemoveCallbacks(drawFrame);
+        handler.RemoveCallbacks(notificationPoll);
+        if (!runtime.OverlayRunning) { if (attached || menuView is not null) StopDrawing(); return; }
+        if (!screenInteractive)
+        {
+            // Do not rebuild the invisible card or refresh lyrics repeatedly
+            // in a non-interactive screen state. Track/play changes still update
+            // notification controls; background progress has its own event.
+            var track = runtime.CurrentTrack;
+            var state = runtime.Media.Latest?.Status ?? PlayState.Closed;
+            if (track != sleepingNotificationTrack || state != sleepingNotificationState)
+            {
+                sleepingNotificationTrack = track;
+                sleepingNotificationState = state;
+                UpdateNotification();
+            }
+            return;
+        }
         var previousIssue = runtime.OverlayIssue;
         RenderFrame(updateLyricNotification: false);
         if (menuView is not null) RefreshMenu(runtime.Frame().PlayState);
@@ -549,13 +624,16 @@ public sealed class LyricsOverlayService : Service
     private void ScheduleNotificationPoll(long delayMs)
     {
         handler.RemoveCallbacks(notificationPoll);
-        handler.PostDelayed(notificationPoll, delayMs);
+        if (screenInteractive && !destroying && runtime.OverlayRunning)
+            handler.PostDelayed(notificationPoll, delayMs);
     }
 
     private void PollNotificationLine()
     {
-        if (destroying || !runtime.OverlayRunning) { Detach(); return; }
-        bool waitingForPermission = !cachedOverlayPermitted || runtime.OverlayIssue == "需要悬浮窗权限";
+        if (destroying || !runtime.OverlayRunning || !screenInteractive) return;
+        runtime.RecordNotificationPollAttempt();
+        bool waitingForPermission = runtime.Settings.OverlayVisible && !runtime.ImmersiveActive &&
+            (!cachedOverlayPermitted || runtime.OverlayIssue == "需要悬浮窗权限");
         if (waitingForPermission)
         {
             long now = System.Environment.TickCount64;
@@ -573,7 +651,8 @@ public sealed class LyricsOverlayService : Service
             ScheduleNotificationPoll(500);
         }
         var frame = runtime.Frame();
-        if (frame.PlayState != PlayState.Playing || frame.Instrumental || frame.CurrentTrack is null) return;
+        if (!AndroidMediaPowerPolicy.NeedsNotificationLyrics(screenInteractive, runtime.OverlayRunning,
+            frame.PlayState == PlayState.Playing, frame.Instrumental, frame.CurrentTrack is not null)) return;
         MaybeUpdateLyricNotification(frame.PrimaryLine);
         if (!waitingForPermission) ScheduleNotificationPoll(250);
     }
@@ -587,13 +666,44 @@ public sealed class LyricsOverlayService : Service
 
     private void RenderFrame(bool updateLyricNotification)
     {
-        if (destroying || !runtime.OverlayRunning) { Detach(); return; }
+        if (destroying || !runtime.OverlayRunning || !screenInteractive) return;
         var frame = runtime.Frame();
         bool playing = frame.PlayState == PlayState.Playing;
         string primary = frame.PrimaryLine;
         if (updateLyricNotification && playing) MaybeUpdateLyricNotification(primary);
 
         var settings = runtime.Settings;
+        // Hidden/immersive/instrumental states do not need a window permission
+        // or viewport check. Their notification remains a separate consumer.
+        if (lastTrack != frame.CurrentTrack || frame.Instrumental)
+        {
+            lastTrack = frame.CurrentTrack;
+            blankSinceTick = null;
+            lastPrimary = lastTranslation = lastNext = "";
+        }
+        if (!AndroidMediaPowerPolicy.NeedsOverlayWindow(screenInteractive, runtime.OverlayRunning,
+            settings.OverlayVisible, runtime.ImmersiveActive, frame.Instrumental, frame.CurrentTrack is not null))
+        {
+            if (attached || menuView is not null) Detach();
+            if (!settings.OverlayVisible || runtime.ImmersiveActive || frame.Instrumental)
+            {
+                runtime.OverlayIssue = null;
+                permissionDirty = true;
+            }
+            else if (permissionDirty)
+            {
+                // A visible overlay with no current track still reports the
+                // permission result once; it does not run a continuous poll.
+                cachedOverlayPermitted = global::Android.Provider.Settings.CanDrawOverlays(this);
+                lastPermissionCheckedAt = System.Environment.TickCount64;
+                permissionDirty = false;
+                runtime.OverlayIssue = cachedOverlayPermitted ? null : "需要悬浮窗权限";
+            }
+            if (AndroidMediaPowerPolicy.NeedsNotificationLyrics(screenInteractive, runtime.OverlayRunning,
+                playing, frame.Instrumental, frame.CurrentTrack is not null)) ScheduleNotificationPoll(250);
+            return;
+        }
+        runtime.RecordOverlayRenderAttempt();
         long permissionNow = System.Environment.TickCount64;
         if (permissionDirty || permissionNow - lastPermissionCheckedAt >= (cachedOverlayPermitted ? 1000 : 250))
         {
@@ -610,19 +720,6 @@ public sealed class LyricsOverlayService : Service
             return;
         }
         runtime.OverlayIssue = null;
-
-        if (lastTrack != frame.CurrentTrack || frame.Instrumental)
-        {
-            lastTrack = frame.CurrentTrack;
-            blankSinceTick = null;
-            lastPrimary = lastTranslation = lastNext = "";
-        }
-        if (!settings.OverlayVisible || runtime.ImmersiveActive || frame.Instrumental || frame.CurrentTrack is null)
-        {
-            Detach();
-            if (playing && frame.CurrentTrack is not null && !frame.Instrumental) ScheduleNotificationPoll(250);
-            return;
-        }
 
         string translation = frame.TranslationLine, next = frame.NextLine;
         // The next-line preview does not end a blank interval on the current timeline.
@@ -1517,7 +1614,15 @@ public sealed class LyricsOverlayService : Service
         lifetime.Cancel();
         lifetime.Dispose();
         runtime.Changed -= Refresh;
-        runtime.ReleaseMediaConsumer();
+        if (screenReceiverRegistered && screenReceiver is { } receiver)
+        {
+            screenReceiverRegistered = false;
+            try { UnregisterReceiver(receiver); }
+            catch (Java.Lang.IllegalArgumentException) { }
+            receiver.Dispose();
+        }
+        screenReceiver = null;
+        if (mediaConsumerHeld) { mediaConsumerHeld = false; runtime.ReleaseMediaConsumer(); }
         runtime.Batch.Changed -= OnBackgroundTaskChanged;
         runtime.AlbumApply.Changed -= OnBackgroundTaskChanged;
         if (!explicitStop)

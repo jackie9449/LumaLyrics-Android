@@ -203,6 +203,26 @@ public sealed partial class AndroidAppRuntime
     public AndroidMediaSessionSource Media { get; }
     private readonly object mediaConsumerGate = new();
     private int mediaConsumers;
+    private long screenSuspends, screenResumes, overlayRenderAttempts, notificationPollAttempts, inactivePositionUpdates;
+    private volatile bool overlayScreenInteractive = true;
+
+    internal void RecordOverlayScreenState(bool interactive)
+    {
+        if (overlayScreenInteractive == interactive) return;
+        overlayScreenInteractive = interactive;
+        if (interactive) Interlocked.Increment(ref screenResumes);
+        else Interlocked.Increment(ref screenSuspends);
+    }
+    internal void RecordOverlayRenderAttempt() => Interlocked.Increment(ref overlayRenderAttempts);
+    internal void RecordNotificationPollAttempt() => Interlocked.Increment(ref notificationPollAttempts);
+
+    internal void RefreshMediaAfterScreenWake()
+    {
+        // Re-anchor using the actual native timestamp after a suspend. Do not
+        // synthesize fresh position evidence for a stale player snapshot.
+        clock.Invalidate();
+        Media.Refresh(requestRebindIfNeeded: false, forcePublish: true);
+    }
 
     public void AcquireMediaConsumer()
     {
@@ -611,6 +631,10 @@ public sealed partial class AndroidAppRuntime
             ["Media"] = $"Preferred={settings.PreferredPackage} Active={Media.PackageName ?? "none"} " +
                 $"Sessions={string.Join(",", Media.ActiveSessionPackages)} PlayState={snapshot?.Status ?? PlayState.Closed} " +
                 $"PositionQuality={snapshot?.Quality ?? PositionQuality.Unavailable} LastRefreshIssue={Media.LastRefreshIssue ?? "none"}",
+            ["PerformanceMedia"] = Media.PerformanceSummary,
+            ["PerformanceOverlay"] = $"Interactive={overlayScreenInteractive} ScreenSuspends={Interlocked.Read(ref screenSuspends)} " +
+                $"ScreenResumes={Interlocked.Read(ref screenResumes)} RenderAttempts={Interlocked.Read(ref overlayRenderAttempts)} " +
+                $"NotificationPollAttempts={Interlocked.Read(ref notificationPollAttempts)} InactivePositionUpdates={Interlocked.Read(ref inactivePositionUpdates)}",
             ["Track"] = $"{(snapshot?.Track is { } track ? $"publicTitle={Log.SanitizePublicMetadata(track.Title)}; publicArtist={Log.SanitizePublicMetadata(track.Artist)}; publicAlbum={Log.SanitizePublicMetadata(track.Album)}" : "none")} " +
                 $"MatchSource={MatchSource ?? "none"} Manual={CurrentTrackIsManual} SongOffsetMs={SongOffsetMs} GlobalOffsetMs={settings.GlobalOffsetMs}",
             ["Overlay"] = $"Running={OverlayRunning} Visible={settings.OverlayVisible} Locked={settings.OverlayLocked} " +
@@ -766,7 +790,8 @@ public sealed partial class AndroidAppRuntime
 
     private void OnMediaChanged(PlaybackSnapshot? snapshot)
     {
-        bool newRecording = (media?.Generation, media?.Revision) != (snapshot?.Generation, snapshot?.Revision);
+        var previous = media;
+        bool newRecording = (previous?.Generation, previous?.Revision) != (snapshot?.Generation, snapshot?.Revision);
         media = snapshot;
         clock.Update(snapshot);
         if (snapshot is null || snapshot.Quality == PositionQuality.Unavailable) clock.Invalidate();
@@ -775,7 +800,16 @@ public sealed partial class AndroidAppRuntime
             if (snapshot is not null) history.Add(snapshot.Track);
             BeginLookup();
         }
-        Notify();
+        // Keep the authoritative clock and media actions current while idle,
+        // but do not wake inactive UI/service subscribers on a position-only
+        // callback. Structural changes still reach notification controls/history.
+        bool structural = newRecording || previous?.Status != snapshot?.Status ||
+            previous?.Rate != snapshot?.Rate || previous?.Quality != snapshot?.Quality ||
+            previous?.CanPlay != snapshot?.CanPlay || previous?.CanPause != snapshot?.CanPause ||
+            previous?.CanNext != snapshot?.CanNext || previous?.CanPrevious != snapshot?.CanPrevious ||
+            previous?.CanSeek != snapshot?.CanSeek;
+        if (Volatile.Read(ref mediaConsumers) > 0 || structural) Notify();
+        else Interlocked.Increment(ref inactivePositionUpdates);
     }
 
     private void BeginLookup(bool keepDisplay = false)
