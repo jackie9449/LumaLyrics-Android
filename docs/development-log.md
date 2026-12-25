@@ -14,6 +14,10 @@
 - **边界**：未运行要求用户真实鼠标/全局快捷键输入的 seek-input/shortcut-input，采用 seek-sliders 及原生注册/路由测试；未运行真实用户会话 live-clock、真实 Apple/非 Apple 播放长测、双屏热插拔/混合 DPI、真实 DRM/混合 GPU 与真实大型个人库长测，未改变真实个人资料或安装现有 Windows/Android。下一步在此提交基础上生成本地便携和安装包并单独记录版本/hash/启动验收；没有推送或发布。
 
 
+- **本地打包结果（源码产物 `cd91d60`）**：使用项目 SDK 的自包含 win-x64 发布与本机 Inno Setup 6.7.3 编译。安装程序、中文启动器和 LumaLyrics.dll 文件版本均为1.5.0.0，主程序集 ProductVersion 对应源码提交 `cd91d60f7730ae4b2fd641032e2e64e1c3a88519`。便携 ZIP 901/901 文件与原目录逐一字节/哈希相符，两份 SHA-256 sidecar 相符，打包后及便携启动验收后分发隐私检查通过。实际从 `浮光歌词.exe` 启动随包 Microsoft host，隔离播放器管理15/15、玻璃与浮窗424/424，合计439/439；过程与退出均确认。本机已有 Windows 安装与开始菜单入口，按 test-installer.ps1 保护边界不覆盖现有安装，未执行安装/卸载测试、未发布或推送。结果保存在 artifacts/LumaLyrics-1.5.0-verification.json。
+- **产物**：LumaLyrics-1.5.0-portable-win-x64.zip（131,366,097 字节，SHA-256 cf6d2ee12511d758c029f03fbc6b0825a5221f74a2785e0474c913c3cf20eeab）；LumaLyrics-1.5.0-setup-win-x64.exe（98,637,584 字节，SHA-256 773514990c0800e9d2626d2cf37a21d900221758a84b86d4909e5162fd2f6583）。
+
+
 ## 2026-12-25 · 桌面端 Batch 9：多显示器、播放器管理、共享队列与大库筛选
 
 - **多显示器**：OverlayMonitorLayout / OverlayWindow.Monitors / OverlayMonitorPanel 复用单一悬浮窗，按 Windows 逻辑显示器 ID 保存工作区相对位置，迁移旧绝对坐标；常规设置立即移动或恢复当前目标默认位置。首选屏断开时临时回退且保留首选及旧位置，重连/布局调整按物理边界与最终 DPI 更新重新定位；保持显隐、锁定、点击穿透、原独立外观与 GPU 折射方案。关闭窗口释放操作与事件。
