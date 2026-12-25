@@ -191,7 +191,9 @@ public sealed partial class AndroidAppRuntime
     private sealed record ImmersiveLinesCache(LyricsDocument? Document, ChineseTranslation? Translation,
         string? Raw, bool ShowTranslation, string Script, IReadOnlyList<ImmersiveLyricLine> Lines, string FirstSample);
     private ImmersiveLinesCache? immersiveLines;
-    private int foregroundLookup;
+    private readonly ForegroundActivityGate foregroundLookup = new();
+    private CancellationTokenSource? translationRequest;
+    private IReadOnlyList<TranslationCandidate>? lastLookupTranslations;
 
     public string DataRoot { get; }
     public AppLog Log { get; }
@@ -307,12 +309,12 @@ public sealed partial class AndroidAppRuntime
             sharedLookup, Log);
         Media = new(context, Log, () => Settings.PreferredPackage);
         albumApplier = new(DataRoot,provider,sharedLookup);
-        Batch = new(context, databasePath, provider, history, Log, () => Volatile.Read(ref foregroundLookup) != 0,
+        Batch = new(context, databasePath, provider, history, Log, foregroundLookup,
             translationLookup, anchoredAlbum, albumApplier, () => Settings.BatchWifiOnly, () => Settings.BatchPrefetchTranslations, () => Media.Latest?.Track,
             EnsureOverridesFlushedAsync, () => !HasPendingOverrideProtection);
         AlbumApply = new(albumApplier, new AppleAlbumCatalog(log:Log), history,
-            () => Volatile.Read(ref foregroundLookup) != 0, () => Settings.BatchWifiOnly, Batch.IsOnWifi, main, Log,
-            DataRoot, EnsureOverridesFlushedAsync, () => HasPendingOverrideProtection);
+            foregroundLookup, () => Settings.BatchWifiOnly, Batch.IsOnWifi, main, Log,
+            DataRoot, EnsureOverridesFlushedAsync, () => HasPendingOverrideProtection, Batch.NetworkMonitor.WatchAsync);
         AlbumApply.TrackUpdated += (track, originalChanged) =>
         {
             if (IsCurrentTrack(track)) BeginLookup(keepDisplay: !originalChanged);
@@ -330,7 +332,8 @@ public sealed partial class AndroidAppRuntime
         };
         Batch.TranslationCached += track =>
         {
-            if (IsCurrentTrack(track) && Settings.ShowChineseTranslation) BeginLookup(keepDisplay: true);
+            if (IsCurrentTrack(track) && Settings.ShowChineseTranslation && request is null && translationRequest is null)
+                BeginTranslationLookup(track, lastLookupTranslations);
         };
         Media.Changed += OnMediaChanged;
         Media.DiagnosticsChanged += Notify;
@@ -504,9 +507,13 @@ public sealed partial class AndroidAppRuntime
             Log.VerboseEnabled = Settings.VerboseDiagnostics;
             Log.Info("Diagnostics", $"Verbose diagnostics {(Settings.VerboseDiagnostics ? "enabled" : "disabled")}.");
         }
+        if (old.BatchWifiOnly != Settings.BatchWifiOnly) Batch.NetworkMonitor.SignalPolicyChanged();
         if (old.PreferredPackage != Settings.PreferredPackage) Media.Refresh();
-        if (old.ShowChineseTranslation != Settings.ShowChineseTranslation && media is not null)
-            BeginLookup(keepDisplay: true);
+        if (old.ShowChineseTranslation != Settings.ShowChineseTranslation && media is { } shown)
+        {
+            if (!Settings.ShowChineseTranslation) translationRequest?.Cancel();
+            else if (request is null) BeginTranslationLookup(shown.Track, lastLookupTranslations);
+        }
         Notify();
     }
 
@@ -718,13 +725,13 @@ public sealed partial class AndroidAppRuntime
     internal async Task<AndroidManualTranslationSearch> SearchManualTranslationAsync(Track track, Track query,
         CommunityTranslationSource? source, CancellationToken token)
     {
-        Interlocked.Increment(ref foregroundLookup);
+        foregroundLookup.Enter();
         try
         {
             return await Task.Run(() => translationLookup.SearchManualAsync(track, query, source, token), token)
                 .ConfigureAwait(false);
         }
-        finally { Interlocked.Decrement(ref foregroundLookup); }
+        finally { foregroundLookup.Exit(); }
     }
 
     internal async Task ApplyManualPairedTranslationAsync(AndroidManualTranslationSearch search,
@@ -834,6 +841,9 @@ public sealed partial class AndroidAppRuntime
         var id = version.Next();
         request?.Cancel();
         request = null;
+        translationRequest?.Cancel();
+        translationRequest = null;
+        lastLookupTranslations = null;
         if (!keepDisplay)
         {
             binding = null;
@@ -845,7 +855,6 @@ public sealed partial class AndroidAppRuntime
         if (media is not { Track: var track }) return;
         var cancellation = new CancellationTokenSource();
         request = cancellation;
-        bool showTranslation = Settings.ShowChineseTranslation;
         _ = Task.Run(async () =>
         {
             var token = cancellation.Token;
@@ -858,7 +867,7 @@ public sealed partial class AndroidAppRuntime
                 string cacheState = current is null ? "miss" : current.StaticFallback ? "static fallback" : "hit";
                 Log.Debug("AndroidLyrics", $"Cached binding: {cacheState}.");
                 PublishBinding(current, current is null ? "正在查找歌词…" : "");
-                Interlocked.Increment(ref foregroundLookup);
+                foregroundLookup.Enter();
                 try
                 {
                     if (await EnsureOverridesFlushedAsync(token))
@@ -874,14 +883,14 @@ public sealed partial class AndroidAppRuntime
                     }
                     else Log.Warn("AndroidAlbum", "Skipped original preference during playback: pending overrides.");
                 }
-                finally { Interlocked.Decrement(ref foregroundLookup); }
+                finally { foregroundLookup.Exit(); }
                 if (current is null || current.StaticFallback)
                 {
                     var previous = current;
                     IReadOnlyList<LyricsCandidate> candidates;
-                    Interlocked.Increment(ref foregroundLookup);
+                    foregroundLookup.Enter();
                     try { candidates = await provider.LookupAsync(track, token); }
-                    finally { Interlocked.Decrement(ref foregroundLookup); }
+                    finally { foregroundLookup.Exit(); }
                     token.ThrowIfCancellationRequested();
                     if (candidates is LyricsLookupResult { TranslationCandidates: { Count: > 0 } translationsFound })
                         lookupTranslations = translationsFound;
@@ -892,9 +901,9 @@ public sealed partial class AndroidAppRuntime
                         : lyrics.SaveStaticFallback(track, candidates, preferredProvider: provider.PreferredProvider) ?? lyrics.FindReadOnly(track);
                     if (current is null)
                     {
-                        Interlocked.Increment(ref foregroundLookup);
+                        foregroundLookup.Enter();
                         try { current = await anchoredAlbum.TrySaveOriginalAsync(lyrics, track, token) ?? lyrics.FindReadOnly(track); }
-                        finally { Interlocked.Decrement(ref foregroundLookup); }
+                        finally { foregroundLookup.Exit(); }
                     }
                     string source = choice?.Candidate.SourceLabel ?? current?.DisplaySource ?? "none";
                     Log.Debug("AndroidLyrics", $"Lookup completed: candidates={candidates.Count}, source={Log.Sanitize(source)}.");
@@ -905,53 +914,14 @@ public sealed partial class AndroidAppRuntime
                     });
                 }
 
-                if (showTranslation && current is { Plain: false, Instrumental: false })
+                main.Post(() =>
                 {
-                    var original = new LrcParser().Parse(current.Raw);
-                    if (!original.IsSynced) return;
-                    using var translations = new TranslationRepository(DataRoot);
-                    var active = translations.FindActive(track, original);
-                    Interlocked.Increment(ref foregroundLookup);
-                    try
+                    if (version.IsCurrent(id))
                     {
-                        if (await EnsureOverridesFlushedAsync(token))
-                        {
-                            var applied = await albumApplier.TryApplyTranslationPreferenceOnPlaybackAsync(track, showTranslation, token,
-                                () => version.IsCurrent(id) && !HasPendingOverrideProtection);
-                            token.ThrowIfCancellationRequested();
-                            if (applied.Updated) active = translations.FindActive(track, original);
-                        }
-                        else Log.Warn("AndroidAlbum", "Skipped translation preference during playback: pending overrides.");
+                        lastLookupTranslations = lookupTranslations;
+                        BeginTranslationLookup(track, lookupTranslations);
                     }
-                    finally { Interlocked.Decrement(ref foregroundLookup); }
-                    if (active is null || (!active.Record.Manual && OfflineTranslationWorkflow.IsMachine(active.Record.Translation)))
-                    {
-                        if (active is not null)
-                        {
-                            var cached = active.Record.Translation;
-                            Publish(() => translation = cached);
-                        }
-                        AndroidTranslationPreparation result;
-                        Interlocked.Increment(ref foregroundLookup);
-                        try { result = await translationLookup.PrepareAsync(lyrics, translations, track, token, lookupTranslations); }
-                        finally { Interlocked.Decrement(ref foregroundLookup); }
-                        token.ThrowIfCancellationRequested();
-                        string message = $"Community translation: {result.Lookup.State}. {result.Lookup.Message}";
-                        if (result.Lookup.State == TranslationLookupState.TransientError) Log.Warn("AndroidLyrics", message);
-                        else Log.Debug("AndroidLyrics", message);
-
-                        var fresh = lyrics.FindReadOnly(track);
-                        if (fresh?.Id != current.Id || fresh.Raw != current.Raw)
-                        {
-                            current = fresh;
-                            PublishBinding(current, "");
-                            if (current is not { Plain: false, Instrumental: false }) return;
-                            original = new LrcParser().Parse(current.Raw);
-                        }
-                        active = original.IsSynced ? translations.FindActive(track, original) : null;
-                    }
-                    Publish(() => translation = active?.Record.Translation);
-                }
+                });
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }
             catch (Exception e)
@@ -987,6 +957,103 @@ public sealed partial class AndroidAppRuntime
             void Publish(Action apply) => main.Post(() =>
             {
                 if (!version.IsCurrent(id)) return;
+                apply();
+                Notify();
+            });
+        });
+    }
+
+    private void BeginTranslationLookup(Track track, IReadOnlyList<TranslationCandidate>? lookupTranslations = null)
+    {
+        if (!Settings.ShowChineseTranslation || !IsCurrentTrack(track)) return;
+        translationRequest?.Cancel();
+        var cancellation = translationRequest = new CancellationTokenSource();
+        var id = version.Current;
+        _ = Task.Run(async () =>
+        {
+            var token = cancellation.Token;
+            try
+            {
+                using var lyrics = new LyricsRepository(databasePath);
+                var current = lyrics.FindReadOnly(track);
+                if (current is { Plain: false, Instrumental: false })
+                {
+                    var original = new LrcParser().Parse(current.Raw);
+                    if (!original.IsSynced) return;
+                    using var translations = new TranslationRepository(DataRoot);
+                    var active = translations.FindActive(track, original);
+                    foregroundLookup.Enter();
+                    try
+                    {
+                        if (await EnsureOverridesFlushedAsync(token))
+                        {
+                            var applied = await albumApplier.TryApplyTranslationPreferenceOnPlaybackAsync(track, true, token,
+                                () => !token.IsCancellationRequested && version.IsCurrent(id) && !HasPendingOverrideProtection);
+                            token.ThrowIfCancellationRequested();
+                            if (applied.Updated) active = translations.FindActive(track, original);
+                        }
+                        else Log.Warn("AndroidAlbum", "Skipped translation preference during playback: pending overrides.");
+                    }
+                    finally { foregroundLookup.Exit(); }
+                    if (active is null || (!active.Record.Manual && OfflineTranslationWorkflow.IsMachine(active.Record.Translation)))
+                    {
+                        if (active is not null)
+                        {
+                            var cached = active.Record.Translation;
+                            Publish(() => translation = cached);
+                        }
+                        AndroidTranslationPreparation result;
+                        foregroundLookup.Enter();
+                        try { result = await translationLookup.PrepareAsync(lyrics, translations, track, token, lookupTranslations); }
+                        finally { foregroundLookup.Exit(); }
+                        token.ThrowIfCancellationRequested();
+                        string message = $"Community translation: {result.Lookup.State}. {result.Lookup.Message}";
+                        if (result.Lookup.State == TranslationLookupState.TransientError) Log.Warn("AndroidLyrics", message);
+                        else Log.Debug("AndroidLyrics", message);
+
+                        var fresh = lyrics.FindReadOnly(track);
+                        if (fresh?.Id != current.Id || fresh.Raw != current.Raw)
+                        {
+                            current = fresh;
+                            PublishBinding(current, "");
+                            if (current is not { Plain: false, Instrumental: false }) return;
+                            original = new LrcParser().Parse(current.Raw);
+                        }
+                        active = original.IsSynced ? translations.FindActive(track, original) : null;
+                    }
+                    Publish(() => translation = active?.Record.Translation);
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception e) { Log.Warn("AndroidLyrics", "Translation lookup failed.", e); }
+            finally
+            {
+                main.Post(() =>
+                {
+                    if (translationRequest == cancellation) translationRequest = null;
+                    cancellation.Dispose();
+                });
+            }
+
+            void PublishBinding(LyricsBinding? result, string message)
+            {
+                var parsed = result is { Plain: false, Instrumental: false } ? new LrcParser().Parse(result.Raw) : null;
+                Publish(() =>
+                {
+                    if (binding?.Raw != result?.Raw) translation = null;
+                    binding = result;
+                    document = parsed;
+                    preserveOriginalScript = result?.Raw.Any(c => char.IsLetter(c) && c is
+                        >= '\u3040' and <= '\u30ff' or >= '\u31f0' and <= '\u31ff' or >= '\uff66' and <= '\uff9f'
+                        or >= '\u1100' and <= '\u11ff' or >= '\u3130' and <= '\u318f' or >= '\uac00' and <= '\ud7af') == true;
+                    HasChineseOriginal = !preserveOriginalScript && result?.Raw.Any(c => c is >= '\u3400' and <= '\u9fff') == true;
+                    status = message;
+                });
+            }
+
+            void Publish(Action apply) => main.Post(() =>
+            {
+                if (!version.IsCurrent(id) || translationRequest != cancellation || token.IsCancellationRequested) return;
                 apply();
                 Notify();
             });

@@ -13,9 +13,9 @@ public sealed record PersistedAlbumApplyJob(Track SeedTrack, string AlbumKey, st
 
 // Lifecycle and events belong to the main thread. Workers only post results for their own run.
 public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAlbumCatalog catalog,
-    PlaybackHistoryStore history, Func<bool> foregroundBusy, Func<bool> wifiOnly, Func<bool> isOnWifi,
+    PlaybackHistoryStore history, ForegroundActivityGate foregroundBusy, Func<bool> wifiOnly, Func<bool> isOnWifi,
     Handler main, AppLog log, string dataRoot, Func<CancellationToken, Task<bool>> ensureOverridesFlushed,
-    Func<bool> hasPendingOverrides)
+    Func<bool> hasPendingOverrides, Func<Action, CancellationToken, Task> monitorWifi)
 {
     private sealed class OverrideProtectionBlockedException : Exception { }
     private const string BlockedMessage = "存在待同步的手动保护记录，整专辑应用已暂缓";
@@ -117,21 +117,9 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
                 if (wifiOnly() && !isOnWifi()) cancellation.Cancel();
                 token.ThrowIfCancellationRequested();
             }
-            async Task WatchWifi()
-            {
-                try
-                {
-                    while (true)
-                    {
-                        await Task.Delay(1500, monitor.Token);
-                        CheckWifi();
-                    }
-                }
-                catch (OperationCanceledException) when (monitor.IsCancellationRequested) { }
-            }
             async Task BeforeTrack(CancellationToken ct)
             {
-                while (foregroundBusy()) await Task.Delay(250, ct);
+                await foregroundBusy.WaitAsync(ct);
                 CheckWifi();
                 if (!await ensureOverridesFlushed(ct))
                 {
@@ -140,9 +128,13 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
                 }
                 CheckWifi();
             }
+            long lastProgressPost = long.MinValue;
             void Report(AlbumSourceProgress p)
             {
                 current = p;
+                long now = Environment.TickCount64;
+                if (lastProgressPost != long.MinValue && now - lastProgressPost < 500 && p.Processed < p.Total) return;
+                lastProgressPost = now;
                 main.Post(() =>
                 {
                     if (!OwnsRun()) return;
@@ -150,7 +142,7 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
                     Changed?.Invoke();
                 });
             }
-            var watching = WatchWifi();
+            var watching = monitorWifi(CheckWifi, monitor.Token);
             bool completed = false;
             string message;
             try

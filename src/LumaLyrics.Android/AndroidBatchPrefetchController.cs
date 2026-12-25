@@ -30,8 +30,9 @@ public sealed class AndroidBatchPrefetchController
     private readonly AlbumSourceApplier albumApplier;
     private readonly Func<CancellationToken, Task<bool>> ensureOverridesFlushed;
     private readonly Func<bool> canCommitAlbumPreference;
-    private readonly Func<bool> foregroundBusy;
+    private readonly ForegroundActivityGate foregroundBusy;
     private readonly Func<bool> wifiOnly;
+    internal AndroidNetworkChangeMonitor NetworkMonitor { get; }
     private readonly Func<bool> prefetchTranslations;
     private readonly Handler main = new(Looper.MainLooper!);
     private CancellationTokenSource? run;
@@ -46,11 +47,12 @@ public sealed class AndroidBatchPrefetchController
     public event Action<Track>? TranslationCached;
 
     internal AndroidBatchPrefetchController(Context context, string database, ILyricsProvider provider,
-        PlaybackHistoryStore history, AppLog log, Func<bool> foregroundBusy, AndroidTranslationLookup translationLookup, AndroidAnchoredAlbumLookup anchoredAlbum, AlbumSourceApplier albumApplier,
+        PlaybackHistoryStore history, AppLog log, ForegroundActivityGate foregroundBusy, AndroidTranslationLookup translationLookup, AndroidAnchoredAlbumLookup anchoredAlbum, AlbumSourceApplier albumApplier,
         Func<bool> wifiOnly, Func<bool> prefetchTranslations, Func<Track?> currentTrack,
         Func<CancellationToken, Task<bool>> ensureOverridesFlushed, Func<bool> canCommitAlbumPreference)
     {
         this.context = context;
+        NetworkMonitor = new(context, log);
         this.database = database;
         this.history = history;
         this.log = log;
@@ -63,11 +65,11 @@ public sealed class AndroidBatchPrefetchController
         this.foregroundBusy = foregroundBusy;
         this.wifiOnly = wifiOnly;
         this.prefetchTranslations = prefetchTranslations;
-        prefetcher = new(database, provider, foregroundBusy, log: log, anchoredFallback: async (track, token) =>
+        prefetcher = new(database, provider, () => foregroundBusy.IsBusy, log: log, anchoredFallback: async (track, token) =>
         {
             using var lyrics = new LyricsRepository(database, readOnly: true);
             return await anchoredAlbum.FindMissingOriginalAsync(lyrics, track, token);
-        });
+        }, waitForForeground: foregroundBusy.WaitAsync);
         prefetcher.Cached += track => main.Post(() => Cached?.Invoke(track));
         ReloadSavedProgress();
     }
@@ -355,7 +357,7 @@ public sealed class AndroidBatchPrefetchController
             using var wifiCts = CancellationTokenSource.CreateLinkedTokenSource(cancellation.Token);
             var runToken = wifiCts.Token;
             bool stoppedByWifi = false;
-            var monitor = MonitorWifiAsync();
+            var monitor = NetworkMonitor.WatchAsync(CheckWifi, runToken);
             LibraryProgress? latest = null;
             string? terminalMessage = null;
             prefetcher.Progress += PublishLyricsProgress;
@@ -423,18 +425,7 @@ public sealed class AndroidBatchPrefetchController
                 runToken.ThrowIfCancellationRequested();
             }
 
-            async Task MonitorWifiAsync()
-            {
-                try
-                {
-                    while (true)
-                    {
-                        CheckWifi();
-                        await Task.Delay(1500, runToken);
-                    }
-                }
-                catch (OperationCanceledException) when (runToken.IsCancellationRequested) { }
-            }
+
         });
         return BatchStartResult.Started;
     }
@@ -469,7 +460,7 @@ public sealed class AndroidBatchPrefetchController
         long lastReport = 0;
         for (int index = 0; index < tracks.Length; index++)
         {
-            while (foregroundBusy()) await Task.Delay(250, token);
+            await foregroundBusy.WaitAsync(token);
             checkWifi();
             long now = System.Environment.TickCount64;
             if (index == 0 || now - lastReport >= 500)

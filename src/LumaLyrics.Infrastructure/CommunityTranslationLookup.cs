@@ -83,7 +83,12 @@ public sealed partial class CommunityTranslationLookup : IDisposable
         !TranslationAlignment.IsChinese(string.Join("\n", original.Groups.Select(group => group.Text))) &&
         original.Groups.Any(group => TranslationAlignment.NeedsChineseTranslation(original, group.Text));
 
-    public async Task<CommunityTranslationSearchResult> FindAlternateAsync(Track target, LyricsDocument original,
+    private readonly AsyncLookupFlight<(Track Track, string Original), CommunityTranslationSearchResult> alternateFlights = new();
+    public Task<CommunityTranslationSearchResult> FindAlternateAsync(Track target, LyricsDocument original,
+        CancellationToken token) => alternateFlights.RunAsync((target, original.Raw),
+            ct => FindAlternateCoreAsync(target, original, ct), token);
+
+    private async Task<CommunityTranslationSearchResult> FindAlternateCoreAsync(Track target, LyricsDocument original,
         CancellationToken token)
     {
         var results = new List<CommunityTranslationSearchResult>();

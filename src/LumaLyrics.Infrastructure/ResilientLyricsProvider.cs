@@ -23,6 +23,8 @@ public sealed partial class ResilientLyricsProvider:ILyricsProvider,IManualLyric
     readonly record struct EmptySources(DateTimeOffset? PrimaryEmptyUntil,DateTimeOffset? SecondaryEmptyUntil);
     Dictionary<(string Fingerprint,long DurationBucket),EmptySources> emptyCache=new();
     readonly ILyricsProvider primary;
+    readonly AsyncLookupFlight<(Track Track, LyricsLookupResult? Exact, bool PreferTranslation, long Epoch),LyricsLookupResult> flights=new();
+    long lookupEpoch;
     readonly ITranslationProvider secondary;
     readonly AppLog? log;
     public string? PreferredProvider { get; }
@@ -48,8 +50,14 @@ public sealed partial class ResilientLyricsProvider:ILyricsProvider,IManualLyric
     public Task<IReadOnlyList<LyricsCandidate>> LookupAsync(Track track,CancellationToken token)=>LookupAsync(track,token,preferTranslation:true);
     public async Task<IReadOnlyList<LyricsCandidate>> LookupAsync(Track track,CancellationToken token,bool preferTranslation=true,bool bypassSessionCache=false)
         =>await CompleteLookupAsync(track,null,token,preferTranslation,bypassSessionCache);
-    public async Task<LyricsLookupResult> CompleteLookupAsync(Track track,LyricsLookupResult? exact,CancellationToken token,
+    public Task<LyricsLookupResult> CompleteLookupAsync(Track track,LyricsLookupResult? exact,CancellationToken token,
         bool preferTranslation=true,bool bypassSessionCache=false)
+        => bypassSessionCache ? CompleteLookupCoreAsync(track,exact,token,preferTranslation,true)
+            : flights.RunAsync((track,exact,preferTranslation,Volatile.Read(ref lookupEpoch)),
+                ct=>CompleteLookupCoreAsync(track,exact,ct,preferTranslation,false),token);
+
+    private async Task<LyricsLookupResult> CompleteLookupCoreAsync(Track track,LyricsLookupResult? exact,CancellationToken token,
+        bool preferTranslation,bool bypassSessionCache)
     {
         long started=Environment.TickCount64;
         track=TrackMetadata.FromAppleSession(track);
@@ -292,6 +300,7 @@ public sealed partial class ResilientLyricsProvider:ILyricsProvider,IManualLyric
 
     public void ClearSessionCache()
     {
+        Interlocked.Increment(ref lookupEpoch);
         Interlocked.Exchange(ref emptyCache,new());
         (secondary as NetEaseTranslationProvider)?.ClearSessionCache();
     }

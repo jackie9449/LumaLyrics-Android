@@ -69,6 +69,7 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
         public readonly Dictionary<(long AppleAlbumId,long AppleSongId),CachedTrackAlias> CheckedTrackAliases=new();
     }
     SessionCache sessionCache=new();
+    readonly AsyncLookupFlight<(Track Track, bool PreferTranslation, SessionCache Cache),RecordingLookup> recordingFlights=new();
     readonly AppLog? log;
     readonly SemaphoreSlim albumGate=new(1,1);
     readonly HttpClient client;readonly SemaphoreSlim gate=new(1,1);readonly TimeSpan interval;DateTimeOffset next;
@@ -222,13 +223,19 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
         return lookup.Candidates;
     }
 
-    internal async Task<RecordingLookup> LookupRecordingsAsync(Track input,CancellationToken token,bool preferTranslation=true)
+    internal Task<RecordingLookup> LookupRecordingsAsync(Track input,CancellationToken token,bool preferTranslation=true)
+    {
+        var cache=Volatile.Read(ref sessionCache);
+        return recordingFlights.RunAsync((input,preferTranslation,cache),
+            ct=>LookupRecordingsCoreAsync(input,ct,preferTranslation,cache),token);
+    }
+
+    private async Task<RecordingLookup> LookupRecordingsCoreAsync(Track input,CancellationToken token,bool preferTranslation,SessionCache cache)
     {
         var track=TrackMetadata.FromAppleSession(input);
         token.ThrowIfCancellationRequested();
         if(track.DurationMs is not >0 || string.IsNullOrWhiteSpace(track.Title) || string.IsNullOrWhiteSpace(track.Artist))
             return new([],LyricsCatalogStatus.None);
-        var cache=Volatile.Read(ref sessionCache);
         bool hasAlbum=!string.IsNullOrWhiteSpace(track.Album);
         var albumKey=hasAlbum?AppleReleaseCatalog.AlbumKey(track.Artist,track.Album):default;
         string route="NetEase album-directory";
@@ -473,22 +480,32 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
         return TranslationAlignment.IsChinese(string.Join("\n",doc.Groups.Where(g=>TranslationAlignment.IsLyricText(g.Text)).Select(g=>g.Text)));
     }
 
+    private sealed record LyricPayload(string Original,string Translated,bool NoLyric,bool Uncollected);
+    readonly AsyncLookupFlight<(long Id,SessionCache Cache),LyricPayload> lyricFlights=new();
+    async Task<LyricPayload> ReadLyricPayloadAsync(long id,CancellationToken token)
+    {
+        using var json=await GetAsync($"api/song/lyric?id={id}&lv=-1&kv=-1&tv=-1",token);
+        var root=json.RootElement;
+        return new(Nested(root,"lrc"),Nested(root,"tlyric"),root.TryGetProperty("nolyric",out var nl) && nl.ValueKind==JsonValueKind.True,
+            root.TryGetProperty("uncollected",out var uc) && uc.ValueKind==JsonValueKind.True);
+    }
     async Task<TranslationCandidate?> FetchLyricsAsync(CatalogSong song,CancellationToken token)
     {
         var item=song.Candidate;
         try
         {
-            using var json=await GetAsync($"api/song/lyric?id={item.Id}&lv=-1&kv=-1&tv=-1",token);
-            string original=Nested(json.RootElement,"lrc");
-            bool noLyric=json.RootElement.TryGetProperty("nolyric",out var nl) && nl.ValueKind==JsonValueKind.True;
-            bool uncollected=json.RootElement.TryGetProperty("uncollected",out var uc) && uc.ValueKind==JsonValueKind.True;
+            // Only share the provider payload. Attach each caller's own album, alias and recording evidence below.
+            var raw=await lyricFlights.RunAsync((item.Id,Volatile.Read(ref sessionCache)),ct=>ReadLyricPayloadAsync(item.Id,ct),token);
+            string original=raw.Original;
+            bool noLyric=raw.NoLyric;
+            bool uncollected=raw.Uncollected;
             bool emptyOriginal=string.IsNullOrWhiteSpace(original);
             bool creditsOnly=!emptyOriginal && NetEaseRecording.IsCreditsOnlyPlaceholder(original);
             bool missingOriginal=emptyOriginal || creditsOnly;
             bool textInstrumental=!string.IsNullOrWhiteSpace(original) && NetEaseRecording.IsExplicitInstrumental(original);
             bool flagInstrumental=noLyric && !uncollected && (missingOriginal || textInstrumental);
             bool instrumental=textInstrumental || flagInstrumental;
-            var translated=Nested(json.RootElement,"tlyric");
+            var translated=raw.Translated;
             string outcome=instrumental?(textInstrumental?"instrumental-text":"instrumental-flag"):
                 missingOriginal?(uncollected?"uncollected":creditsOnly?"credits-only":"empty-original"):"original-returned";
             log?.Debug("NetEase",$"event=lyric-response songId={item.Id} albumId={song.AlbumId} disc={song.Disc} position={song.Number} outcome={outcome} noLyricFlag={noLyric} uncollectedFlag={uncollected} creditsOnly={creditsOnly} translationPresent={!string.IsNullOrWhiteSpace(translated)} localizedProof={song.ReleaseEvidence is not null} artistAliasProof={song.ArtistAliasEvidence is not null}");

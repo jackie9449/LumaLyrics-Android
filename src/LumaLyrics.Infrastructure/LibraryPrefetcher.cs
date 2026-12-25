@@ -11,7 +11,8 @@ public sealed record LibraryProgress(int Total,int Cached,int Unavailable,int Er
 }
 public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provider,Func<bool>? foregroundBusy=null,TimeSpan? pacing=null,AppLog? log=null,
     Func<Track,CancellationToken,Task<LyricsCandidate?>>? anchoredFallback=null,
-    Func<Track,Func<bool>,CancellationToken,Task<bool>>? albumPreferenceLookup=null)
+    Func<Track,Func<bool>,CancellationToken,Task<bool>>? albumPreferenceLookup=null,
+    Func<CancellationToken,Task>? waitForForeground=null)
 {
     const int BatchConcurrency=3;
     public static string PausePath(string databasePath)=>Path.Combine(Path.GetDirectoryName(Path.GetFullPath(databasePath))!,"library-prefetch.pause");
@@ -263,7 +264,8 @@ public sealed class LibraryPrefetcher(string databasePath,ILyricsProvider provid
             }
             async Task WaitForPlaybackAsync(CancellationToken checkToken)
             {
-                while(foregroundBusy?.Invoke()==true)await Task.Delay(250,checkToken);
+                if (waitForForeground is not null) await waitForForeground(checkToken);
+                else while(foregroundBusy?.Invoke()==true)await Task.Delay(250,checkToken);
                 checkToken.ThrowIfCancellationRequested();
             }
             void SaveResult(IEnumerable<LibraryQueueItem> recording,IReadOnlyList<LyricsCandidate> candidates,AutomaticLyricsChoice? selected,LyricsCandidate? albumFallback=null)
