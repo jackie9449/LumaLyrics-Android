@@ -35,7 +35,7 @@ internal sealed class DesktopAlbumSourceRunner(string root, AlbumSourceApplier a
         {
             var p = progress;
             if (p is not { Total: > 0 }) return 0;
-            var numerator = p.Running ? p.Completed + p.Failed : p.Completed;
+            var numerator = p.Processed;
             return Math.Clamp((double)numerator / p.Total, 0, 1);
         }
     }
@@ -201,7 +201,7 @@ internal sealed class DesktopAlbumSourceRunner(string root, AlbumSourceApplier a
                 lock(sync)
                 {
                     if (!Owns()) return;
-                    progress = p with { Message=$"{p.Completed}/{p.Total}" };
+                    progress = p with { Message=$"{p.Processed}/{p.Total}" };
                 }
                 Changed?.Invoke();
             }
@@ -212,7 +212,7 @@ internal sealed class DesktopAlbumSourceRunner(string root, AlbumSourceApplier a
                 var tracks = library.GetLibraryQueue(true).Select(m=>m.Track)
                     .Where(track=>MatchRules.CatalogAlbumMatches(preference.Album,track.Album)).ToArray();
                 var result = await applier.ApplyAlbumBatchAsync(job.SeedTrack,new(preference,job.Mode,CanCommit),
-                    catalog,tracks,token,Report,BeforeTrack,(track,_)=>{if (Owns()) TrackUpdated?.Invoke(track);},job.TranslateSeed);
+                    catalog,tracks,token,Report,BeforeTrack,(track,_)=>{if (Owns()) TrackUpdated?.Invoke(track);},job.TranslateSeed,message=>log.Info("AlbumBatch",message));
                 lock(sync)
                 {
                     var completedCleanly = false;

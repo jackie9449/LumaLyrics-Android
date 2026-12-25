@@ -97,33 +97,35 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
         var p = guard.Preference;
         var mode = guard.Mode;
         var source = mode == TranslationOnly ? p.TranslationSource : p.LyricsSource;
-        if (source == null || mode == LyricsAndTranslation && source != p.TranslationSource) return new(NotRequired);
+        if (source == null || mode == LyricsAndTranslation && source != p.TranslationSource) return new(NotRequired,Reason:"source-mode-not-applicable");
         token.ThrowIfCancellationRequested();
         using var lyrics = new LyricsRepository(database);
         using var repo = new TranslationRepository(root);
         var expected = repo.CaptureAlbumExpectation(lyrics,t);
         var old = expected.Binding;
         string? hash = old is { Plain:false,Instrumental:false } ? TranslationAlignment.Hash(old.Raw) : null;
-        if (!repo.GuardValid(guard,t,hash)) return new(NotRequired);
-        if (expected.Ambiguous) return new(Ambiguous);
+        if (!repo.GuardValid(guard,t,hash)) return new(NotRequired,Reason:"guard-or-prior-attempt");
+        if (expected.Ambiguous) return new(Ambiguous,Reason:"ambiguous-binding");
         if (expected.IndividualTranslation || mode != TranslationOnly &&
             (old is { Manual:true } && !expected.Applied || old is { OffsetMs:not 0 } ||
              old?.Source.StartsWith("Apple Music · 本机 TTML",StringComparison.Ordinal) == true))
-            return new(NotRequired,Protected:true);
+            return new(NotRequired,Protected:true,Reason:"manual-or-offset-or-native-original");
+        if (mode == TranslationOnly && old is { Instrumental:true }) return new(Instrumental,Reason:"existing-confirmed-instrumental");
         try
         {
             if (mode == TranslationOnly && (old == null || old.StaticFallback))
             {
                 var choices = await provider.LookupAsync(t,token).ConfigureAwait(false);
                 var best = AutomaticLyricsMatcher.Select(t,choices,provider.PreferredProvider)?.Candidate;
-                if (best == null && choices is LyricsLookupResult { UnavailableSources.Count:>0 }) return new(TransientError);
+                if (best == null && choices is LyricsLookupResult { UnavailableSources.Count:>0 }) return new(TransientError,Reason:"reference-source-unavailable");
                 if (best == null && provider.AlbumNetEase is {} net && lyrics.HasManualNetEaseAlbumAnchor(t))
                 {
                     var fallback = await net.LookupAnchoredAlbumDetailedAsync(t,lyrics.FindEligibleAlbumAnchor,token);
                     if (fallback.TransientError) return new(TransientError);
                     best = fallback.Candidate?.OriginalCandidate;
                 }
-                if (best == null || best.Instrumental) return new(NotFound);
+                if (best == null) return new(choices.Count == 0 ? NotFound : QualityRejected,Reason:"no-reference-original");
+                if (best.Instrumental) return new(Instrumental,Reason:"verified-reference-instrumental");
                 bool saved = await Serialized(() => repo.FillAlbumReference(t,expected,guard,best,token),token);
                 if (!saved) return new(Mismatch,Protected:true);
                 expected = repo.CaptureAlbumExpectation(lyrics,t);
@@ -132,11 +134,12 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
             }
             if (expected.IndividualTranslation || !repo.GuardValid(guard,t,hash)) return new(NotRequired,Protected:true);
             var reliable = TranslationRepository.Reliable(t,old);
-            if (mode == TranslationOnly && !reliable) return new(NotRequired);
+            if (mode == TranslationOnly && !reliable) return new(NotRequired,Reason:"no-reliable-reference");
             var doc = reliable ? new LrcParser().Parse(old!.Raw) : null;
             var lookup = await Lookup(t,source.Value,mode,old,doc,lyrics,token).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
-            if (lookup.Status == TransientError) return new(TransientError);
+            if (lookup.Status == TransientError) return new(TransientError,Reason:"lookup-unavailable");
+            if (old is { Instrumental:true } && lookup.Status == NotFound) return new(Instrumental,Reason:"existing-confirmed-instrumental");
             var next = lookup.Original == null ? doc : new LrcParser().Parse(lookup.Original.Content);
             var revision = next == null ? null : repo.FindActive(t,next)?.Revision;
             return await Serialized(() =>
@@ -148,7 +151,7 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
                         if (mode != TranslationOnly) repo.MarkAttempt(p,t,null);
                         if (mode != LyricsOnly && hash != null) repo.MarkAttempt(p,t,hash);
                     }
-                    return new AlbumSourceTrackResult(lookup.Status);
+                    return new AlbumSourceTrackResult(lookup.Status,Reason:"lookup-"+lookup.Status);
                 }
                 var write = new AlbumWrite(t,expected,source.Value,mode,AlbumApplyOrigin.Batch,
                     lookup.Original,lookup.Translation,revision,guard);
@@ -182,6 +185,7 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
             var results = await provider.LookupSingleOriginalProviderAsync(t,source,token);
             var best = AutomaticLyricsMatcher.Select(t,results)?.Candidate;
             var candidates = results.TranslationCandidates ?? [];
+            if (!only && best is { Instrumental:true }) return new(Instrumental);
             if (translate && source == AlbumLyricSource.NetEase)
             {
                 foreach (var c in candidates)
@@ -285,14 +289,18 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
     public async Task<AlbumSourceProgress> ApplyAlbumBatchAsync(Track seed, AlbumCommitGuard guard, AppleAlbumCatalog catalog,
         IReadOnlyList<Track> history, CancellationToken token, Action<AlbumSourceProgress>? progress = null,
         Func<CancellationToken,Task>? beforeTrack = null, Action<Track,AlbumSourceTrackResult>? changed = null,
-        bool translateSeed = false)
+        bool translateSeed = false, Action<string>? diagnostic = null)
     {
         var tracks = await DiscoverTracksAsync(seed,guard,catalog,history,token);
         var p = guard.Preference;
         var source = guard.Mode == TranslationOnly ? p.TranslationSource : p.LyricsSource;
         var state = new AlbumSourceProgress(true,p.Album,source!.Value,guard.Mode,0,tracks.Count,0,0,0,0,"");
+        diagnostic?.Invoke($"stage=discovery source={source} mode={guard.Mode} tracks={tracks.Count}");
+        static string Metadata(string value) => new(value.Take(96).Select(c => char.IsControl(c) || c == ';' ? ' ' : c).ToArray());
+        int ordinal=0;
         foreach (var t in tracks)
         {
+            ordinal++;
             token.ThrowIfCancellationRequested();
             if (guard.IsCurrent?.Invoke() == false) break;
             var isSeed = t.Fingerprint == TrackMetadata.FromAppleSession(seed).Fingerprint &&
@@ -300,35 +308,21 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
             if (!isSeed || translateSeed)
             {
                 if (beforeTrack != null) await beforeTrack(token);
+                var mode = isSeed ? TranslationOnly : guard.Mode;
+                diagnostic?.Invoke($"stage=track-start ordinal={ordinal}/{tracks.Count} source={source} mode={mode}");
                 var result = await ApplyTrackForBatchAsync(t,isSeed ? guard with { Mode=TranslationOnly } : guard,token);
-                if (result.Updated)
-                {
-                    state = state with { Updated=state.Updated+1, Completed=state.Completed+1 };
-                    changed?.Invoke(t,result);
-                }
-                else if (result.Protected)
-                {
-                    state = state with { SkippedProtected=state.SkippedProtected+1, Completed=state.Completed+1 };
-                }
-                else if (result.Status == TransientError)
-                {
-                    state = state with { Failed=state.Failed+1 };
-                }
-                else if (result.Status == NotRequired)
-                {
-                    state = state with { Completed=state.Completed+1 };
-                }
-                else
-                {
-                    state = state with { NotFound=state.NotFound+1, Completed=state.Completed+1 };
-                }
+                state = state.Count(result);
+                diagnostic?.Invoke($"stage=track-result ordinal={ordinal}/{tracks.Count} source={source} mode={mode} status={result.Status} updated={result.Updated} protected={result.Protected} reason={result.Reason ?? result.Status.ToString()}; publicTitle={Metadata(t.Title)}; publicArtist={Metadata(t.Artist)}; publicAlbum={Metadata(t.Album)}");
+                if (result.Updated) changed?.Invoke(t,result);
             }
             else
             {
-                state = state with { Completed=state.Completed+1 };
+                state = state with { Completed=state.Completed+1, SeedSkipped=state.SeedSkipped+1 };
+                diagnostic?.Invoke($"stage=track-result ordinal={ordinal}/{tracks.Count} status=NotRequired reason=seed-already-selected; publicTitle={Metadata(t.Title)}; publicArtist={Metadata(t.Artist)}; publicAlbum={Metadata(t.Album)}");
             }
             progress?.Invoke(state);
         }
+        diagnostic?.Invoke($"stage=totals processed={state.Processed}/{state.Total} updated={state.Updated} protected={state.SkippedProtected} not-required={state.NotRequired} instrumental={state.Instrumental} not-found={state.NotFound} mismatch={state.Mismatch} unavailable={state.Failed} seed-skipped={state.SeedSkipped}");
         return state with { Running=false };
     }
 }

@@ -85,7 +85,16 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
     }
     async Task<JsonDocument> GetAsync(string uri,CancellationToken token)
     {
-        await gate.WaitAsync(token);
+        string operation=uri.StartsWith("api/song/lyric?",StringComparison.Ordinal)?"lyric":
+            uri.StartsWith("api/search/",StringComparison.Ordinal)?"catalog-search":
+            uri.StartsWith("api/v1/album/",StringComparison.Ordinal)?"album-v1":
+            uri.StartsWith("api/album/",StringComparison.Ordinal)?"album":"other";
+        try { await gate.WaitAsync(token); }
+        catch(OperationCanceledException)
+        {
+            log?.Debug("NetEase",$"operation={operation} requestOutcome=cancelled-while-queued");
+            throw;
+        }
         try
         {
             token.ThrowIfCancellationRequested();
@@ -103,7 +112,7 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
             }
             if(!response.IsSuccessStatusCode)
             {
-                log?.Warn("NetEase",$"Request returned HTTP {(int)response.StatusCode}.");
+                log?.Warn("NetEase",$"operation={operation} requestOutcome=http-failure status={(int)response.StatusCode}");
                 throw new LyricsProviderException($"中文译文来源暂不可用（{(int)response.StatusCode}）。",(int)response.StatusCode);
             }
             if(response.Content.Headers.ContentLength>2*1024*1024)throw new LyricsProviderException("译文响应超过 2 MB。");
@@ -116,17 +125,27 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
         }
         catch(OperationCanceledException) when(!token.IsCancellationRequested)
         {
-            log?.Warn("NetEase","Request timed out.");
+            log?.Warn("NetEase",$"operation={operation} requestOutcome=timeout");
             throw new LyricsProviderException("中文译文查询超时，稍后重试。");
         }
         catch(HttpRequestException)
         {
-            log?.Warn("NetEase","Network request failed.");
+            log?.Warn("NetEase",$"operation={operation} requestOutcome=network-failure");
             throw new LyricsProviderException("无法连接中文译文来源，稍后重试。");
         }
         catch(IOException)
         {
-            log?.Warn("NetEase","Failed to read the network response.");
+            log?.Warn("NetEase",$"operation={operation} requestOutcome=response-read-failure");
+            throw;
+        }
+        catch(OperationCanceledException)
+        {
+            log?.Debug("NetEase",$"operation={operation} requestOutcome=cancelled");
+            throw;
+        }
+        catch(JsonException)
+        {
+            log?.Warn("NetEase",$"operation={operation} requestOutcome=malformed-json");
             throw;
         }
         finally{gate.Release();}
@@ -264,7 +283,7 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
             if(matches.Length>0)
             {
                 if(rememberHint)await RememberAlbumHintAsync(cache,albumKey,track,matches,token);
-                result=await ReadLyricsAsync(track,matches,token,preferTranslation);
+                result=await ReadLyricsAsync(track,matches,token,preferTranslation,route);
             }
             if (log?.VerboseEnabled == true)
             {
@@ -279,7 +298,7 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
         async Task<RecordingLookup> ReadAliasLyricsAsync(IReadOnlyList<CatalogSong> matches)
         {
             route="NetEase artist-alias";
-            var result=await ReadLyricsAsync(track,matches,token,preferTranslation);
+            var result=await ReadLyricsAsync(track,matches,token,preferTranslation,route);
             if(log?.VerboseEnabled==true)
             {
                 var returned=result.Candidates.Select(c=>c.CompatibleRecording(track,c.Recording)).ToArray();
@@ -307,7 +326,7 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
             long lookupStarted=Environment.TickCount64;
             try
             {
-                var lyrics=await ReadLyricsAsync(track,[song],token,preferTranslation);
+                var lyrics=await ReadLyricsAsync(track,[song],token,preferTranslation,"NetEase localized-release");
                 return lyrics with{VerifiedRelease=release.VerifiedRelease};
             }
             catch(Exception error) when(error is LyricsProviderException or HttpRequestException or JsonException or IOException)
@@ -402,7 +421,7 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
             .ThenBy(song=>MatchRules.Score(track,song.Candidate).UsesJapaneseReading)
             .ThenBy(song=>Math.Abs(song.Candidate.Track.DurationMs!.Value-track.DurationMs!.Value));
 
-    async Task<RecordingLookup> ReadLyricsAsync(Track track,IReadOnlyList<CatalogSong> matches,CancellationToken token,bool preferTranslation=true)
+    async Task<RecordingLookup> ReadLyricsAsync(Track track,IReadOnlyList<CatalogSong> matches,CancellationToken token,bool preferTranslation=true,string route="NetEase catalog")
     {
         var found=new List<TranslationCandidate>();
         bool hasTimed=false;
@@ -411,7 +430,13 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
             if(await FetchLyricsAsync(song,token) is not {} lyrics)continue;
             found.Add(lyrics);
             var originalCandidate=lyrics.CompatibleRecording(track,lyrics.Recording);
-            if(AutomaticLyricsMatcher.Select(track,[originalCandidate]) is not {Candidate.Instrumental:false})continue;
+            var selection=AutomaticLyricsMatcher.Select(track,[originalCandidate]);
+            if(log?.VerboseEnabled==true)
+            {
+                var decision=AutomaticLyricsMatcher.Decide(track,originalCandidate);
+                log.Debug("NetEase",FormattableString.Invariant($"route={route} songId={song.Candidate.Id} event=original-assessment accepted={decision.Accepted} timed={decision.Assessment?.Synced} matchScore={decision.MatchScore:0.000} quality={decision.Assessment?.Quality:0.000} reason={decision.Reason}"));
+            }
+            if(selection is not {Candidate.Instrumental:false})continue;
             hasTimed=true;
             if(!preferTranslation || TranslationAlignment.ContainsHan(lyrics.Translated) || IsChineseOriginal(lyrics.Original))break;
         }
@@ -431,6 +456,14 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
                 incomplete=true;
             }
         }
+        if(log?.VerboseEnabled==true)
+        {
+            var recordings=found.Select(c=>c.CompatibleRecording(track,c.Recording)).ToArray();
+            var timed=AutomaticLyricsMatcher.Select(track,recordings);
+            var selected=timed?.Candidate??AutomaticLyricsMatcher.SelectStatic(track,recordings);
+            string mode=selected is null?"none":selected.Instrumental?"instrumental":timed is null?"static":"timed";
+            log.Debug("NetEase",$"route={route} event=recording-selection matched={matches.Count} returned={found.Count} selectedId={selected?.Id} selectionMode={mode} incomplete={incomplete}");
+        }
         return new(found,found.Count==0?LyricsCatalogStatus.MatchedWithoutLyrics:LyricsCatalogStatus.None,incomplete);
     }
 
@@ -449,12 +482,18 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
             string original=Nested(json.RootElement,"lrc");
             bool noLyric=json.RootElement.TryGetProperty("nolyric",out var nl) && nl.ValueKind==JsonValueKind.True;
             bool uncollected=json.RootElement.TryGetProperty("uncollected",out var uc) && uc.ValueKind==JsonValueKind.True;
-            bool missingOriginal=string.IsNullOrWhiteSpace(original) || NetEaseRecording.IsCreditsOnlyPlaceholder(original);
+            bool emptyOriginal=string.IsNullOrWhiteSpace(original);
+            bool creditsOnly=!emptyOriginal && NetEaseRecording.IsCreditsOnlyPlaceholder(original);
+            bool missingOriginal=emptyOriginal || creditsOnly;
             bool textInstrumental=!string.IsNullOrWhiteSpace(original) && NetEaseRecording.IsExplicitInstrumental(original);
             bool flagInstrumental=noLyric && !uncollected && (missingOriginal || textInstrumental);
             bool instrumental=textInstrumental || flagInstrumental;
+            var translated=Nested(json.RootElement,"tlyric");
+            string outcome=instrumental?(textInstrumental?"instrumental-text":"instrumental-flag"):
+                missingOriginal?(uncollected?"uncollected":creditsOnly?"credits-only":"empty-original"):"original-returned";
+            log?.Debug("NetEase",$"event=lyric-response songId={item.Id} albumId={song.AlbumId} disc={song.Disc} position={song.Number} outcome={outcome} noLyricFlag={noLyric} uncollectedFlag={uncollected} creditsOnly={creditsOnly} translationPresent={!string.IsNullOrWhiteSpace(translated)} localizedProof={song.ReleaseEvidence is not null} artistAliasProof={song.ArtistAliasEvidence is not null}");
             if (!instrumental && missingOriginal) return null;
-            return new(item.Id,item.Track,instrumental?"":original,Nested(json.RootElement,"tlyric"),$"https://music.163.com/#/song?id={item.Id}")
+            return new(item.Id,item.Track,instrumental?"":original,translated,$"https://music.163.com/#/song?id={item.Id}")
             {
                 Instrumental=instrumental,
                 Uncollected=uncollected,
@@ -464,7 +503,17 @@ public sealed partial class NetEaseTranslationProvider : ITranslationProvider,IM
                 ArtistAliasEvidence=song.ArtistAliasEvidence
             };
         }
-        catch(LyricsProviderException ex) when(ex.StatusCode==404){return null;}
+        catch(LyricsProviderException ex) when(ex.StatusCode==404)
+        {
+            log?.Debug("NetEase",$"event=lyric-response songId={item.Id} outcome=not-found status=404");
+            return null;
+        }
+        catch(Exception ex)
+        {
+            // Only fixed event labels, public IDs and exception types; never log URI or provider body.
+            log?.Debug("NetEase",$"event=lyric-response songId={item.Id} outcome={(ex is OperationCanceledException?"cancelled":"failed")} error={ex.GetType().Name} status={(ex as LyricsProviderException)?.StatusCode}");
+            throw;
+        }
     }
 
     async Task<IReadOnlyList<CatalogSong>> SearchSongsAsync(string query,CancellationToken token)

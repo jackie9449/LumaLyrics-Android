@@ -385,7 +385,7 @@ public sealed class LyricsOverlayService : Service
         bool albumRunning = albumProgress != null;
         bool bothRunning = batchRunning && albumRunning;
         string bothSummary = bothRunning
-            ? $"批量 {Math.Max(0, progress.Total - progress.Pending)}/{progress.Total} · 专辑 {albumProgress!.Completed}/{albumProgress.Total}"
+            ? $"批量 {Math.Max(0, progress.Total - progress.Pending)}/{progress.Total} · 专辑 {albumProgress!.Processed}/{albumProgress.Total}"
             : "";
         bool immersiveHidden = !batchRunning && !albumRunning && runtime.OverlayIssue is null
             && settings.OverlayVisible && runtime.ImmersiveActive;
@@ -395,7 +395,7 @@ public sealed class LyricsOverlayService : Service
             : string.IsNullOrEmpty(track.Artist) ? track.Title : $"{track.Title} · {track.Artist}";
         var status = bothRunning ? bothSummary
             : batchRunning ? $"批量获取中 · 动态 {progress.Synced}/{progress.Total} · 待处理 {progress.Pending}"
-            : albumProgress != null ? $"整专辑应用中 · {albumProgress.Completed}/{albumProgress.Total}"
+            : albumProgress != null ? $"整专辑应用中 · {albumProgress.Processed}/{albumProgress.Total}"
             : immersiveHidden ? "沉浸歌词中 · 悬浮已暂隐"
             : runtime.OverlayIssue ?? (!settings.OverlayVisible ? "悬浮歌词已隐藏"
                 : settings.OverlayLocked ? "悬浮歌词已启用 · 锁定穿透" : "悬浮歌词已启用 · 可拖动");
@@ -415,10 +415,10 @@ public sealed class LyricsOverlayService : Service
             .SetOnlyAlertOnce(true)!;
         if (bothRunning)
             builder.SetProgress(progress.Total + albumProgress!.Total,
-                Math.Max(0, progress.Total - progress.Pending) + albumProgress.Completed,
+                Math.Max(0, progress.Total - progress.Pending) + albumProgress.Processed,
                 progress.Total == 0 || albumProgress.Total == 0);
         else if (batchRunning) builder.SetProgress(progress.Total, Math.Max(0, progress.Total - progress.Pending), progress.Total == 0);
-        else if (albumProgress != null) builder.SetProgress(albumProgress.Total, albumProgress.Completed, albumProgress.Total == 0);
+        else if (albumProgress != null) builder.SetProgress(albumProgress.Total, albumProgress.Processed, albumProgress.Total == 0);
 
         using var compact = new RemoteViews(PackageName, Resource.Layout.notification_overlay_compact);
         using var expanded = new RemoteViews(PackageName, Resource.Layout.notification_overlay_expanded);

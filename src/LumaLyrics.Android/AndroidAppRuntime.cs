@@ -611,7 +611,7 @@ public sealed partial class AndroidAppRuntime
             ["Media"] = $"Preferred={settings.PreferredPackage} Active={Media.PackageName ?? "none"} " +
                 $"Sessions={string.Join(",", Media.ActiveSessionPackages)} PlayState={snapshot?.Status ?? PlayState.Closed} " +
                 $"PositionQuality={snapshot?.Quality ?? PositionQuality.Unavailable} LastRefreshIssue={Media.LastRefreshIssue ?? "none"}",
-            ["Track"] = $"{(snapshot?.Track is { } track ? $"{track.Title} · {track.Artist}" : "none")} " +
+            ["Track"] = $"{(snapshot?.Track is { } track ? $"publicTitle={Log.SanitizePublicMetadata(track.Title)}; publicArtist={Log.SanitizePublicMetadata(track.Artist)}; publicAlbum={Log.SanitizePublicMetadata(track.Album)}" : "none")} " +
                 $"MatchSource={MatchSource ?? "none"} Manual={CurrentTrackIsManual} SongOffsetMs={SongOffsetMs} GlobalOffsetMs={settings.GlobalOffsetMs}",
             ["Overlay"] = $"Running={OverlayRunning} Visible={settings.OverlayVisible} Locked={settings.OverlayLocked} " +
                 $"Center={settings.OverlayCenterMode} Preset={settings.OverlayPreset} Issue={OverlayIssue ?? "none"}",

@@ -65,22 +65,32 @@ public sealed partial class NetEaseTranslationProvider
         Track track, Func<Track, LyricsBinding?> readBinding, CancellationToken token)
     {
         track = TrackMetadata.FromAppleSession(track);
-        if (appleCatalog is null || track.DurationMs is not > 0 || IsRateLimited) return (null, IsRateLimited);
+        long started = Environment.TickCount64;
+        int disc = 0, number = 0, anchorCount = 0, trackCount = 0;
+        long sourceAlbum = 0, sourceSong = 0;
+        (TranslationCandidate? Candidate, bool TransientError) Finish(string reason, bool transient = false, TranslationCandidate? candidate = null)
+        {
+            log?.Debug("NetEase", $"route=manual-anchor event=anchor-result reason={reason} transient={transient} selectedId={sourceSong} albumId={sourceAlbum} disc={disc} position={number} anchors={anchorCount} tracks={trackCount} elapsedMs={Environment.TickCount64-started}");
+            return (candidate, transient);
+        }
+        if (appleCatalog is null || track.DurationMs is not > 0 || IsRateLimited)
+            return Finish(IsRateLimited ? "rate-limited" : "catalog-or-duration-unavailable", IsRateLimited);
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(32));
         var ct = budget.Token;
         try
         {
             var release = await appleCatalog.FindAsync(track, ct);
-            if (release is null || release.VerifiedCompanionEp) return (null, false);
+            if (release is null || release.VerifiedCompanionEp) return Finish("release-unconfirmed");
             var editions = new[] { release.Published, release.Localized }.Distinct().ToArray();
             var targetPositions = editions.SelectMany(a => a.Songs)
                 .Where(song => AnchoredAlbumMatch.Matches(track, song.Track) &&
                     (CatalogRecordingMatch.SameName(track.Album, song.Track.Album) ||
                      editions.Any(edition => CatalogRecordingMatch.SameName(track.Album, edition.Name))))
                 .Select(song => (song.Disc, song.Number)).Distinct().ToArray();
-            if (targetPositions.Length != 1) return (null, false);
+            if (targetPositions.Length != 1) return Finish("target-position-unconfirmed");
             var target = targetPositions[0];
+            (disc, number) = target;
 
             var anchors = new Dictionary<(int Disc, int Number), NetEaseOriginal>();
             var anchorBindings = new Dictionary<Track, string>();
@@ -95,43 +105,66 @@ public sealed partial class NetEaseTranslationProvider
                 if (source is not { Provider: "NetEase", Id: > 0, CatalogAlbumId: > 0, Instrumental: false }) continue;
                 var pos = (song.Disc, song.Number);
                 if (anchors.TryGetValue(pos, out var previous) &&
-                    (previous.Id != source.Id || previous.CatalogAlbumId != source.CatalogAlbumId)) return (null, false);
+                    (previous.Id != source.Id || previous.CatalogAlbumId != source.CatalogAlbumId)) return Finish("conflicting-anchor");
                 anchors[pos] = source;
                 anchorBindings[song.Track] = bound.Id;
             }
             // There must be an independent anchor from another song; conflicting manual selections
             // from multiple candidate releases are not safe evidence for filling the album.
+            anchorCount = anchors.Count;
             if (!anchors.Keys.Any(pos => pos != target) ||
                 anchors.Values.Select(anchor => anchor.CatalogAlbumId).Distinct().ToArray() is not [long sourceAlbumId])
-                return (null, false);
+                return Finish("independent-anchor-or-source-album-unconfirmed");
+            sourceAlbum = sourceAlbumId;
             var directory = await ReadAnchoredSourceAlbumAsync(sourceAlbumId, ct);
-            if (directory is null) return (null, false);
+            if (directory is null) return Finish("source-directory-unconfirmed");
+            trackCount = directory.Tracks.Count;
             var anchorIds = anchors.ToDictionary(pair => pair.Key, pair => pair.Value.Id);
             var sourceTracks = directory.Tracks.Select(song => new AnchoredAlbumTrack(
                 song.Candidate.Id, song.Disc, song.Number, song.Candidate.Track)).ToArray();
 
-            bool compatible = editions.Any(apple => apple.Count == apple.Songs.Count &&
+            var compatible = editions.FirstOrDefault(apple => apple.Count == apple.Songs.Count &&
                 CatalogRecordingMatch.SameName(apple.Name, directory.Album.Name) &&
                 CatalogRecordingMatch.SameName(apple.Artist, directory.Album.Artist) &&
                 AnchoredAlbumMatch.Confirm(apple.Songs.Select(song =>
                     new AnchoredAlbumTrack(song.Id, song.Disc, song.Number, song.Track)).ToArray(), sourceTracks,
                     anchorIds, target) != null);
-            if (!compatible) return (null, false);
+            if (compatible is null) return Finish("full-directory-mismatch");
             var selected = directory.Tracks.Single(song => (song.Disc, song.Number) == target);
-            if (await FetchLyricsAsync(selected, ct) is not { Instrumental: false, Uncollected: false } lyric ||
-                !RecordingMatches(track, lyric) ||
-                !AutomaticLyricsMatcher.Assess(lyric.OriginalCandidate).Accepted ||
-                !new LrcParser().Parse(lyric.Original).IsSynced)
-                return (null, false);
+            sourceSong = selected.Candidate.Id;
+            if (!RecordingMatches(track, selected.Candidate))
+            {
+                var alias = compatible.Songs.Single(song => (song.Disc, song.Number) == target);
+                var display = editions.SelectMany(edition => edition.Songs)
+                    .FirstOrDefault(song => (song.Disc, song.Number) == target && AnchoredAlbumMatch.Matches(track, song.Track));
+                if (display is null) return Finish("display-alias-unconfirmed");
+                var proof = new NetEaseReleaseEvidence(alias.AlbumId, alias.Id, sourceAlbumId, selected.Candidate.Id,
+                    compatible.Count, display.Track, alias.Track, selected.Candidate.Track)
+                {
+                    ApplePublished = display.AlbumId == alias.AlbumId ? null : new(display.AlbumId, display.Id)
+                };
+                if (proof.Confirm(selected.Candidate, selected.AlbumId) is not {} match ||
+                    !match.Confirms(track, selected.Candidate)) return Finish("release-proof-invalid");
+                selected = selected with { Candidate = selected.Candidate with { CatalogMatch = match }, ReleaseEvidence = proof };
+            }
+            var lyric = await FetchLyricsAsync(selected, ct);
+            if (lyric is null) return Finish("lyrics-not-returned");
+            if (lyric.Instrumental) return Finish("instrumental");
+            if (lyric.Uncollected) return Finish("uncollected");
+            if (!RecordingMatches(track, lyric)) return Finish("recording-mismatch");
+            if (!AutomaticLyricsMatcher.Assess(lyric.OriginalCandidate).Accepted) return Finish("quality-rejected");
+            if (!new LrcParser().Parse(lyric.Original).IsSynced) return Finish("untimed-original");
             ct.ThrowIfCancellationRequested();
-            return (anchorBindings.All(anchor => readBinding(anchor.Key)?.Id == anchor.Value) ? lyric : null, false);
+            return anchorBindings.All(anchor => readBinding(anchor.Key)?.Id == anchor.Value)
+                ? Finish("accepted", candidate: lyric) : Finish("anchor-changed");
         }
-        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return (null, true); }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested) { return Finish("timeout", true); }
+        catch (OperationCanceledException) { Finish("cancelled"); throw; }
         catch (Exception ex) when (ex is LyricsProviderException or HttpRequestException or JsonException or IOException or InvalidOperationException)
         {
             token.ThrowIfCancellationRequested();
             log?.Warn("NetEase", "Manual-anchor album fallback unavailable; no lyrics saved.", ex);
-            return (null, true);
+            return Finish("source-failed", true);
         }
     }
 

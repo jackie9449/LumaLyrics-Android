@@ -82,6 +82,88 @@ public sealed class NetEaseAnchoredAlbumTests
         }
     }
 
+    [Fact]
+    public void ConfirmedCrossStorefrontReleaseEvidenceSurvivesCacheValidation()
+    {
+        var native = TrackAt(2) with { Title = "\u5408\u6210\u697d\u66f2", Album = "\u5408\u6210\u76e4" };
+        var displayed = TrackAt(2) with { Title = "Gosei Gakkyoku", Album = "Goseiban" };
+        var candidate = new TranslationCandidate(94102, native, Original, Translation,
+            "https://music.163.com/#/song?id=94102") { CatalogAlbumId = NetEaseAlbumId };
+        Assert.False(NetEaseTranslationProvider.RecordingMatches(displayed, candidate));
+        var verified = candidate with
+        {
+            ReleaseEvidence = new(93011, 93112, NetEaseAlbumId, candidate.Id, 3, displayed, native, native)
+            { ApplePublished = new(AppleAlbumId, 93102) }
+        };
+        Assert.True(NetEaseTranslationProvider.RecordingMatches(displayed, verified));
+        var binding = new LyricsBinding("1", "2", Original, "NetEase album", false, 0, false,
+            ProviderJson: verified.OriginalCandidate.RawJson);
+        Assert.True(LibraryPrefetcher.QualityOf(binding, displayed));
+        Assert.False(LibraryPrefetcher.QualityOf(binding, displayed with { Title = "Unrelated synthetic title" }));
+        Assert.False(LibraryPrefetcher.QualityOf(binding, displayed with { DurationMs = displayed.DurationMs + 5000 }));
+    }
+
+    [Theory]
+    [InlineData(false, false, true)]
+    [InlineData(false, true, false)]
+    [InlineData(true, false, false)]
+    public async Task AnchoredLookupUsesTheVerifiedNativeEdition(bool unrelatedRelease, bool wrongAnchor, bool succeeds)
+    {
+        const long nativeAlbumId = 93011;
+        const string nativeAlbum = "\u5408\u6210\u30a2\u30eb\u30d0\u30e0 - " + Album;
+        Track Native(int index) => TrackAt(index) with { Title = "\u5408\u6210\u697d\u66f2" + index,
+            Album = unrelatedRelease ? "Another fixture album" : nativeAlbum };
+        object Header(long id, string album) => new { wrapperType = "collection", collectionId = id, artistName = Artist,
+            artistId = 93002L, collectionName = album, releaseDate = "2020-01-01", trackCount = 6 };
+        object Song(long id, Track track, int pos) => new { kind = "song", collectionId = id, trackId = id * 100 + pos,
+            trackName = track.Title, collectionName = track.Album, artistName = track.Artist, discNumber = 1,
+            trackNumber = pos, trackTimeMillis = track.DurationMs };
+        object Apple(Uri uri)
+        {
+            bool jp = uri.Query.Contains("country=jp", StringComparison.Ordinal);
+            bool lookup = uri.AbsolutePath == "/lookup";
+            bool album = uri.Query.Contains("entity=album", StringComparison.Ordinal);
+            long id = jp ? nativeAlbumId : AppleAlbumId;
+            IEnumerable<object> rows = Enumerable.Range(1, 6).Select(i => Song(id, jp ? Native(i) : TrackAt(i), i));
+            if (jp && lookup && uri.Query.Contains($"id={AppleAlbumId}&", StringComparison.Ordinal)) rows = [];
+            else if (jp && album) rows = [Header(id, Native(1).Album)];
+            else if (lookup) rows = rows.Prepend(Header(id, jp ? Native(1).Album : Album));
+            return new { results = rows };
+        }
+        var netEase = new Handler(uri => uri.AbsolutePath == "/api/song/lyric"
+            ? new { code = 200, lrc = new { lyric = Original }, tlyric = new { lyric = Translation } }
+            : (object)new { code = 200, album = new { id = NetEaseAlbumId, name = nativeAlbum, size = 6,
+                artist = new { id = 94002, name = Artist } }, songs = Enumerable.Range(1, 6).Select(i => new
+                {
+                    id = 94100 + i, name = Native(i).Title, duration = Native(i).DurationMs, no = i, cd = "1",
+                    artists = new[] { new { id = 94002, name = Artist } }
+                }) });
+        using var provider = new NetEaseTranslationProvider(netEase, TimeSpan.Zero, new Handler(Apple));
+        var requested = TrackAt(2);
+        var result = await provider.LookupAnchoredAlbumDetailedAsync(requested, track =>
+            track == TrackAt(1) ? Anchor(track, wrongAnchor ? 94102 : 94101, NetEaseAlbumId) : null, default);
+        Assert.False(result.TransientError);
+        if (!succeeds)
+        {
+            Assert.Null(result.Candidate);
+            Assert.DoesNotContain(netEase.Paths, uri => uri.AbsolutePath == "/api/song/lyric");
+            return;
+        }
+
+        var lyric = Assert.IsType<TranslationCandidate>(result.Candidate);
+        var proof = Assert.IsType<NetEaseReleaseEvidence>(lyric.ReleaseEvidence);
+        Assert.Equal(nativeAlbumId, proof.AppleReleaseId);
+        Assert.Equal(AppleAlbumId, proof.ApplePublished?.ReleaseId);
+        Assert.Equal(94102L, lyric.Id);
+        var binding = new LyricsBinding("1", "2", Original, "NetEase album", false, 0, false,
+            ProviderJson: lyric.OriginalCandidate.RawJson);
+        Assert.True(LibraryPrefetcher.QualityOf(binding, requested));
+        var parser = new LrcParser();
+        var parsed = parser.Parse(Original);
+        Assert.NotNull(TranslationAlignment.Align(parsed, parser.Parse(lyric.Original),
+            parser.Parse(lyric.Translated), "Fixture provider", lyric.SourceUrl));
+    }
+
     static LyricsBinding Anchor(Track track, long songId, long albumId)
         => new("manual", "track", Original, "NetEase", true, 0, false,
             ProviderJson: JsonSerializer.Serialize(new NetEaseOriginal("NetEase", songId, track, Original,

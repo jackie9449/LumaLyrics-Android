@@ -45,18 +45,22 @@ public partial class MainWindow
         if(progress.Running)
         {
             AlbumApplyProgressText.Text=progress.Failed>0
-                ? UiText.F($"整专辑应用：{progress.Album} ({progress.Completed}/{progress.Total} · 暂时失败 {progress.Failed})")
-                : UiText.F($"整专辑应用：{progress.Album} ({progress.Completed}/{progress.Total})");
+                ? UiText.F($"整专辑应用：{progress.Album} ({progress.Processed}/{progress.Total} · 暂时失败 {progress.Failed})")
+                : UiText.F($"整专辑应用：{progress.Album} ({progress.Processed}/{progress.Total})");
         }
         else if(runner.WasStopped)
         {
-            AlbumApplyProgressText.Text=UiText.F($"整专辑应用已停止：{progress.Album} ({progress.Completed}/{progress.Total})");
+            AlbumApplyProgressText.Text=UiText.F($"整专辑应用已停止：{progress.Album} ({progress.Processed}/{progress.Total})");
         }
         else
         {
             var parts=new List<string>{UiText.F($"成功 {progress.Updated}")};
             if(progress.SkippedProtected>0)parts.Add(UiText.F($"受保护跳过 {progress.SkippedProtected}"));
             if(progress.NotFound>0)parts.Add(UiText.F($"未找到 {progress.NotFound}"));
+            if(progress.Mismatch>0)parts.Add(UiText.F($"匹配或质量未通过 {progress.Mismatch}"));
+            if(progress.Instrumental>0)parts.Add(UiText.F($"确认纯音乐 {progress.Instrumental} 首"));
+            if(progress.NotRequired>0)parts.Add(UiText.F($"无需处理 {progress.NotRequired} 首"));
+            if(progress.SeedSkipped>0)parts.Add(UiText.F($"当前曲目已应用 {progress.SeedSkipped} 首"));
             if(progress.Failed>0)parts.Add(UiText.F($"暂时失败 {progress.Failed}"));
             var details=string.Join(" · ",parts);
             AlbumApplyProgressText.Text=UiText.F($"整专辑应用完成：{progress.Album} · {details}");

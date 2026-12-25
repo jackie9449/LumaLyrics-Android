@@ -164,6 +164,7 @@ public sealed partial class CommunityTranslationLookup : IDisposable
                         partialLabel, pair.Url, pair.ExactTimes || qq, timeLimit, qq);
                     aligned = partial?.Translation;
                 }
+                log?.Debug("CommunityTranslations",$"event=translation-alignment source={source} songId={(source==CommunityTranslationSource.NetEase && long.TryParse(pair.Id,out var publicId)?publicId.ToString(Invariant):"n/a")} outcome={(aligned is null?"rejected":partial is null?"aligned":"partial")} failure={(aligned is null?failure.ToString():"none")}");
                 if (aligned is null)
                 {
                     unaligned = true;

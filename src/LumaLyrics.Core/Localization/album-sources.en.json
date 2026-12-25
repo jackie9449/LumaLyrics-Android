@@ -79,5 +79,9 @@
   "覆盖率 {0:P0}（{1}/{2} 行 · 缺译 {3} 行）": "Coverage {0:P0} ({1}/{2} lines · {3} missing)",
   "覆盖率 {0:P0}（{1}/{2} 行 · 无缺译）": "Coverage {0:P0} ({1}/{2} lines · complete)",
   "当前无需要翻译的行": "No lines need translation",
-  "当前没有缺译行。": "No missing lines."
+  "当前没有缺译行。": "No missing lines.",
+  "匹配或质量未通过 {0}": "Match/quality rejected {0}",
+  "确认纯音乐 {0} 首": "Instrumental {0}",
+  "无需处理 {0} 首": "Not required {0}",
+  "当前曲目已应用 {0} 首": "Seed already selected {0}"
 }

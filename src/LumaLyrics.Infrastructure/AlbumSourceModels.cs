@@ -4,7 +4,7 @@ namespace LumaLyrics.Infrastructure;
 
 public enum AlbumLyricSource { NetEase, QqMusic, Lrclib, Amll, Kugou }
 public enum AlbumSourceApplyMode { LyricsOnly, TranslationOnly, LyricsAndTranslation }
-public enum AlbumSourceLookupStatus { Found, NotFound, Ambiguous, QualityRejected, Mismatch, TransientError, NotRequired }
+public enum AlbumSourceLookupStatus { Found, NotFound, Ambiguous, QualityRejected, Mismatch, TransientError, NotRequired, Instrumental }
 public enum AlbumApplyOrigin { Seed, Batch }
 
 public static class AlbumSourceInfo
@@ -48,14 +48,31 @@ public sealed record AlbumSourcePreference(string AlbumKey, string PreferenceId,
     long? AppleAlbumId, AlbumLyricSource? LyricsSource, long LyricsGeneration,
     AlbumLyricSource? TranslationSource, long TranslationGeneration, DateTimeOffset UpdatedUtc);
 public sealed record AlbumSourceProgress(bool Running, string Album, AlbumLyricSource Source, AlbumSourceApplyMode Mode,
-    int Completed, int Total, int Updated, int SkippedProtected, int NotFound, int Failed, string Message);
+    int Completed, int Total, int Updated, int SkippedProtected, int NotFound, int Failed, string Message,
+    int NotRequired = 0, int Instrumental = 0, int Mismatch = 0, int SeedSkipped = 0)
+{
+    public int Processed => Completed + Failed;
+    public AlbumSourceProgress Count(AlbumSourceTrackResult result)
+    {
+        if (result.Updated) return this with { Updated=Updated+1, Completed=Completed+1 };
+        if (result.Protected) return this with { SkippedProtected=SkippedProtected+1, Completed=Completed+1 };
+        return result.Status switch
+        {
+            AlbumSourceLookupStatus.TransientError => this with { Failed=Failed+1 },
+            AlbumSourceLookupStatus.NotRequired => this with { NotRequired=NotRequired+1, Completed=Completed+1 },
+            AlbumSourceLookupStatus.Instrumental => this with { Instrumental=Instrumental+1, Completed=Completed+1 },
+            AlbumSourceLookupStatus.NotFound => this with { NotFound=NotFound+1, Completed=Completed+1 },
+            _ => this with { Mismatch=Mismatch+1, Completed=Completed+1 }
+        };
+    }
+}
 public sealed record CommunitySameOriginalSource(CommunityTranslationSource Source, Track Track, string OriginalRaw,
     string OriginalSourceLabel, string OriginalProviderJson);
 public sealed record AlbumCommitGuard(AlbumSourcePreference Preference, AlbumSourceApplyMode Mode,
     Func<bool>? IsCurrent = null);
 public sealed record AlbumSourceTrackResult(AlbumSourceLookupStatus Status, bool Updated = false,
     bool Protected = false, string? BindingId = null, string? RawHash = null, string? Revision = null,
-    AlbumSourcePreference? Preference = null, bool OriginalChanged = false);
+    AlbumSourcePreference? Preference = null, bool OriginalChanged = false, string? Reason = null);
 public sealed record AlbumOriginalExpectation(LyricsBinding? Binding, string? ExpectedOldTranslationRevision,
     bool Ambiguous = false, bool Applied = false, bool IndividualTranslation = false);
 internal sealed record AlbumLookup(AlbumSourceLookupStatus Status, LyricsCandidate? Original = null,

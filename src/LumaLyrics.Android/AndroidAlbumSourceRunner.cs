@@ -146,7 +146,7 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
                 main.Post(() =>
                 {
                     if (!OwnsRun()) return;
-                    Progress = p with { Message = $"正在为《{p.Album}》应用{AlbumSourceInfo.DisplayName(p.Source)}{AlbumSourceInfo.ModeLabel(p.Mode)}（{p.Completed}/{p.Total}）…" };
+                    Progress = p with { Message = $"正在为《{p.Album}》应用{AlbumSourceInfo.DisplayName(p.Source)}{AlbumSourceInfo.ModeLabel(p.Mode)}（{p.Processed}/{p.Total}）…" };
                     Changed?.Invoke();
                 });
             }
@@ -160,10 +160,10 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
                     token, Report, BeforeTrack, (track, result) => main.Post(() =>
                     {
                         if (OwnsRun()) TrackUpdated?.Invoke(track, result.OriginalChanged);
-                    }), translateSeed);
+                    }), translateSeed, message=>log.Info("AlbumBatch",message));
                 token.ThrowIfCancellationRequested();
                 if (Volatile.Read(ref blockedByOverrides)) throw new OverrideProtectionBlockedException();
-                completed = true;
+                completed = current.Failed == 0 && current.Processed == current.Total;
                 message = Summary(current);
             }
             catch (OverrideProtectionBlockedException)
@@ -177,8 +177,7 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
             catch (Exception error)
             {
                 log.Warn("AndroidAlbum", $"Album apply failed ({error.GetType().Name}).");
-                current = current with { Failed = current.Failed + 1 };
-                message = Summary(current);
+                message = "整专辑应用中断；已处理 " + current.Processed + "/" + current.Total;
             }
             finally
             {
@@ -203,11 +202,15 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
 
     static string Summary(AlbumSourceProgress p)
     {
-        if (p.Total <= 1 && p.Updated == 0 && p.SkippedProtected == 0 && p.Failed == 0)
+        if (p.Total <= 1 && p.SeedSkipped == p.Total)
             return $"已保存当前曲目与《{p.Album}》来源偏好；暂未查到其余专辑曲目，后续播放本专辑新曲时将自动沿用";
         return $"《{p.Album}》已应用{AlbumSourceInfo.DisplayName(p.Source)}{AlbumSourceInfo.ModeLabel(p.Mode)}：更新 {p.Updated} 首"
             + (p.SkippedProtected > 0 ? $"，保留手动 {p.SkippedProtected} 首" : "")
-            + (p.NotFound > 0 ? $"，未匹配 {p.NotFound} 首" : "")
+            + (p.NotFound > 0 ? $"，未找到 {p.NotFound} 首" : "")
+            + (p.Mismatch > 0 ? $"，匹配或质量未通过 {p.Mismatch} 首" : "")
+            + (p.Instrumental > 0 ? $"，纯音乐 {p.Instrumental} 首" : "")
+            + (p.NotRequired > 0 ? $"，无需处理 {p.NotRequired} 首" : "")
+            + (p.SeedSkipped > 0 ? $"，当前曲目已应用 {p.SeedSkipped} 首" : "")
             + (p.Failed > 0 ? $"，暂不可用 {p.Failed} 首" : "");
     }
 

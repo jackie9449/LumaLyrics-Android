@@ -121,8 +121,8 @@ public sealed class AppLogDiagnosticsTests : IDisposable
         log.Info("App", new string('x', 1500));
         log.Info("App", "current message");
         Seed(log, "crash-old.log", "omitted crash", -2);
-        Seed(log, "crash-second.log", "second crash", -1);
-        Seed(log, "crash-newest.log", new string('y', 1500) + "\nlatest crash", 0);
+        Seed(log, "crash-second.log", "2032-04-05T06:07:08.0000000+00:00 [ERROR] [Crash] [T1] second crash", -1);
+        Seed(log, "crash-newest.log", new string('y', 1500) + "\n2032-04-05T06:07:08.0000000+00:00 [ERROR] [Crash] [T1] latest crash", 0);
 
         string bundle = log.BuildDiagnosticBundle("Example summary  \n", maxAppLogBytes: 1024,
             maxCrashFilesToInclude: 2, maxCrashBytesEach: 1024);
@@ -184,8 +184,37 @@ public sealed class AppLogDiagnosticsTests : IDisposable
         Assert.DoesNotContain("not selected",export);
         Assert.Equal("[redacted]",log.RedactLogLineForExport("malformed match private fragment"));
         Assert.Empty(log.BuildRedactedLogExport([]));
+        string bundle=log.BuildDiagnosticBundle("Summary");
+        Assert.Contains("remaining safe line",bundle);
+        Assert.DoesNotContain("private metadata",bundle);
+        Assert.DoesNotContain("malformed match private fragment",bundle);
     }
 
+    [Fact]
+    public void ExplicitPublicMetadataIsBoundedAndSafe()
+    {
+        var log=CreateLog();
+        Assert.Equal("Own Catalogue Title",log.SanitizePublicMetadata("Own Catalogue Title"));
+        Assert.DoesNotContain("private.txt",log.SanitizePublicMetadata("Own Title X:\\hidden\\private.txt"));
+        Assert.DoesNotContain("private-token",log.SanitizePublicMetadata("Own Title token=private-token"));
+        Assert.DoesNotContain("example.invalid",log.SanitizePublicMetadata("Own Title https://example.invalid"));
+        Assert.DoesNotContain("\n",log.SanitizePublicMetadata("Own Title\nOther"));
+        Assert.True(log.SanitizePublicMetadata(new string('x',1000)).Length<=384);
+    }
+
+    [Fact]
+    public void DiagnosticBundleRetainsPreviousTransactionAndRedactsRecentIssueDetails()
+    {
+        var log = CreateLog();
+        log.Warn("NetEase", @"network status=503 hidden location X:\private\lyrics.txt");
+        Seed(log, "app-previous.log", "2032-04-04T06:07:08.0000000+00:00 [DEBUG] [NetEase] [T1] event=anchor-result reason=full-directory-mismatch selectedId=123", -1);
+        string summary = log.BuildSanitizedSummary("test", 1, new Dictionary<string,string?>());
+        string bundle = log.BuildDiagnosticBundle(summary);
+        Assert.Contains("network status=503", bundle);
+        Assert.DoesNotContain("private\\lyrics.txt", bundle);
+        Assert.Contains("=== Previous Log (app-previous.log) ===", bundle);
+        Assert.Contains("event=anchor-result reason=full-directory-mismatch selectedId=123", bundle);
+    }
     AppLog CreateLog() => new(root.FullName, clock: () => Start);
 
     AppLog WriteLevels()

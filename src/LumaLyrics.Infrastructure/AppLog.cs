@@ -178,13 +178,27 @@ public sealed class AppLog
         }
     }
 
-    public string BuildDiagnosticBundle(string summaryText, int maxAppLogBytes = 128 * 1024,
+    public string BuildDiagnosticBundle(string summaryText, int maxAppLogBytes = 512 * 1024,
         int maxCrashFilesToInclude = 3, int maxCrashBytesEach = 32 * 1024)
     {
         lock (gate)
         {
-            var bundle = new StringBuilder(summaryText.TrimEnd()).AppendLine();
+            var bundle = new StringBuilder();
+            foreach (var line in summaryText.TrimEnd().Replace("\r\n", "\n").Split('\n'))
+            {
+                // The on-device summary keeps its existing sanitized path aliases.
+                // Exported recent issues receive the same extra private-detail filtering as log tails.
+                string safe = line;
+                if (safe.StartsWith("[WARN] ", StringComparison.Ordinal) || safe.StartsWith("[ERROR] ", StringComparison.Ordinal))
+                {
+                    var detail = ExportPrivateDetail.Match(safe);
+                    if (detail.Success) safe = safe[..detail.Index] + "[redacted]";
+                }
+                bundle.AppendLine(safe);
+            }
             AppendSection("Current Log", currentLogPath, maxAppLogBytes);
+            foreach (var file in ListFiles().Where(file => !file.IsCrash && file.Name != Path.GetFileName(currentLogPath)).Take(2))
+                AppendSection("Previous Log", Path.Combine(LogDirectory, file.Name), Math.Min(maxAppLogBytes, 128 * 1024));
             foreach (var file in ListFiles().Where(file => file.IsCrash).Take(maxCrashFilesToInclude))
                 AppendSection("Crash Log", Path.Combine(LogDirectory, file.Name), maxCrashBytesEach);
             return bundle.ToString();
@@ -193,7 +207,7 @@ public sealed class AppLog
             {
                 bundle.AppendLine().AppendLine($"=== {title} ({Path.GetFileName(path)}) ===");
                 int start = bundle.Length;
-                var (available, truncated) = ReadTail(path, Math.Max(0, maxBytes), line => bundle.AppendLine(line));
+                var (available, truncated) = ReadTail(path, Math.Max(0, maxBytes), line => bundle.AppendLine(RedactLogLineForExport(line)));
                 if (!available)
                 {
                     bundle.Length = start;
@@ -270,6 +284,17 @@ public sealed class AppLog
         var detail = ExportPrivateDetail.Match(safe);
         if (detail.Success) safe = safe[..detail.Index] + "[redacted]";
         return safe;
+    }
+
+    // Explicit user-exported public catalogue metadata only. Strip unknown control text,
+    // private paths and secrets before exposing a bounded field in a diagnostic summary.
+    public string SanitizePublicMetadata(string? value)
+    {
+        string safe = Sanitize(value).Replace(';', ' ');
+        safe = string.Concat(safe.Where(character => !char.IsControl(character)));
+        var detail = ExportPrivateDetail.Match(safe);
+        if (detail.Success) safe = safe[..detail.Index] + "[redacted]";
+        return Limit(safe, 384);
     }
 
     public string BuildRedactedLogExport(IEnumerable<string> lines) =>

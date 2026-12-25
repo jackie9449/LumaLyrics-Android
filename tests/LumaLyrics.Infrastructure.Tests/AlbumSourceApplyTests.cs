@@ -391,14 +391,14 @@ public sealed class AlbumSourceApplyTests : IDisposable
     {
         public int Calls;
         public Action? During;
-        public bool Offline, Empty, NoTranslation;
+        public bool Offline, Empty, NoTranslation, ConfirmedInstrumental;
         public Task<IReadOnlyList<TranslationCandidate>> LookupAsync(Track t,CancellationToken token)
         {
             Calls++;
             During?.Invoke();
             if (Offline) throw new HttpRequestException();
             return Task.FromResult<IReadOnlyList<TranslationCandidate>>(Empty ? [] :
-                [Net(t) with { Translated = NoTranslation ? "" : Chinese }]);
+                [ConfirmedInstrumental ? Net(t) with { Original="", Translated="", Instrumental=true, InstrumentalEvidence=NetEaseRecording.NoLyricEvidence } : Net(t) with { Translated = NoTranslation ? "" : Chinese }]);
         }
         Task<IReadOnlyList<LyricsCandidate>> ILyricsProvider.LookupAsync(Track t,CancellationToken token)
         {
@@ -407,6 +407,20 @@ public sealed class AlbumSourceApplyTests : IDisposable
         }
     }
 
+    [Fact]
+    public async Task ConfirmedInstrumentalIsNotUnmatchedInTranslationOnlyOrOriginalBatch()
+    {
+        lyrics.Save(Song,"","test",false,true);
+        var preference=Set();
+        var translation=await Run(preference,TranslationOnly);
+        Assert.Equal(Instrumental,translation.Status);
+        Assert.Equal(0,stub.Calls);
+        stub.ConfirmedInstrumental=true;
+        var original=await Run(preference,LyricsAndTranslation);
+        Assert.Equal(Instrumental,original.Status);
+        Assert.True(lyrics.FindReadOnly(Song)!.Instrumental);
+        Assert.False(original.Updated);
+    }
     public AlbumSourceApplyTests()
     {
         Directory.CreateDirectory(Root);
