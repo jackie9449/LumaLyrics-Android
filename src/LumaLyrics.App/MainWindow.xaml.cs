@@ -65,13 +65,17 @@ public partial class MainWindow : Window
         RefreshMainTranslationToggle();
         SelectUiTheme(settings.UiTheme,false);
         coordinator.Updated+=RefreshAlbumControls;
+        coordinator.Updated+=RefreshBackgroundTasks;
+        coordinator.OfflineChanged+=RefreshBackgroundTasks;
         coordinator.AlbumApply.Changed+=RefreshAlbumControls;
         Closed+=(_,_)=>{
             coordinator.Updated-=RefreshAlbumControls;
+            coordinator.Updated-=RefreshBackgroundTasks;
+            coordinator.OfflineChanged-=RefreshBackgroundTasks;
             coordinator.AlbumApply.Changed-=RefreshAlbumControls;
             coordinator.Updated-=Update;
         };
-        RefreshAlbumControls();
+        RefreshAlbumControls();RefreshBackgroundTasks();
         coordinator.Updated+=Update; coordinator.DecodedArtworkChanged+=ApplyDecodedArtwork;
         // Timeline text/position must be ready for rendering, rather than waiting
         // behind ordinary input work at Background priority.

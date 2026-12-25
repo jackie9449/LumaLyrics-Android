@@ -13,6 +13,9 @@
     <Grid.RowDefinitions><RowDefinition Height="42"/><RowDefinition Height="*"/></Grid.RowDefinitions>
     <Grid Background="Transparent" MouseLeftButtonDown="TitleBarPressed" Margin="14,0,8,0">
      <StackPanel Orientation="Horizontal" VerticalAlignment="Center"><TextBlock Text="◒" Foreground="{DynamicResource AccentBrush}" FontSize="18" Margin="8,0,9,0"/><TextBlock Text="{local:Loc Text='浮光歌词'}" Foreground="{DynamicResource MutedBrush}" FontSize="11" VerticalAlignment="Center"/><TextBlock x:Name="BrandLatinSuffix" Text=" /  LumaLyrics" Foreground="{DynamicResource MutedBrush}" Opacity=".65" FontSize="10" VerticalAlignment="Center"/></StackPanel>
+     <Border x:Name="BackgroundTaskBar" Visibility="Collapsed" Margin="220,0,150,0" MaxWidth="720" VerticalAlignment="Center" BorderThickness="1" BorderBrush="{DynamicResource BorderBrush}" CornerRadius="{DynamicResource ControlRadius}" Padding="9,3">
+      <DockPanel><ProgressBar x:Name="BackgroundTaskFraction" DockPanel.Dock="Right" Width="60" Height="5" Maximum="1" Margin="8,0,0,0"/><TextBlock x:Name="BackgroundTaskText" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" FontSize="11" Foreground="{DynamicResource MutedBrush}"/></DockPanel>
+     </Border>
      <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
       <Button Content="&#xE921;" ContentTemplate="{StaticResource CaptionIconTemplate}" Style="{StaticResource IconButton}" ToolTip="{local:Loc Text='最小化'}" AutomationProperties.Name="{local:Loc Text='最小化'}" Click="MinimizeClicked" Height="32" Margin="0,4"/>
       <Button Content="&#xE922;" ContentTemplate="{StaticResource CaptionIconTemplate}" Style="{StaticResource IconButton}" ToolTip="{local:Loc Text='最大化或还原'}" AutomationProperties.Name="{local:Loc Text='最大化或还原'}" Click="MaximizeClicked" Height="32" Margin="0,4"/>
@@ -37,7 +40,7 @@
      <Grid x:Name="LyricsPage" Margin="28,14,30,18">
       <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
       <Grid x:Name="PlaybackHeader" MaxWidth="2080" Margin="0,0,0,20"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-       <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"><Button Content="{Binding LibraryLabel}" Click="LibraryClicked" ToolTip="{Binding Library}" FontSize="11" Padding="13,9"/><Button x:Name="OverlayToggle" Content="{local:Loc Text='桌面歌词'}" Click="ToggleOverlayClicked" ToolTip="Ctrl + Alt + L" Style="{StaticResource PrimaryButton}" FontSize="11" Padding="15,9" Margin="0"/></StackPanel>
+       <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center"><Button x:Name="AlbumPrecacheButton" Content="{local:Loc Text='预缓存本专辑'}" Click="AlbumPrecacheClicked" FontSize="11" Padding="13,9" ToolTip="{local:Loc Text='预缓存本机资料库已确认的当前专辑原词与现有译文'}"/><Button Content="{Binding LibraryLabel}" Click="LibraryClicked" ToolTip="{Binding Library}" FontSize="11" Padding="13,9"/><Button x:Name="OverlayToggle" Content="{local:Loc Text='桌面歌词'}" Click="ToggleOverlayClicked" ToolTip="Ctrl + Alt + L" Style="{StaticResource PrimaryButton}" FontSize="11" Padding="15,9" Margin="0"/></StackPanel>
       </Grid>
       <Grid x:Name="Body" Grid.Row="1" MaxWidth="2080">
        <Grid.ColumnDefinitions><ColumnDefinition x:Name="InfoColumn" Width="248"/><ColumnDefinition Width="*"/><ColumnDefinition x:Name="PlaybackQueueColumn" Width="296"/></Grid.ColumnDefinitions>

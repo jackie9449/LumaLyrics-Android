@@ -2,6 +2,15 @@
 
 每次完成改动，在此记录日期、改动范围、实际验证结果和仍待确认的事项。记录与改动一起提交到本地 Git。用 `git log --oneline -- docs/development-log.md` 查找对应提交。
 
+
+## 2026-12-25 · 桌面端 Batch 7：当前专辑预缓存、统一后台进度、精细筛选与单曲冷却
+
+- **实施范围**：接续本地 Batch 6 8f640b0，保持版本 1.4.0，无新增依赖、数据库架构迁移、Android 源码变更或 Apple Music API 完整模式。PlaybackAlbumPrecache 以本机原生确认清单和保留版本标识的唯一专辑匹配确定成员，验证来源/当前录音/成员后复用 PrepareWorkspaceAsync（原词及已有来源译文，不导出 agent 任务）；保留手动、可靠绑定及已有译文、沿用 lease/限流/前台礼让和锁，不明身份不启动。暂未加入本机资料库的流式专辑不作猜测。
+- **进度与筛选**：MainWindowBackgroundTasks 汇总原词、封面、译文、工作区、整专辑来源和离线机翻六类活动；单项显示实际已处理占比，多项显示条目与悬停明细，不混加分母。LibraryWorkspaceFilter 支持快速筛选和独立原词/中文/封面/冷却条件与搜索交集；精细筛选为可重置、显示条件数的弹出面板，保留隐藏选择及虚拟化。LyricsRepository.ResetLibraryRetry 事务中核验原生成员，只解除指定非 Cached/Manual 成员的 RetryUtc 与对应录音查询失败标记，保留绑定、偏移、译文和其他成员冷却；冷却截止时间纳入行评估缓存及界面定时刷新。
+- **验证**：最终 Release 构建 0 警告/0 错误；全量单测 **1941/1941**（Core 582、Infrastructure 1359；新增 3 项）。真实 WPF 隔离验收 **898/898 布尔检查**：--verify-batch7 17、--verify-batch-lyrics 16、--verify-translation-jobs 115、--verify-library-layout 337、--verify-localization 143、--verify-album-sources 203、--verify-lyric-acquisition 67；均退出 0，无失败文件。新夹具检查通过播放页按钮缓存所选专辑、保护外部专辑、不导出任务、进度与按钮守卫、组合筛选及实际右键解除；六主题 640×520 控件与底部按钮边界通过，实际查看窄窗和弹窗截图。分发隐私脚本通过 2 项合法夹具、80 项私有文件用例。
+- **未验证**：新功能在真实用户 Apple Music 播放/线上多源网络以及大型真实资料库下的长时性能；Android 未构建或实机测试，Windows 未打包，未推送。下一批为 Batch 8（独立沉浸歌词、单独主题字体、诊断搜索和逐行脱敏导出）。
+
+
 ## 2026-12-23 · 桌面端 Batch 6：悬浮歌词路线二 · 可选「真·液态光学折射」（`WDA_EXCLUDEFROMCAPTURE` + D3D11/DXGI + HLSL SDF 折射色散）
 
 - **改动范围**（直接实施，未调用 Codex，零新增 NuGet 依赖，零 `unsafe` 代码块，未改 `src/LumaLyrics.Android/` 与 `Directory.Build.props`）：

@@ -488,6 +488,23 @@ public sealed partial class LyricsRepository : ILyricsRepository, IDisposable
     {
         Execute("UPDATE LibraryTracks SET State=$state,Detail=$detail,LyricsKind=$kind,RetryUtc=$retry WHERE Active=1 AND Fingerprint=$f AND Source=$s AND PersistentId=$id",("$f",item.Track.Fingerprint),("$state",state),("$detail",detail),("$kind",kind),("$retry",state is "Cached" or "Manual" or "Pending"?null:DateTimeOffset.UtcNow.Add(state=="Error"?TimeSpan.FromMinutes(15):TimeSpan.FromDays(1)).ToString("O")),("$s",item.Source),("$id",item.PersistentId));
     }
+    public bool ResetLibraryRetry(LibraryQueueItem member)
+    {
+        using var transaction=db.BeginTransaction(deferred:false);
+        if(!IsCurrentLibraryMember(member))return false;
+        var binding=FindReadOnly(member.Track);
+        if(binding is not null && (binding.Manual || LibraryPrefetcher.QualityOf(binding,member.Track)))return false;
+        using var update=Command("""
+            UPDATE LibraryTracks SET RetryUtc=NULL,State='Pending',Detail=NULL
+            WHERE Source=$s AND PersistentId=$p AND Active=1 AND Fingerprint=$f
+              AND State NOT IN ('Cached','Manual') AND RetryUtc IS NOT NULL
+            """,("$s",member.Source),("$p",member.PersistentId),("$f",member.Track.Fingerprint));
+        if(update.ExecuteNonQuery()!=1)return false;
+        ClearFailure(member.Track);
+        transaction.Commit();
+        return true;
+    }
+
     public void ResetLibraryRetries()
     {
         using var transaction=db.BeginTransaction();

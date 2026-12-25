@@ -13,6 +13,8 @@ public sealed partial class PlaybackCoordinator
     internal long WorkspaceResultsRevision {get;private set;}
     internal IReadOnlySet<LibrarySongKey> WorkspacePendingLookup {get;private set;}=new HashSet<LibrarySongKey>(LibrarySongKey.Comparer);
     public bool WorkspaceBusy=>workspaceOperation is {IsCompleted:false};
+    internal int WorkspaceTotalCount {get;private set;}
+    internal int WorkspaceHandledCount {get;private set;}
     Task<LibraryWorkspaceSnapshot>? workspaceRead;LibraryWorkspaceCatalog? workspaceCatalog;string? workspaceReadSource;DateTime workspaceReadUntil;long workspaceEpoch,workspaceReadResultsRevision;
     void InvalidateWorkspace()=>workspaceReadUntil=DateTime.MinValue;
     public Task<LibraryWorkspaceSnapshot> ReadWorkspaceAsync(CancellationToken token,bool refresh=false)
@@ -39,7 +41,7 @@ public sealed partial class PlaybackCoordinator
         },linked.Token);
         if(disposed||expectedSource!=Settings.LibraryPath)return;InvalidateWorkspace();WorkspaceMessage=$"已同步 {count:N0} 首资料库歌曲。";Updated?.Invoke();
     }
-    public void PauseWorkspace()=>workspaceCancellation?.Cancel();
+    public void PauseWorkspace(){albumPrecacheCancellation?.Cancel();workspaceCancellation?.Cancel();}
     public Task PrepareWorkspaceAsync(IReadOnlyList<LibraryManagedSong> selected,bool retranslate,bool findExisting,bool prepareOriginal=true,bool exportAgent=true,bool includeArtwork=false)
     {
         if(WorkspaceBusy)throw new InvalidOperationException("已有准备工作，请等待或暂停。");
@@ -55,6 +57,8 @@ public sealed partial class PlaybackCoordinator
         var operation=CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         workspaceCancellation=operation;
         var token=operation.Token;
+        WorkspaceTotalCount=targets.Length;WorkspaceHandledCount=0;
+        WorkspaceMessage=$"正在准备 {targets.Length} 首歌曲…";
         workspaceOperation=Task.Run(async()=>
         {
             var stateLock=new object();
@@ -386,10 +390,11 @@ public sealed partial class PlaybackCoordinator
                         pendingSnapshot=done?new(LibrarySongKey.Comparer):new(pending,LibrarySongKey.Comparer);
                     }
                     if(disposed)return;
+                    int handledSnapshot=handled;
                     _=dispatcher.BeginInvoke(()=>
                     {
                         if(disposed || workspaceCancellation!=operation)return;
-                        WorkspaceMessage=message;
+                        WorkspaceMessage=message;WorkspaceHandledCount=handledSnapshot;
                         if(refresh)
                         {
                             WorkspacePendingLookup=pendingSnapshot!;
@@ -403,6 +408,11 @@ public sealed partial class PlaybackCoordinator
             }
         });
         _=ResumeLyricsPrefetchAfterWorkspaceAsync(workspaceOperation);
+        _=workspaceOperation.ContinueWith(_=>dispatcher.BeginInvoke(()=>
+        {
+            if(!disposed && workspaceCancellation==operation)Updated?.Invoke();
+        }),CancellationToken.None,TaskContinuationOptions.ExecuteSynchronously,TaskScheduler.Default);
+        Updated?.Invoke();
         return workspaceOperation;
     }
 

@@ -62,6 +62,10 @@ public partial class MainWindow
         {
             await VerifyLibraryManualLyricsAsync(directory,checks);File.WriteAllText(Path.Combine(directory,"ui-check.json"),JsonSerializer.Serialize(checks,new JsonSerializerOptions{WriteIndented=true}));return;
         }
+        if(Environment.GetCommandLineArgs().Contains("--verify-batch7"))
+        {
+            await VerifyBatch7Async(directory,checks);File.WriteAllText(Path.Combine(directory,"ui-check.json"),JsonSerializer.Serialize(checks,new JsonSerializerOptions{WriteIndented=true}));return;
+        }
         if(Environment.GetCommandLineArgs().Contains("--verify-batch-lyrics"))
         {
             await VerifyBatchLyricsAsync(directory,checks);File.WriteAllText(Path.Combine(directory,"ui-check.json"),JsonSerializer.Serialize(checks,new JsonSerializerOptions{WriteIndented=true}));return;

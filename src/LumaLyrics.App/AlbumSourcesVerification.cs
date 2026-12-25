@@ -348,7 +348,7 @@ public partial class MainWindow
             var list=panel.SongList;
             await AlbumWait(()=>list.Items.Count==1,"library list");
             preferences.UpdateLayout();
-            checks["library.structure"]=workspace.Navigation.Items.Count==4 && Descendants<ComboBox>(panel).Count()==1
+            checks["library.structure"]=workspace.Navigation.Items.Count==4 && Descendants<ComboBox>(panel).Count()==1 && panel.PreciseButton.IsVisible
                 && Descendants<TextBox>(panel).Count()==1;
             var row=(ListBoxItem)list.ItemContainerGenerator.ContainerFromIndex(0);
             var menu=row.ContextMenu!;
