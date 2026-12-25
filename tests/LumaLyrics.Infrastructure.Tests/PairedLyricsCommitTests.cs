@@ -84,6 +84,25 @@ public sealed class PairedLyricsCommitTests : IDisposable
     }
 
     [Fact]
+    public void KugouAutomaticEvidenceCannotPromoteOrReplaceManualBinding()
+    {
+        var prior = lyrics.Save(Song, Local, "fixture manual", true);
+        var proof = new CommunityOriginal("Kugou", "42", Song, TranslationAlignment.Hash(Original), Song.DurationMs)
+        {
+            Automatic = true, RecordingKey = new string('a', 32)
+        };
+        var json = JsonSerializer.Serialize(proof);
+        var proposed = new LyricsBinding("fixture", "", Original, "Kugou fixture", false, 0, false, false, json);
+        Assert.False(LibraryPrefetcher.QualityOf(proposed, Song));
+        Assert.False(translations.CommitPair(Song, PairedOriginalSnapshot.Capture(prior), null, Original,
+            "Kugou fixture", json, Text(), null, false, null, default));
+        var saved = lyrics.FindReadOnly(Song)!;
+        Assert.Equal(prior.Id, saved.Id);
+        Assert.Equal(Local, saved.Raw);
+        Assert.True(saved.Manual);
+    }
+
+    [Fact]
     public void CommitUpdatesBothStoresAndPreservesHistory()
     {
         Sql("lyrics.db", $"INSERT INTO LibraryTracks(Source,PersistentId,Fingerprint) VALUES('fixture','1','{Song.Fingerprint}'); INSERT INTO LookupFailures VALUES('{Song.Fingerprint}','fixture')");

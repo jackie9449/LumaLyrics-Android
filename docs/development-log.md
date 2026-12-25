@@ -4,6 +4,16 @@
 
 
 
+## 2026-12-25 · 桌面端 Batch 10：酷狗单语原词评估、Windows 1.5.0 与最终回归
+
+- **酷狗原词评估**：核对已有双语 KRC 实现及过去仅目录/候选列表的九首记录。现行匹配不能保证不同哈希的唯一录音，单语入口缺乏独立可靠时间轴证据，亦未确认官方独立歌词接口、访问/展示/缓存/备份许可及长期稳定性。仅查 [酷狗官方用户协议](https://m.kugou.com/html/agreement.html) 和 [曲库开放计划](https://www.kugou.com/musiclibrary_openplan/?from=pcweb) 等资料，不调用真实歌词接口或下载歌曲/歌词，不改变原词自动/手动链或已有双语功能。详见 [独立评估](kugou-original-evaluation.md)。新增8个合成回归用例：缺失语言轨/仅注音/全空译文等六组合不成原词候选；原词全未命中不请求酷狗；伪造自动凭证不能提升原词或覆盖手动绑定。
+- **版本及文档**：Directory.Build.props 1.5.0，Windows README/发布说明统一为未线上发布的 1.5.0 本地构建，保留此前1.4.0发布链接，不伪造1.5.0下载链接。发布脚本同时包含评估文档，保持默认系统玻璃及 opt-in GPU 折射、独立沉浸、播放器/队列/多屏及大库优化。禁止 Apple Music API 完整模式。Android 源码和 ApplicationDisplayVersion/ApplicationVersion 不改。
+- **测试夹具修正（非产品运行时改动）**：原托盘验证把 Shell_NotifyIconGetRect 无可见矩形当成注册失败。按 [Microsoft Shell_NotifyIconW](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shell_notifyiconw) 和 [通知区域说明](https://learn.microsoft.com/en-us/windows/win32/shell/notification-area)，改用仅对本测试自身既存图标、同一 HICON 的 NIM_MODIFY 成功/失败确认注册、释放、重建，另记录矩形 HRESULT/有效边界，不改固定/溢出偏好。实际首次注册 HResult=0/有矩形，释放后 NIM_MODIFY 拒绝，重建时 NIM_MODIFY 成功但矩形 HRESULT=1/不可用，恢复窗口及资源释放 15/15。手动歌词验收首轮因测试窗未获得系统前台超时，改为仅在拥有前台时发原生输入，否则以原有真正 WPF 路由事件/局部键盘状态夹具检验 Shift/Ctrl、右键、菜单及绑定；复测27/27，实际本轮使用 WPF 路由，未向其他窗口注入鼠标/按键。
+- **实际验证**：Windows Release 最终构建 0警告/0错误；全量 **1975/1975** 单测（Core585、Infrastructure1390），其中酷狗/QQ/双语/整专辑相关157/157。Android Debug x64 0警告/0错误，aapt 实查 APK package com.lumalyrics.android，versionName=1.3.36、versionCode=37；未安装。分发隐私2个合法夹具+80个私有文件案例通过。
+- **WPF 全量非交互验收**：**6510/6510** 布尔检查（39套，含组合套件，跨套重复检查按套件计）；batch9-players 15、overlay-monitors 12、shared-queue 10、batch8 29、batch7 18、album-sources 203、batch-lyrics 16、lyric-acquisition 67、lyric-timing 40、library-manual-lyrics 27、search-hints 84、offline-translation 47、runtime-performance 62、playback-clock 15、control-rendering 328、language-fonts 208、local-space 19、interaction-updates 70、localization 143、library-layout 337、library-tabs 289、library-workspace 115、seek-sliders 124、playlists 134、manual-lyrics 42、overlay-transport 101、theme-collection 43、tray-icon 15、responsive-layout 427、application-design 352、queue-reordering 27、diagnostics 102、playback-sidebar 207、playback-queue 54、translations 145、library-browser 113、appearance-interactions 25、overlay-suite 424、full 2021。首轮有两项验证环境边界修正，停止旧二进制的完整组合套件后，以最终程序重新运行，详见上文。检查多显示器选择、播放器状态、沉浸歌词等真实截图；含真实 GPU 玻璃检查。
+- **边界**：未运行要求用户真实鼠标/全局快捷键输入的 seek-input/shortcut-input，采用 seek-sliders 及原生注册/路由测试；未运行真实用户会话 live-clock、真实 Apple/非 Apple 播放长测、双屏热插拔/混合 DPI、真实 DRM/混合 GPU 与真实大型个人库长测，未改变真实个人资料或安装现有 Windows/Android。下一步在此提交基础上生成本地便携和安装包并单独记录版本/hash/启动验收；没有推送或发布。
+
+
 ## 2026-12-25 · 桌面端 Batch 9：多显示器、播放器管理、共享队列与大库筛选
 
 - **多显示器**：OverlayMonitorLayout / OverlayWindow.Monitors / OverlayMonitorPanel 复用单一悬浮窗，按 Windows 逻辑显示器 ID 保存工作区相对位置，迁移旧绝对坐标；常规设置立即移动或恢复当前目标默认位置。首选屏断开时临时回退且保留首选及旧位置，重连/布局调整按物理边界与最终 DPI 更新重新定位；保持显隐、锁定、点击穿透、原独立外观与 GPU 折射方案。关闭窗口释放操作与事件。

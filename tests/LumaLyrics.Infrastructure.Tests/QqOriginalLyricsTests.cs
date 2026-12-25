@@ -111,6 +111,23 @@ public sealed class QqOriginalLyricsTests
     }
 
     [Fact]
+    public async Task EmptyOriginalChainDoesNotProbeUnqualifiedKugou()
+    {
+        var secondary = new Secondary();
+        var http = new Fixture("empty");
+        using var lookup = new CommunityTranslationLookup(secondary, http);
+        using var provider = new ResilientLyricsProvider(new Primary(), secondary, community: lookup);
+        Assert.Empty(await provider.LookupAsync(Song, default));
+        Assert.NotEmpty(http.Queries);
+        Assert.Equal(0, http.LyricReads);
+        Assert.Equal(0, http.AmllReads);
+        // A manual original-only selector must not expose an unqualified source either.
+        http.Queries.Clear();
+        Assert.Empty(await provider.SearchManualAsync(Song, Song, "Kugou", default));
+        Assert.Empty(http.Queries);
+    }
+
+    [Fact]
     public async Task AcceptedNetEaseSkipsQq()
     {
         var secondary = new Secondary(hit: true);
@@ -226,7 +243,7 @@ public sealed class QqOriginalLyricsTests
                 Queries.Add(keyword);
                 bool localized = keyword.StartsWith("紙燈") || keyword.StartsWith("纸灯");
                 var track = localized ? Alias : Song;
-                if (mode == "simplified" && !keyword.StartsWith("纸灯"))
+                if (mode == "empty" || mode == "simplified" && !keyword.StartsWith("纸灯"))
                     return new { code = 0, data = new { song = new { list = Array.Empty<object>() } } };
                 int count = mode == "ambiguous" ? 14 : 1;
                 var list = Enumerable.Range(0, count).Select(i => new

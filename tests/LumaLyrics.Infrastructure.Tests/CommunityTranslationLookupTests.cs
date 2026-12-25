@@ -472,6 +472,35 @@ public sealed class CommunityTranslationLookupTests
         Assert.DoesNotContain("private-fixture", JsonSerializer.Serialize(pair));
     }
 
+    // Complete synthetic timed originals that carry no Chinese translation must
+    // not accidentally open the currently unqualified Kugou original path.
+    [Theory]
+    [InlineData("absent", false)]
+    [InlineData("absent", true)]
+    [InlineData("phonetic", false)]
+    [InlineData("phonetic", true)]
+    [InlineData("blank", false)]
+    [InlineData("blank", true)]
+    public async Task MonolingualKugouIsNotAnAlbumOriginalCandidate(string languageMode, bool includeTranslation)
+    {
+        var track = Song with { DurationMs = 10000 };
+        var handler = new StubHandler(request => request.Host switch
+        {
+            "mobiles.kugou.com" => Json(new { status = 1, data = new { info = new[] {
+                new { hash = new string('a', 32), songname = track.Title, singername = track.Artist, album_name = track.Album, duration = 10 } } } }),
+            "krcs.kugou.com" => Json(new { status = 200, candidates = new[] { new { id = "12", accesskey = "mock-only", duration = 10000,
+                song = track.Title, singer = track.Artist } } }),
+            "lyrics.kugou.com" => Json(new { status = 200, id = "12", fmt = "krc", content = Krc(true, 0, languageMode) }),
+            _ => throw new InvalidOperationException("Unexpected mock host")
+        });
+        using var lookup = new CommunityTranslationLookup(new EmptyNetEase(), handler);
+        var result = await lookup.FindAlbumPairForSourceAsync(track, CommunityTranslationSource.Kugou, includeTranslation, null, default);
+        Assert.Null(result.Original);
+        Assert.Null(result.Translation);
+        Assert.NotEqual(AlbumSourceLookupStatus.Found, result.Status);
+        Assert.Contains(handler.Requests, r => r.Host == "lyrics.kugou.com"); // Valid fixture reaches KRC parsing.
+    }
+
     [Fact]
     public async Task ManualQqWarnsAboutMissingVerseAndAutomaticSkipsEarlierPair()
     {
@@ -503,11 +532,13 @@ public sealed class CommunityTranslationLookupTests
         Assert.Equal(CommunityTranslationSource.QqMusic, Assert.Single(automatic.Candidates).Source);
     }
 
-    private static string Krc(bool complete, int offset)
+    private static string Krc(bool complete, int offset, string languageMode = "translated")
     {
         string[][] rows = complete ? [[], .. Chinese.Select(line => new[] { line.Replace("我", "&#25105;") })] : Chinese.Select(line => new[] { line }).ToArray();
-        var languages = JsonSerializer.Serialize(new { content = new[] { new { type = 1, lyricContent = rows } } });
-        string payload = $"[offset:{offset}]\r[language:{Base64(languages)}]\n[0,400]<0,300,0>Lyrics by: Sample\n" +
+        if (languageMode == "blank") rows = [[], [], [], []];
+        var languages = JsonSerializer.Serialize(new { content = new[] { new { type = languageMode == "phonetic" ? 0 : 1, lyricContent = rows } } });
+        string language = languageMode == "absent" ? "" : $"[language:{Base64(languages)}]\n";
+        string payload = $"[offset:{offset}]\r{language}[0,400]<0,300,0>Lyrics by: Sample\n" +
             string.Join("\n", Original.Select((line, index) => $"[{new[] { 1000, 4000, 8000 }[index]},500]<0,500,0>{line}"));
         payload = payload.Replace("We wait", "We can&apos;t wa&#105;t").Replace('\n', '\r');
         using var buffer = new MemoryStream();
