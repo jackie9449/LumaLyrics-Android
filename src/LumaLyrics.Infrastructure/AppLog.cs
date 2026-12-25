@@ -421,17 +421,27 @@ public sealed class AppLog
     {
         try
         {
-            Directory.CreateDirectory(LogDirectory);
             string prefix = entry.Prefix;
             int budget = (int)Math.Clamp(maxFileBytes - Utf8.GetByteCount(prefix + Environment.NewLine), 0, MessageBytes);
             string line = prefix + Limit(entry.Message, budget) + Environment.NewLine;
-            int bytes = Utf8.GetByteCount(line);
+            byte[] encoded = Utf8.GetBytes(line);
+            int bytes = encoded.Length;
             int index = activeDay == day ? activeIndex : 0;
-            var file = new FileInfo(AppPath(day, index));
-            while (file.Exists && file.Length > 0 && file.Length > maxFileBytes - bytes)
-                file = new FileInfo(AppPath(day, ++index));
-
-            File.AppendAllText(file.FullName, line, Utf8);
+            while (true)
+            {
+                string path = AppPath(day, index);
+                // Open once: inspect length on the same handle that receives the
+                // line. Keep synchronous durability/ordering, export and crash
+                // behavior; only create the directory when it actually vanished.
+                using var file = OpenAppend(path);
+                if (file.Length > 0 && file.Length > maxFileBytes - bytes)
+                {
+                    index++;
+                    continue;
+                }
+                file.Write(encoded);
+                break;
+            }
             bool changed = activeDay != day || activeIndex != index;
             activeDay = day;
             activeIndex = index;
@@ -439,6 +449,16 @@ public sealed class AppLog
             return changed;
         }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    FileStream OpenAppend(string path)
+    {
+        try { return new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read); }
+        catch (DirectoryNotFoundException)
+        {
+            Directory.CreateDirectory(LogDirectory);
+            return new FileStream(path, FileMode.Append, FileAccess.Write, FileShare.Read);
+        }
     }
 
     static string Day(DateTimeOffset time) => time.UtcDateTime.ToString("yyyyMMdd", CultureInfo.InvariantCulture);

@@ -78,7 +78,7 @@ internal static class AndroidData
     public static void Write<T>(string path, T value)
     {
         var temporary = path + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(value));
+        using (var file = File.Create(temporary)) JsonSerializer.Serialize(file, value);
         File.Move(temporary, path, overwrite: true);
     }
 }
@@ -526,9 +526,11 @@ public sealed partial class AndroidAppRuntime
 
     private static int NormalizeBlankHideSeconds(int seconds) => seconds == 0 ? 0 : Math.Clamp(seconds, 3, 60);
 
+    private readonly AtomicSettingsWriter settingsWriter = new();
+
     internal void PersistSettings()
     {
-        try { AndroidData.Write(settingsPath, Settings); }
+        try { settingsWriter.Write(settingsPath, Settings); }
         catch (Exception e) when (e is IOException or UnauthorizedAccessException) { Log.Warn("AndroidData", "Could not save settings.", e); }
     }
 

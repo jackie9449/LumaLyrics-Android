@@ -19,8 +19,16 @@ public sealed partial class TranslationRepository : IDisposable
     {
         if(!readOnly){PersonalLibraryArchive.EnsureOutsideSoftware(root);Directory.CreateDirectory(root);DataDirectoryConfiguration.ProtectFromGit(root);}
         db=new(new SqliteConnectionStringBuilder{DataSource=Path.Combine(root,"translations.db"),Mode=readOnly?SqliteOpenMode.ReadOnly:SqliteOpenMode.ReadWriteCreate,Pooling=false}.ToString());
+        try
+        {
         db.Open();using(var version=Command("PRAGMA user_version")){int v=Convert.ToInt32(version.ExecuteScalar());if(v>2 || readOnly&&v is not (1 or 2)){db.Dispose();throw new InvalidDataException("中文译文资料库版本不兼容，请升级浮光歌词。");}}
-        if(!readOnly){Execute("""
+        if(!readOnly){
+            Execute("PRAGMA foreign_keys=ON");
+            lock (RepositorySchemaStamp.InitializationGate)
+            {
+            if (!RepositorySchemaStamp.IsCurrent(db, 2, "translation-1"))
+            {
+            Execute("""
             PRAGMA foreign_keys=ON;
             PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS Translations(Fingerprint TEXT,SourceHash TEXT,Duration REAL,Title TEXT,Artist TEXT,Album TEXT,Content TEXT NOT NULL,Manual INTEGER DEFAULT 0,PRIMARY KEY(Fingerprint,SourceHash));
@@ -30,9 +38,14 @@ public sealed partial class TranslationRepository : IDisposable
             """);
             TranslationJobRepository.Migrate(db);
             Execute(AlbumSchema);
+            RepositorySchemaStamp.MarkCurrent(db, "translation-1");
+            }
+            }
         }
         albumsAvailable = !readOnly || LyricsSchemaLookup.HasTable(db,"AlbumSourcePreferences");
         appliedAvailable = !readOnly || LyricsSchemaLookup.HasTable(db,"AlbumAppliedTranslations");
+        }
+        catch { db.Dispose(); throw; }
     }
     SqliteCommand Command(string sql,params (string,object?)[] parameters)
     {var c=db.CreateCommand();c.CommandText=sql;foreach(var (key,value) in parameters)c.Parameters.AddWithValue(key,value??DBNull.Value);return c;}

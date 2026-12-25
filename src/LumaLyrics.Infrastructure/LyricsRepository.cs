@@ -15,9 +15,20 @@ public sealed partial class LyricsRepository : ILyricsRepository, IDisposable
     public LyricsRepository(string path,bool readOnly=false)
     {
         this.readOnly=readOnly;
-        db = new(new SqliteConnectionStringBuilder{DataSource=path,Mode=readOnly?SqliteOpenMode.ReadOnly:SqliteOpenMode.ReadWriteCreate}.ToString()); db.Open();
+        db = new(new SqliteConnectionStringBuilder{DataSource=path,Mode=readOnly?SqliteOpenMode.ReadOnly:SqliteOpenMode.ReadWriteCreate,Pooling=false}.ToString()); db.Open();
         albumAppliedBindingsAvailable=!readOnly || LyricsSchemaLookup.HasTable(db,"AlbumAppliedBindings");
         if(readOnly){using var check=db.CreateCommand();check.CommandText="PRAGMA user_version";if(Convert.ToInt32(check.ExecuteScalar())!=5)throw new InvalidDataException("原词库版本不兼容。");using var tables=db.CreateCommand();tables.CommandText="SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='LookupFailurePolicy'";failurePoliciesAvailable=Convert.ToInt32(tables.ExecuteScalar())==1;return;}
+        try
+        {
+        Execute("PRAGMA foreign_keys=ON");
+        lock (RepositorySchemaStamp.InitializationGate)
+        {
+        if (RepositorySchemaStamp.IsCurrent(db, 5, "lyrics-1") &&
+            Convert.ToInt32(Scalar("SELECT PolicyVersion FROM LyricsPolicyState WHERE Id=1")) == AutomaticLyricsMatcher.PolicyVersion)
+        {
+            failurePoliciesAvailable=true;
+            return;
+        }
         using(var version=db.CreateCommand())
         {
             version.CommandText="PRAGMA user_version";var old=Convert.ToInt32(version.ExecuteScalar());
@@ -77,7 +88,12 @@ public sealed partial class LyricsRepository : ILyricsRepository, IDisposable
             }
             policy.Commit();
         }
+        RepositorySchemaStamp.MarkCurrent(db, "lyrics-1");
+        }
+        }
+        catch { db.Dispose(); throw; }
     }
+    object? Scalar(string sql) { using var c=Command(sql); return c.ExecuteScalar(); }
     SqliteCommand Command(string sql, params (string, object?)[] parameters)
     {
         var c = db.CreateCommand(); c.CommandText = sql;

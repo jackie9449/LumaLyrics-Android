@@ -1490,6 +1490,10 @@ public sealed partial class MainActivity : Activity
                 runtime.Batch.LibraryRevision, runtime.LastImportStatus);
         };
         var listedProgress = trackListProgress();
+        var previewedProgress = listedProgress;
+        var cachedProgress = listedProgress;
+        IReadOnlyList<AndroidLibraryTrackRow>? renderedRows = null;
+        string? renderedFilter = null;
         string[] filterNames = ["待补齐", "重试", "动态", "纯音乐", "全部"];
         var filterButtons = new Button[filterNames.Length];
         for (int i = 0; i < filterNames.Length; i++)
@@ -1502,6 +1506,7 @@ public sealed partial class MainActivity : Activity
                 listScrollToTop = true;
                 rowStyles.Clear();
                 listBody.RemoveAllViews();
+                renderedRows = null;
                 RefreshTrackList();
             }, selected: () => libraryFilter == index, compact: true);
         }
@@ -1542,7 +1547,7 @@ public sealed partial class MainActivity : Activity
                 result.Text = runtime.LastImportStatus;
                 ReadCache(true);
             }
-            if (Sources[source] == "album" && previewAlbumTrack != runtime.Media.Latest?.Track) RefreshSourcePreview();
+            if (Sources[source] is "album" or "history" && previewAlbumTrack != runtime.Media.Latest?.Track) RefreshSourcePreview();
             if (listedProgress != trackListProgress()) RefreshTrackList();
         };
         batchRefresh = () =>
@@ -1557,8 +1562,15 @@ public sealed partial class MainActivity : Activity
             for (int i = 0; i < values.Length; i++) Set(counters[i], values[i].ToString());
             Set(status, p.Manual > 0 ? $"{p.Message}（含手动保留 {p.Manual} 首）" : p.Message);
             RefreshCaps();
-            RefreshSourcePreview();
-            ReadCache(force: !running || string.IsNullOrEmpty(summary.Text));
+            var currentProgress = trackListProgress();
+            if (previewedProgress != currentProgress)
+            {
+                previewedProgress = currentProgress;
+                RefreshSourcePreview();
+            }
+            bool progressChanged = cachedProgress != currentProgress;
+            cachedProgress = currentProgress;
+            ReadCache(force: (!running && progressChanged) || string.IsNullOrEmpty(summary.Text));
             if (listedProgress != trackListProgress()) RefreshTrackList();
         };
         batchRefresh();
@@ -1588,9 +1600,37 @@ public sealed partial class MainActivity : Activity
                 await Task.Delay(120, token);
                 var (rows, total) = await runtime.Batch.LoadLibraryTracksAsync(filter, token);
                 if (!resumed || IsDestroyed || listCts != request) return;
-                AndroidMotion.Reset(listBody);
-                rowStyles.Clear();
-                listBody.RemoveAllViews();
+                bool initial = renderedRows is null || renderedFilter != filter;
+                if (initial)
+                {
+                    AndroidMotion.Reset(listBody);
+                    rowStyles.Clear();
+                    listBody.RemoveAllViews();
+                }
+                var prior = initial ? Array.Empty<AndroidLibraryTrackRow>() : renderedRows!;
+                foreach (var change in OrderedRowChanges.Plan(prior, rows))
+                {
+                    switch (change.Kind)
+                    {
+                        case OrderedRowChangeKind.Remove:
+                            listBody.RemoveViewAt(change.Index);
+                            rowStyles.RemoveAt(change.Index);
+                            break;
+                        case OrderedRowChangeKind.Insert:
+                            AddTrackRow(rows[change.Index], change.Index);
+                            break;
+                        case OrderedRowChangeKind.Move:
+                            var card = listBody.GetChildAt(change.From)!;
+                            var apply = rowStyles[change.From];
+                            listBody.RemoveViewAt(change.From);
+                            rowStyles.RemoveAt(change.From);
+                            listBody.AddView(card, change.Index);
+                            rowStyles.Insert(change.Index, apply);
+                            break;
+                    }
+                }
+                renderedRows = rows.ToArray();
+                renderedFilter = filter;
                 bool hasRows = rows.Count > 0;
                 Show(emptyState, !hasRows);
                 Show(listScroll, hasRows);
@@ -1602,8 +1642,7 @@ public sealed partial class MainActivity : Activity
                 else
                 {
                     Set(listSummary, total > rows.Count ? $"共 {total} 首，显示前 {rows.Count} 首" : $"共 {total} 首");
-                    foreach (var row in rows) AddTrackRow(row);
-                    if (AndroidMotion.SystemEnabled) AndroidMotion.Enter(listBody, .78f, .995f, 0f, 0f, 150);
+                    if (initial && AndroidMotion.SystemEnabled) AndroidMotion.Enter(listBody, .78f, .995f, 0f, 0f, 150);
                 }
                 if (listScrollToTop) listScroll.ScrollTo(0, 0);
                 listScrollToTop = false;
@@ -1616,9 +1655,14 @@ public sealed partial class MainActivity : Activity
             }
         }
 
-        void AddTrackRow(AndroidLibraryTrackRow row)
+        void AddTrackRow(AndroidLibraryTrackRow row, int index)
         {
             var card = DetailFrame(listBody);
+            if (index != listBody.ChildCount - 1)
+            {
+                listBody.RemoveView(card);
+                listBody.AddView(card, index);
+            }
             Label(card, row.Track.Title, 14).SetTypeface(null, TypefaceStyle.Bold);
             var metadata = new[] { StatusLabel(row), row.Track.Artist, row.Track.Album };
             Label(card, string.Join(" · ", metadata.Where(s => s.Length > 0)), 13, muted: true);
@@ -1641,9 +1685,15 @@ public sealed partial class MainActivity : Activity
                 catch (Exception e) when (IsManualWriteFailure(e))
                 {
                     ReportManualWriteFailure(e);
-                    Enable(action, true);
-                    Enable(search, true);
-                    Enable(translation, true);
+                }
+                finally
+                {
+                    if (!IsDestroyed)
+                    {
+                        Enable(action, true);
+                        Enable(search, true);
+                        Enable(translation, true);
+                    }
                 }
             }, trackTheme: false);
             void ApplyStyle()
@@ -1653,7 +1703,7 @@ public sealed partial class MainActivity : Activity
                 theme.StyleButton(translation, ButtonTone.Ghost);
                 theme.StyleButton(action, ButtonTone.Ghost);
             }
-            rowStyles.Add(ApplyStyle);
+            rowStyles.Insert(index, ApplyStyle);
             ApplyStyle();
         }
 
@@ -1674,7 +1724,7 @@ public sealed partial class MainActivity : Activity
         async void RefreshSourcePreview()
         {
             if (!resumed) return;
-            if (Sources[source] == "album") previewAlbumTrack = runtime.Media.Latest?.Track;
+            if (Sources[source] is "album" or "history") previewAlbumTrack = runtime.Media.Latest?.Track;
             CancelSourcePreview();
             var preview = previewCts = new();
             try
