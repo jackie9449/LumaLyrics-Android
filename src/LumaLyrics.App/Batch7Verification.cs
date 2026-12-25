@@ -56,7 +56,10 @@ public partial class MainWindow
             preferences=new(coordinator,id=>SelectUiTheme(id,false)){Owner=this,Width=820,Height=640};
             preferences.Show();preferences.SelectLibrarySongs();var panel=preferences.Library.Songs;
             await panel.Reload(true);await WaitAsync(()=>panel.SongList.Items.Count==3);
-            panel.RetryFilter.SelectedIndex=1;panel.CoverFilter.SelectedIndex=1;
+            var firstRow=panel.SongList.Items.Cast<LibraryManagedSong>().Single(r=>r.Track==a);
+            panel.SelectKeys([firstRow.Key]);panel.RetryFilter.SelectedIndex=1;panel.CoverFilter.SelectedIndex=1;
+            checks["batch7.indexRetainsHiddenSelection"]=panel.SelectedSongs.Count==1 && panel.SelectedSongs[0].Key==firstRow.Key && panel.SongList.SelectedItems.Count==0;
+            panel.SelectKeys([]);
             checks["batch7.filtersCombine"]=panel.SongList.Items.Count==1 && ((LibraryManagedSong)panel.SongList.Items[0]).Track==other;
             preferences.UpdateLayout();
             var row=(ListBoxItem)panel.SongList.ItemContainerGenerator.ContainerFromIndex(0);

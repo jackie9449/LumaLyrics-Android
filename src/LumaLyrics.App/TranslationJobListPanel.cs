@@ -29,7 +29,7 @@ public sealed class TranslationJobListPanel:UserControl,IDisposable
     readonly System.Windows.Threading.DispatcherTimer searchDelay=new(){Interval=TimeSpan.FromMilliseconds(160)};
     readonly System.Windows.Threading.DispatcherTimer retryClock=new(){Interval=TimeSpan.FromSeconds(30)};
     readonly CancellationTokenSource stop=new();CancellationTokenSource? reading;long version;bool loading,disposed;
-    LibraryManagedSong[] rows=[];string? entry,lastRevision;bool lastBusy,manualLookupOpen;
+    LibraryManagedSong[] rows=[];LibraryWorkspaceSearchIndex? searchIndex;string? entry,lastRevision;bool lastBusy,manualLookupOpen;
     long lastResultsRevision;
     internal ListBox SongList=>songs;
     internal ComboBox QuickFilter=>filter;
@@ -227,7 +227,10 @@ public sealed class TranslationJobListPanel:UserControl,IDisposable
     internal async Task Reload(bool refresh=false)
     {
         if(disposed)return;reading?.Cancel();reading?.Dispose();reading=CancellationTokenSource.CreateLinkedTokenSource(stop.Token);var token=reading.Token;long request=++version;string? source=coordinator.Settings.LibraryPath;
-        try{var snapshot=await coordinator.ReadWorkspaceAsync(token,refresh);if(token.IsCancellationRequested||request!=version||source!=coordinator.Settings.LibraryPath)return;var latest=coordinator.WorkspaceBusy?entry:await Task.Run(()=>TranslationBatchExchange.LatestEntry(coordinator.DataRoot),token);if(disposed||token.IsCancellationRequested||request!=version||source!=coordinator.Settings.LibraryPath)return;rows=snapshot.Songs.Select(WithPendingLookup).ToArray();selection.IntersectWith(rows.Select(Key));entry=latest;ApplyFilter();SetStatus(coordinator.WorkspaceMessage+(string.IsNullOrWhiteSpace(snapshot.Message)?"":"\n"+snapshot.Message));}
+        try{var snapshot=await coordinator.ReadWorkspaceAsync(token,refresh);if(token.IsCancellationRequested||request!=version||source!=coordinator.Settings.LibraryPath)return;var latest=coordinator.WorkspaceBusy?entry:await Task.Run(()=>TranslationBatchExchange.LatestEntry(coordinator.DataRoot),token);if(disposed||token.IsCancellationRequested||request!=version||source!=coordinator.Settings.LibraryPath)return;var nextRows=snapshot.Songs.Select(WithPendingLookup).ToArray();
+            var nextIndex=await Task.Run(()=>new LibraryWorkspaceSearchIndex(nextRows,token),token);
+            if(disposed||token.IsCancellationRequested||request!=version||source!=coordinator.Settings.LibraryPath)return;
+            rows=nextRows;searchIndex=nextIndex;selection.IntersectWith(rows.Select(Key));entry=latest;ApplyFilter();SetStatus(coordinator.WorkspaceMessage+(string.IsNullOrWhiteSpace(snapshot.Message)?"":"\n"+snapshot.Message));}
         catch(OperationCanceledException){}catch(Exception e){if(!disposed&&request==version)status.Text=UiText.T("读取暂不可用，保留上次清单：")+UiText.Status(e.Message);}
     }
     LibraryManagedSong WithPendingLookup(LibraryManagedSong song)
@@ -242,7 +245,7 @@ public sealed class TranslationJobListPanel:UserControl,IDisposable
             chineseFilter.SelectedIndex>0?(LibraryChineseState)(chineseFilter.SelectedIndex-1):null,
             coverFilter.SelectedIndex>0?(LibraryCoverState)(coverFilter.SelectedIndex-1):null,
             retryFilter.SelectedIndex>0?retryFilter.SelectedIndex==1:null);
-        var shown=rows.Where(query.Matches).ToArray();
+        var shown=(searchIndex??=new(rows)).Find(query);
         loading=true;try{if(!songs.Items.Cast<LibraryManagedSong>().SequenceEqual(shown,ReferenceEqualityComparer.Instance))songs.ItemsSource=shown;var picked=shown.Where(r=>selection.Contains(Key(r))).ToArray();if(songs.SelectedItems.Count!=picked.Length||songs.SelectedItems.Cast<LibraryManagedSong>().Any(r=>!selection.Contains(Key(r))))songs.ApplySelection(picked);}finally{loading=false;}UpdateDetail();
     }
     void UpdateDetail(){var picked=rows.Where(r=>selection.Contains(Key(r))).ToArray();detail.Text=UiText.F($"已选 {picked.Length} 首 · 当前可见 {songs.Items.Count} 首 · 共 {rows.Length} 首")+(picked.Length==1?$"\n{picked[0].Track.Title} · {UiText.Status(picked[0].Status.OriginalLabel)} · {UiText.Status(picked[0].Status.ChineseLabel)}"+(string.IsNullOrWhiteSpace(picked[0].Status.Reason)?"":"\n"+UiText.Status(picked[0].Status.Reason))+(picked[0].Status.IsCoolingDown? "\n"+UiText.F($"查询冷却至 {picked[0].Status.RetryUtc!.Value.LocalDateTime:g}"):""):"");}

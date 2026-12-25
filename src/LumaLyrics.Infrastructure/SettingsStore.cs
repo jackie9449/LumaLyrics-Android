@@ -56,6 +56,8 @@ public sealed class AppSettings
     public double OverlayWidth { get; set; } = 820;
     public double? OverlayLeft { get; set; }
     public double? OverlayTop { get; set; }
+    public string? OverlayMonitor {get;set;}
+    public Dictionary<string,OverlayMonitorPlacement> OverlayMonitorPlacements {get;set;}=new(StringComparer.OrdinalIgnoreCase);
     public double? MainLeft { get; set; }
     public double? MainTop { get; set; }
     public bool OverlayVisible { get; set; } = true;
@@ -88,6 +90,7 @@ public sealed class SettingsStore
             string raw=File.ReadAllText(path);var settings=JsonSerializer.Deserialize<AppSettings>(raw)??new();
             if(!ArgosLanguages.IsSelection(settings.OfflineTranslationLanguage))settings.OfflineTranslationLanguage="auto";
             settings.OverlayBlankHideSeconds=OverlayBlankHidePolicy.NormalizeSeconds(settings.OverlayBlankHideSeconds);
+            settings.OverlayMonitorPlacements=OverlayMonitorLayout.Normalize(settings.OverlayMonitorPlacements);
             settings.DesktopMainLyricFonts=DesktopLyricTypography.NormalizeProfiles(settings.DesktopMainLyricFonts);
             settings.DesktopImmersiveFonts=DesktopLyricTypography.NormalizeProfiles(settings.DesktopImmersiveFonts);
             using var json=JsonDocument.Parse(raw);

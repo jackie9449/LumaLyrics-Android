@@ -134,7 +134,7 @@
            <StackPanel x:Name="EmptyState" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="390" Margin="14,0">
             <Border Width="62" Height="62" CornerRadius="22" Background="{DynamicResource AccentSoftBrush}" HorizontalAlignment="Center" Margin="0,0,0,22"><Viewbox Width="26" Height="26" IsHitTestVisible="False" HorizontalAlignment="Center" VerticalAlignment="Center"><Grid Width="24" Height="24"><Path Data="{StaticResource NavLyricsIcon}" Stroke="{DynamicResource AccentBrush}" StrokeThickness="1.85" StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"/></Grid></Viewbox></Border>
             <TextBlock Text="{local:Loc Text='等待播放'}" FontSize="25" FontWeight="SemiBold" TextAlignment="Center"/>
-            <TextBlock x:Name="EmptyHint" Text="{local:Loc Text='打开 Apple Music，播放你喜欢的歌'}" FontSize="12" Foreground="{DynamicResource MutedBrush}" TextAlignment="Center" TextWrapping="Wrap" LineHeight="23" Margin="0,15,0,23"/>
+            <TextBlock x:Name="EmptyHint" Text="{local:Loc Text='打开播放器，播放你喜欢的歌'}" FontSize="12" Foreground="{DynamicResource MutedBrush}" TextAlignment="Center" TextWrapping="Wrap" LineHeight="23" Margin="0,15,0,23"/>
             <Button Content="{local:Loc Text='＋  导入本地歌词'}" Click="ImportClicked" HorizontalAlignment="Center" Style="{StaticResource PrimaryButton}" Padding="19,11" Margin="0"/>
             <TextBlock Text="{local:Loc Text='也可以拖入 LRC / TXT 文件'}" FontSize="10" Foreground="{DynamicResource MutedBrush}" TextAlignment="Center" Margin="0,15,0,0"/>
            </StackPanel>

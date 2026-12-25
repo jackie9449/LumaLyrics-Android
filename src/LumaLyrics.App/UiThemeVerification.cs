@@ -62,6 +62,18 @@ public partial class MainWindow
         {
             await VerifyLibraryManualLyricsAsync(directory,checks);File.WriteAllText(Path.Combine(directory,"ui-check.json"),JsonSerializer.Serialize(checks,new JsonSerializerOptions{WriteIndented=true}));return;
         }
+        if(Environment.GetCommandLineArgs().Contains("--verify-overlay-monitors"))
+        {
+            await VerifyOverlayMonitorsAsync(directory,checks);File.WriteAllText(Path.Combine(directory,"ui-check.json"),JsonSerializer.Serialize(checks,new JsonSerializerOptions{WriteIndented=true}));return;
+        }
+        if(Environment.GetCommandLineArgs().Contains("--verify-shared-queue"))
+        {
+            await VerifySharedQueueAsync(checks);File.WriteAllText(Path.Combine(directory,"ui-check.json"),JsonSerializer.Serialize(checks,new JsonSerializerOptions{WriteIndented=true}));return;
+        }
+        if(Environment.GetCommandLineArgs().Contains("--verify-batch9-players"))
+        {
+            await VerifyBatch9PlayersAsync(directory,checks);File.WriteAllText(Path.Combine(directory,"ui-check.json"),JsonSerializer.Serialize(checks,new JsonSerializerOptions{WriteIndented=true}));return;
+        }
         if(Environment.GetCommandLineArgs().Contains("--verify-batch8"))
         {
             await VerifyBatch8Async(directory,checks);File.WriteAllText(Path.Combine(directory,"ui-check.json"),JsonSerializer.Serialize(checks,new JsonSerializerOptions{WriteIndented=true}));return;

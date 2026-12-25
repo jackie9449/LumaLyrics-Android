@@ -335,7 +335,20 @@ public sealed partial class PlaybackCoordinator : IAsyncDisposable
     }
     public double? Position => clock.PositionMs;
     public PositionQuality Quality => clock.Quality;
-    void QueueSnapshot(PlaybackSnapshot? snapshot)=>dispatcher.BeginInvoke(()=>Receive(snapshot));
+    void QueueSnapshot(PlaybackSnapshot? snapshot)
+    {
+        long preference=Source.PreferenceRevision;
+        dispatcher.BeginInvoke(()=>
+        {
+            // Dispatcher work queued before a player change is not authority
+            // to restore the old recording or restart its provider lookups.
+            if(disposed || Source.PreferenceRevision!=preference)return;
+            var latest=Source.Latest;
+            if(latest is null){if(snapshot is null)Receive(null);return;}
+            if(Source.SelectedId!=latest.SessionId || snapshot is null || !PlaybackSeeking.SameRecording(snapshot,latest))return;
+            Receive(latest);
+        });
+    }
     void Receive(PlaybackSnapshot? s)
     {
         if (disposed) return;
@@ -348,7 +361,8 @@ public sealed partial class PlaybackCoordinator : IAsyncDisposable
             CancelPlaybackTranslation();
             pendingTrackPreference=null;
             lookup?.Cancel(); NextRequest(); Document = null; Binding = null; Candidates = [];Translation=null;
-            LyricsStatus = s is null ? "等待 Apple Music；也可以手动查找和导入" : "正在查找歌词…";
+            LyricsStatus = s is null ? "等待播放器；也可以手动查找和导入" : "正在查找歌词…";
+            AppleOriginalStatus=PlaybackSessions.IsApple(s?.SessionId)?"只读取已展开的 Apple Music 动态歌词；不会自动打开原生窗口或面板。":"原词校对与原生歌词读取仅支持已连接的 Apple Music。";
             Interlocked.Increment(ref artworkRequestVersion);
             PublishArtwork(null,DecodedArtwork.Empty);
             if (s is not null) { _ = LookupAsync(false); _ = LoadArtworkAsync(s); }
@@ -451,7 +465,7 @@ public sealed partial class PlaybackCoordinator : IAsyncDisposable
             if(cached is {Manual:true}){AppleOriginalStatus="已保留当前歌曲的手动歌词绑定。";Apply(cached);return;}
             if(!force && cached is not null && LibraryPrefetcher.QualityOf(cached,s.Track)){Apply(cached);return;}
             if(cached?.StaticFallback==true && cached.Id!=Binding?.Id)Apply(cached);
-            if(Settings.AppleMusicOriginalLyrics)
+            if(Settings.AppleMusicOriginalLyrics && PlaybackSessions.IsApple(s.SessionId))
             {
                 AppleOriginalStatus="正在检查 Apple Music 已加载的原词…";Updated?.Invoke();
                 var native=await appleOriginals.ReadAsync(s,()=>Source.Latest,token);
@@ -626,13 +640,14 @@ public sealed partial class PlaybackCoordinator : IAsyncDisposable
     {
         clock.Invalidate();
         try{await Source.ReconnectAsync();}
-        catch(Exception e){store.Logger.Warn("Playback","Could not reconnect to the media session",e);LyricsStatus="重新连接失败，请确认 Apple Music 已打开";Updated?.Invoke();}
+        catch(Exception e){store.Logger.Warn("Playback","Could not reconnect to the media session",e);LyricsStatus="重新连接失败，请确认播放器已打开";Updated?.Invoke();}
     }
     public void Resume() => _ = ReconnectAsync();
     public async ValueTask DisposeAsync()
     {
         if(disposed)return;
         disposed=true;
+        playerPreferenceCancellation.Cancel();playerPreferenceCancellation.Dispose();
         albumRunner.SuspendForShutdown();
         CancelPlaybackTranslation();
         lookupRetry.Stop();lookup?.Cancel();PauseLibraryPrefetch();translationCancellation?.Cancel();lifetime.Cancel();await StopOfflineAsync();await Source.DisposeAsync();

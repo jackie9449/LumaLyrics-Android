@@ -67,6 +67,7 @@ public sealed class SettingsWindow : Window
         Closing+=(_,_)=>{closingSettings=true;overlayEditor?.Close();};
 
         var general=new StackPanel();
+        general.Children.Add(new PlayerSessionsPanel(coordinator));
         general.Children.Add(Text(UiText.T("常规选项修改后，点击下方“保存常规设置”。"),12));
         var nativeOriginal=DialogUi.Check(general,UiText.T("优先获取 Apple Music 已加载的原语言歌词（本机只读）"),settings.AppleMusicOriginalLyrics);
         general.Children.Add(Text(UiText.T("先在 Apple Music 展开当前歌曲的动态歌词，再重新查词。只接收可核对的时间轴；后台不会打开原生窗口或歌词面板。已有可靠缓存与手动绑定优先保留。"),12));
@@ -79,6 +80,7 @@ public sealed class SettingsWindow : Window
         var close=DialogUi.Check(general,UiText.T("关闭主窗口后继续在托盘运行"),settings.CloseToTray);
         var reduce=DialogUi.Check(general,UiText.T("减少界面动画（含歌词切换）"),settings.ReduceMotion);
         var fade=DialogUi.Check(general,UiText.T("暂停 10 秒后淡出悬浮歌词"),settings.FadeOnPause);
+        general.Children.Add(new OverlayMonitorPanel(()=>Owner as MainWindow));
         var blankHideLabel=Text(UiText.T("短暂器乐段隐藏阈值"),12);blankHideLabel.Margin=new(0,4,0,4);general.Children.Add(blankHideLabel);
         var blankHide=new ComboBox{SelectedValuePath="Tag",Margin=new(0,0,0,8),MinWidth=160,HorizontalAlignment=HorizontalAlignment.Left};
         AutomationProperties.SetName(blankHide,UiText.T("短暂器乐段隐藏阈值"));

@@ -319,7 +319,7 @@ public sealed class DiagnosticsWindow : Window
         ThemeManager.Bind(logStatus, TextBlock.ForegroundProperty, "MutedBrush");
         void Refresh()
         {
-            var s=c.Snapshot;text.Text=UiText.F($"系统：{Environment.OSVersion}\n来源：{s?.SessionId ?? UiText.T("未发现 Apple Music")}\n会话代次：{s?.Generation} / 曲目修订：{s?.Revision}\n原始位置：{s?.PositionMs} ms\n时间轴更新：{s?.TimelineUtc:O}\n插值位置：{c.Position:F0} ms\n快照年龄：{(s is null?0:System.Diagnostics.Stopwatch.GetElapsedTime(s.MonotonicTicks).TotalMilliseconds):F0} ms\n歌词偏移（文件 / 歌曲 / 全局）：{c.Document?.FileOffsetMs} / {c.Binding?.OffsetMs} / {c.Settings.GlobalOffsetMs} ms\n质量：{c.Quality}\nSeek：{s?.CanSeek}\n快捷键：{UiText.Status(hotkeyError ?? UiText.T("已注册"))}\n数据目录：{store.Root}\n歌词状态：{UiText.Status(c.LyricsStatus)}");
+            var s=c.Snapshot;text.Text=UiText.F($"系统：{Environment.OSVersion}\n来源：{s?.SessionId ?? UiText.T("等待可用播放器")}\n会话代次：{s?.Generation} / 曲目修订：{s?.Revision}\n原始位置：{s?.PositionMs} ms\n时间轴更新：{s?.TimelineUtc:O}\n插值位置：{c.Position:F0} ms\n快照年龄：{(s is null?0:System.Diagnostics.Stopwatch.GetElapsedTime(s.MonotonicTicks).TotalMilliseconds):F0} ms\n歌词偏移（文件 / 歌曲 / 全局）：{c.Document?.FileOffsetMs} / {c.Binding?.OffsetMs} / {c.Settings.GlobalOffsetMs} ms\n质量：{c.Quality}\nSeek：{s?.CanSeek}\n快捷键：{UiText.Status(hotkeyError ?? UiText.T("已注册"))}\n数据目录：{store.Root}\n歌词状态：{UiText.Status(c.LyricsStatus)}");
             var recent = store.Logger.RecentIssues();
             issues.Text = recent.Count == 0 ? UiText.T("暂无错误或告警") : string.Join(Environment.NewLine, recent.Reverse());
             FilteredLogs?.RefreshFiles();
@@ -329,10 +329,8 @@ public sealed class DiagnosticsWindow : Window
                 : UiText.F($"详细日志已关闭 · {fileName}");
         }
         Refresh();
-        var sources=DialogUi.Choice(mediaCard,UiText.T("可用媒体来源（只在明确选择时切换）"),c.Source.SessionIds.ToArray(),c.Source.SelectedId ?? "");
+        mediaCard.Children.Add(new PlayerSessionsPanel(c));
         var mediaActions = DialogUi.ActionRow(mediaCard);
-        DialogUi.ActionButton(mediaActions,UiText.T("使用所选来源"),async()=>{if(sources.SelectedItem is string id){c.Settings.PreferredSession=id;c.SaveSettings();await c.Source.SelectAsync(id);Refresh();}});
-        DialogUi.ActionButton(mediaActions,UiText.T("重新连接"),async()=>{await c.ReconnectAsync();Refresh();});
         DialogUi.ActionButton(mediaActions,UiText.T("刷新诊断"),Refresh);
 
         var logCard = DialogUi.Card(p, UiText.T("日志与排障"));

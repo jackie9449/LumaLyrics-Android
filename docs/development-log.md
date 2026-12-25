@@ -4,6 +4,16 @@
 
 
 
+## 2026-12-25 · 桌面端 Batch 9：多显示器、播放器管理、共享队列与大库筛选
+
+- **多显示器**：OverlayMonitorLayout / OverlayWindow.Monitors / OverlayMonitorPanel 复用单一悬浮窗，按 Windows 逻辑显示器 ID 保存工作区相对位置，迁移旧绝对坐标；常规设置立即移动或恢复当前目标默认位置。首选屏断开时临时回退且保留首选及旧位置，重连/布局调整按物理边界与最终 DPI 更新重新定位；保持显隐、锁定、点击穿透、原独立外观与 GPU 折射方案。关闭窗口释放操作与事件。
+- **多播放器**：PlaybackSessions 与 GsmtcPlaybackSource 支持自动 Apple Music 优先、否则 Windows 当前/可用会话；固定准确 ID 断开等待，不转发给别的播放器。源选择和原生控制使用代次/录音复核、偏好切换取消、命令发出与选源顺序保护、Dispatcher 旧快照拒绝。常规与诊断共同提供选择和能力；非 Apple 播放、暂停、上一首、下一首、跳转按 GSMTC 和时间轴实际能力，禁止 Apple 原生队列/资料库点播/插播/原词读取及校对；本机目录浏览、缓存、歌词绑定和译文管理保留。自动选源不写入固定 Apple 偏好。Apple native handoff 仍按原有实际路径确认。
+- **双队列**：SharedQueueSnapshots 与 AppleMusicSharedQueue 共享在途读取及最长 5 秒展示快照，保留原生顺序、完整/部分标记和重复 occurrence；显式刷新、录音/会话改变、任何原生命令开始及结束都会失效，页面离开或最小化取消独立等待，最后消费者离开取消提供者，旧读取即使忽略取消也不能发布。播放、插播、拖动仍独立重新读取和核验；已接受插播串行，显式播放器偏好变化时取消旧会话排队任务。
+- **索引缓存**：NormalizedLibrarySearchIndex 对歌曲、专辑、歌单元数据归一化一次，复用前缀收窄及最近 4 个查询结果；目录准备移离 Dispatcher，刷新/切换来源后用新快照，取消旧构建。LibraryWorkspaceSearchIndex 组合原词、中文、封面、快捷状态桶与当前文化的搜索结果，冷却截止仍按当前时间判断；选中但当前隐藏的曲目保留，歌单原始位置与重复曲目不合并。5 万合成行对照原筛选逻辑通过，含文化、重载、冷却过期和取消测试；实际 WPF 浏览验证 3003 首测试库。
+- **验证**：最终 Windows Release 0 警告/0 错误；全量单测 **1967/1967**（Core 585、Infrastructure 1382）。实际 WPF 隔离套件 **2421/2421** 布尔检查（按套件计，旧套件有共同检查）：responsive-layout 427, overlay-suite 424, queue-reordering 27, library-browser 113, playback-queue 54, overlay-monitors 12, playlists 134, batch7 18, translations 145, seek-sliders 124, local-space 19, batch8 29, localization 143, library-workspace 115, batch9-players 15, shared-queue 10, playback-sidebar 207, runtime-performance 62, control-rendering 328, playback-clock 15。首次目录验证固定 200 ms 未等到后台索引准备完成，改为等待真实目录出现后重新执行，113/113；旧时钟夹具的合成快照被新来源门禁按设计拒绝，改为隔离夹具直接走 Dispatcher 部分，实际过期来源拒绝单独验收；实际查看监视器设置、通用播放器能力与音乐库六主题相关截图。直接鼠标/键盘 seek-input 需交互，未操作用户桌面，主动停止该测试；独立 seek-sliders 124/124 通过。Android Debug x64 共享兼容编译 0 警告/0 错误，未安装。分发隐私通过 2 项合法夹具与 80 项私有文件用例。
+- **边界**：本机仅一个显示器，断开回退和混合坐标通过模拟策略/单屏验证，不宣称真实双屏热插拔、混合 DPI 或混合 GPU。播放器与双队列 WPF 使用隔离模拟媒体/原生提供者，未真实操控用户 Apple Music 或第三方播放器；未在真实大型个人库长测。未改 Android 源码或版本、没有新增依赖、未打包/推送。下一步 Batch 10：酷狗单语原词评估（排除 Apple Music API 完整模式）、全量回归、Windows 统一升 1.5.0、更新发布记录和 Windows README。
+
+
 ## 2026-12-25 · 桌面端 Batch 8：独立沉浸歌词窗、主题独立字体、日志搜索与逐行脱敏
 
 - **独立沉浸歌词**：MainWindowImmersiveLyrics / ImmersiveLyricsWindow 使用既有 PlaybackCoordinator 时间轴和显示用简繁/译文数组，不另查词、不改变绑定偏移。无边框最大化独立窗口，滚动居中当前行，保留静态词可读性、纯音乐空白、翻译开关联动；滚轮人工浏览后可回当前行，播放控制、空格、Esc 和 A−/A+，退出不关闭主窗/悬浮歌词。切行仅刷新旧/新行强调，窗口关闭释放引用；边缘渐隐保留主题色。

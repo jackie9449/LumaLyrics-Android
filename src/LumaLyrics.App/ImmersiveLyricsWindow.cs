@@ -91,8 +91,8 @@ internal sealed class ImmersiveLyricsWindow:Window
     void ManualBrowse(){if(document?.IsSynced!=true||activeIndex<0)return;manualUntil=DateTime.UtcNow.AddSeconds(6);back.Visibility=Visibility.Visible;}
     async Task Control(string action)
     {
-        if(closed)return;
-        try{if(!await coordinator.Source.ControlAsync(action)&&!closed)LocalizedMessageBox.Show(this,UiText.T("播放器未接受此操作。"));}
+        if(closed || coordinator.Snapshot is not { } expected)return;
+        try{if(!await coordinator.Source.ControlAsync(action,expected:expected)&&!closed)LocalizedMessageBox.Show(this,UiText.T("播放器未接受此操作。"));}
         catch(Exception){if(!closed)LocalizedMessageBox.Show(this,UiText.T("播放器未接受此操作。"));}
     }
     internal void AdjustSize(double delta)

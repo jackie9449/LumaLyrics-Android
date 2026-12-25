@@ -58,7 +58,7 @@ public partial class MainWindow : Window
         ChineseScriptHost.Content=ChineseScriptDisplay.CreateSelector(coordinator);
         FooterActions.SizeChanged+=(_,_)=>ApplyFooterLayout();
         playbackBridge=new(coordinator, log:store.Logger, diagnosticStep:LogHandoffStep);
-        playbackSidebar=new(this,PlaybackQueueHost,playbackBridge.ReadQueueAsync,token=>Task.Run(()=>new MusicLibraryCatalog(store.Root,settings.LibraryPath).Load(token),token),()=>_=ShowMusicLibraryAsync(),()=>playbackBridge.IsBusy,playbackBridge.PlayQueueAsync,()=>{if(IsVisible && WindowState!=WindowState.Minimized)Activate();},playbackBridge.ReorderQueueAsync);PlaybackQueueHost.Child=playbackSidebar.View;playbackBridge.HandoffCompleted+=playbackSidebar.RequestRefresh;SetPlaybackQueueVisible(settings.ShowPlaybackQueue,false);
+        playbackSidebar=new(this,PlaybackQueueHost,playbackBridge.ReadSharedQueueAsync,token=>Task.Run(()=>new MusicLibraryCatalog(store.Root,settings.LibraryPath).Load(token),token),()=>_=ShowMusicLibraryAsync(),()=>playbackBridge.IsBusy,playbackBridge.PlayQueueAsync,()=>{if(IsVisible && WindowState!=WindowState.Minimized)Activate();},playbackBridge.ReorderQueueAsync,playbackBridge.InvalidateSharedQueue);PlaybackQueueHost.Child=playbackSidebar.View;playbackBridge.HandoffStarting+=SharedQueueHandoffStarted;playbackBridge.HandoffCompleted+=SharedQueueHandoffCompleted;SetPlaybackQueueVisible(settings.ShowPlaybackQueue,false);
         ArtworkBorder.SizeChanged+=(_,_)=>ClipArtwork();Body.SizeChanged+=(_,_)=>ApplyPlaybackLayout();
         ArtworkMat.SizeChanged+=(_,_)=>ClipArtwork();
         overlay=new(this,vm,settings);
@@ -186,8 +186,8 @@ public partial class MainWindow : Window
         lastDisplayedDurSec=long.MinValue;
         lastQualityKind=-1;
         var s=coordinator.Snapshot;
-        vm.Title=coordinator.ActiveTrack?.Title is {Length:>0} t?t:UiText.T("等待播放");vm.Artist=s is null?coordinator.ManualTrack is { } mt?UiText.F($"{mt.Artist} · {mt.Album} · 手动浏览"):UiText.T("打开 Apple Music，播放你喜欢的歌"):$"{s.Track.Artist} · {s.Track.Album}";
-        vm.Status=s is null?UiText.T("等待 Apple Music"):UiText.F($"已连接 · {(s.Status==PlayState.Playing?UiText.T("正在播放"):s.Status==PlayState.Paused?UiText.T("已暂停"):UiText.T("已停止"))}");
+        vm.Title=coordinator.ActiveTrack?.Title is {Length:>0} t?t:UiText.T("等待播放");vm.Artist=s is null?coordinator.ManualTrack is { } mt?UiText.F($"{mt.Artist} · {mt.Album} · 手动浏览"):UiText.T("打开播放器，播放你喜欢的歌"):$"{s.Track.Artist} · {s.Track.Album}";
+        vm.Status=s is null?UiText.T("等待可用播放器"):UiText.F($"已连接 · {(s.Status==PlayState.Playing?UiText.T("正在播放"):s.Status==PlayState.Paused?UiText.T("已暂停"):UiText.T("已停止"))}")+" · "+(PlaybackSessions.IsApple(s.SessionId)?"Apple Music":s.SessionId);
         UpdateSeekCapability(s);ValidateSeek(s);
         vm.CanPlay=s is not null && (s.Status==PlayState.Playing?s.CanPause:s.CanPlay); vm.CanNext=s?.CanNext==true;vm.CanPrevious=s?.CanPrevious==true;vm.CanSeek=CanSeek(s);
         vm.IsPlaying=s?.Status==PlayState.Playing;
@@ -198,6 +198,7 @@ public partial class MainWindow : Window
         ChineseScriptHost.Visibility=ChineseScriptVisibility.ShouldShow(coordinator.Document,settings.ShowChineseTranslation)?Visibility.Visible:Visibility.Collapsed;
         ApplyFooterLayout();
         vm.Library=UiText.Status(coordinator.LibraryStatus.ToString())+"\n"+UiText.Status(coordinator.ArtworkStatus.ToString());
+        if(playbackBridge.ObserveSharedQueueContext()){playbackSidebar.SharedQueueInvalidated(true);musicLibrary?.SharedQueueInvalidated(true);}
         musicLibrary?.SetNowPlaying(coordinator.ActiveTrack,s?.Status==PlayState.Playing);
         musicLibrary?.ObserveArtworkProgress(coordinator.ArtworkStatus);
         playbackSidebar.ObserveTrack(coordinator.ActiveTrack);playbackSidebar.ObserveArtwork(coordinator.ArtworkStatus);
@@ -481,12 +482,12 @@ public partial class MainWindow : Window
         ApplyPlaybackLayout();
     }
     public void Restore() {Show();WindowState=WindowState.Normal;Activate();NativeWindow.ClampVisible(this);}
-    public void ToggleOverlay() {if(overlay.IsVisible)overlay.Hide();else {overlay.Show();NativeWindow.ClampVisible(overlay);}settings.OverlayVisible=overlay.IsVisible;coordinator.SaveSettings();}
+    public void ToggleOverlay() {if(overlay.IsVisible)overlay.Hide();else {overlay.Show();overlay.HandleDisplayChanged();overlay.EnsureVisibleBounds();}settings.OverlayVisible=overlay.IsVisible;coordinator.SaveSettings();}
     void ToggleOverlayClicked(object s,RoutedEventArgs e)=>ToggleOverlay();
     async void PlayClicked(object s,RoutedEventArgs e)=>await ControlAsync(coordinator.Snapshot?.Status==PlayState.Playing?"pause":"play");
     async void NextClicked(object s,RoutedEventArgs e)=>await ControlAsync("next");
     async void PreviousClicked(object s,RoutedEventArgs e)=>await ControlAsync("previous");
-    async Task ControlAsync(string action,double? position=null) {if(!await coordinator.Source.ControlAsync(action,position))MessageBox.Show(this,UiText.T("播放器未接受此操作。"),UiText.T("浮光歌词"));}
+    async Task ControlAsync(string action,double? position=null) {if(coordinator.Snapshot is not { } expected)return;if(!await coordinator.Source.ControlAsync(action,position,expected))MessageBox.Show(this,UiText.T("播放器未接受此操作。"),UiText.T("浮光歌词"));}
     internal async Task ControlOverlayPlaybackAsync(string action)
     {
         var snapshot=coordinator.Snapshot;if(snapshot is null)return;
@@ -546,7 +547,7 @@ public partial class MainWindow : Window
         if(preferences.IsVisible)preferences.Activate();
     }
     void PowerModeChanged(object s,PowerModeChangedEventArgs e) {if(e.Mode==PowerModes.Resume)Dispatcher.BeginInvoke(()=>coordinator.Resume());}
-    void DisplayChanged(object? s,EventArgs e)=>Dispatcher.BeginInvoke(()=>{NativeWindow.ClampVisible(this);overlay.EnsureVisibleBounds();});
+    void DisplayChanged(object? s,EventArgs e)=>Dispatcher.BeginInvoke(()=>{if(quitting)return;NativeWindow.ClampVisible(this);overlay.HandleDisplayChanged();});
     void OnClosing(object? s,CancelEventArgs e) {if(quitting)return;e.Cancel=true;if(settings.CloseToTray && CanRecoverOverlay){Hide();coordinator.SaveSettings();}else _=QuitAsync();}
     public async Task QuitAsync()
     {
@@ -555,7 +556,7 @@ public partial class MainWindow : Window
         ++artworkFadeVersion;ArtworkOutgoing.BeginAnimation(OpacityProperty,null);ArtworkOutgoing.Source=null;
         StopLyricScrollAnimation();
         for(int i=0;i<lyricBlocks.Count;i++)ClearLyricRowClocks(lyricBlocks[i],translationBlocks[i]);
-        playbackBridge.HandoffCompleted-=playbackSidebar.RequestRefresh;playbackSidebar.Dispose();musicLibrary?.Dispose();appearanceWindow?.Close();CloseEmbeddedPage();settingsWindow?.Close();immersiveWindow?.Close();overlay.Close();await coordinator.DisposeAsync();Close();System.Windows.Application.Current.Shutdown();
+        playbackBridge.HandoffStarting-=SharedQueueHandoffStarted;playbackBridge.HandoffCompleted-=SharedQueueHandoffCompleted;playbackSidebar.Dispose();musicLibrary?.Dispose();playbackBridge.DisposeSharedQueue();appearanceWindow?.Close();CloseEmbeddedPage();settingsWindow?.Close();immersiveWindow?.Close();overlay.Close();await coordinator.DisposeAsync();Close();System.Windows.Application.Current.Shutdown();
     }
     async Task CaptureAsync(string directory)
     {

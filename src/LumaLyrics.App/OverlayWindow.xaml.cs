@@ -83,7 +83,7 @@ public partial class OverlayWindow : Window
             bar.LostKeyboardFocus+=(_,_)=>toolbarDelay.Start();
         }
         SourceInitialized+=(_,_)=>{NativeWindow.NoActivate(this);nativeSource=HwndSource.FromHwnd(NativeWindow.Handle(this));nativeSource.AddHook(MoveHook);EnsureVisibleBounds();};
-        Loaded+=(_,_)=> {var left=settings.OverlayLeft;var top=settings.OverlayTop;ApplyStyle();UpdateLayout();NativeWindow.Place(this,left,top,true,DefaultBottomInset());placed=true;RememberPosition();};
+        Loaded+=(_,_)=> {if(placed)return;var left=settings.OverlayLeft;var top=settings.OverlayTop;ApplyStyle();UpdateLayout();InitializeMonitorPlacement(left,top);placed=true;RememberPosition();};
         MouseEnter+=(_,_)=>{if(interactiveMove)return;ShowHoverControls();LyricSurface.SetInteraction(new(.35,0),true);};
         MouseMove+=(_,e)=>{if(interactiveMove)return;var p=e.GetPosition(LyricSurface);double nx=p.X/Math.Max(1,LyricSurface.ActualWidth),ny=p.Y/Math.Max(1,LyricSurface.ActualHeight);LyricSurface.SetInteraction(new(nx,0),true);if(CurrentAppearance.Animations&&!settings.ReduceMotion)backdrop.SetLightPosition(nx,ny);};
         MouseLeave+=(_,_)=>{if(interactiveMove)return;toolbarDelay.Start();LyricSurface.SetInteraction(new(.25,0),false);};
@@ -94,10 +94,10 @@ public partial class OverlayWindow : Window
         };
         IsVisibleChanged+=(_,_)=>{if(!IsVisible){StopHeightTransition();HideHoverControls();}else QueueGeometryRefresh();UpdateAdaptiveText();backdrop.Refresh();};
         LocationChanged+=(_,_)=> {if(!placingStyle)stylePositionRemainder=0;if(placed)RememberPosition();QueueGeometryRefresh();backdrop.Refresh();};
-        SizeChanged+=(_,_)=> { if(placed && !heightAnimating) {settings.OverlayWidth=ActualWidth;}RoundRegion();QueueGeometryRefresh();backdrop.Refresh();};
+        SizeChanged+=(_,_)=> { if(placed && !heightAnimating && !changingMonitor && !restoringMonitor && !placingStyle && !constraining && !allowCrossMonitorMove) {settings.OverlayWidth=ActualWidth;}RoundRegion();QueueGeometryRefresh();backdrop.Refresh();};
         DpiChanged+=(_,_)=>Dispatcher.BeginInvoke(DispatcherPriority.Loaded,new Action(()=>{if(closed)return;EnsureVisibleBounds();RoundRegion();backdrop.Refresh();}));
         contrastTimer.Tick+=(_,_)=>UpdateAdaptiveText(timerTick:true);
-        Closed+=(_,_)=>{closed=true;StopHeightTransition();ClearPauseFadeClock();geometryRefresh?.Abort();nativeSource?.RemoveHook(MoveHook);nativeSource=null;HideHoverControls();StopContrastSampling();backdrop.RegionLuminanceUpdated-=ApplyGpuRegionLuminance;backdrop.Dispose();};
+        Closed+=(_,_)=>{closed=true;monitorRestore?.Abort();StopHeightTransition();ClearPauseFadeClock();geometryRefresh?.Abort();nativeSource?.RemoveHook(MoveHook);nativeSource=null;HideHoverControls();StopContrastSampling();backdrop.RegionLuminanceUpdated-=ApplyGpuRegionLuminance;backdrop.Dispose();};
     }
     nint MoveHook(nint handle,int message,nint w,nint l,ref bool handled)
     {
@@ -109,10 +109,11 @@ public partial class OverlayWindow : Window
     void SetInteractiveMove(bool active)
     {
         if(interactiveMove==active)return;interactiveMove=active;
-        if(active){StopHeightTransition();StopContrastSampling();HideHoverControls();}
+        if(active){gestureOrigin=NativeWindow.Bounds(this);StopHeightTransition();StopContrastSampling();HideHoverControls();}
         else
         {
             backdrop.Refresh();
+            if(!allowCrossMonitorMove && NativeWindow.Bounds(this)!=gestureOrigin)CaptureIntentionalMonitorPlacement();
             Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(()=>{if(!closed && !interactiveMove)UpdateAdaptiveText();}));
         }
     }
@@ -150,7 +151,7 @@ public partial class OverlayWindow : Window
             }
             EnsureVisibleBounds();RefreshPopupPlacement();ApplyInstrumentalState();
         }
-        finally {placingStyle=false;}
+        finally {placingStyle=false;RememberMonitorPlacement();}
     }
     void RoundRegion()=>backdrop.RoundRegion(CurrentAppearance.ResolveCornerRadius(ActualWidth,ActualHeight));
     void StartHeightTransition(double fromHeight,double toHeight)
@@ -346,7 +347,25 @@ public partial class OverlayWindow : Window
         if(locked && firstLock && showTip) { MessageBox.Show(UiText.F($"锁定后可点击穿透。\n从托盘选择“解锁歌词”，或按 {settings.UnlockHotkey} 解锁。"),UiText.T("桌面歌词")); firstLock=false; }
         IsLocked=locked; NativeWindow.ClickThrough(this,locked && !appearanceEditing);HideHoverControls(); ResizeMode=locked && !appearanceEditing?ResizeMode.NoResize:ResizeMode.CanResizeWithGrip;ApplyStyle();
     }
-    void DragOverlay(object sender,MouseButtonEventArgs e) { if(CanDrag && e.ButtonState==MouseButtonState.Pressed) { try {SetInteractiveMove(true);DragMove();NativeWindow.ClampVisible(this); } catch(InvalidOperationException) { } finally{SetInteractiveMove(false);} } }
+    void DragOverlay(object sender,MouseButtonEventArgs e)
+    {
+        if(!CanDrag || e.ButtonState!=MouseButtonState.Pressed)return;
+        var start=NativeWindow.Bounds(this);var originalMonitor=CurrentMonitor;
+        CancelMonitorRestore();allowCrossMonitorMove=true;
+        try {SetInteractiveMove(true);DragMove();}
+        catch(InvalidOperationException) { }
+        finally
+        {
+            SetInteractiveMove(false);allowCrossMonitorMove=false;
+            EnsureVisibleBounds();
+            if(NativeWindow.Bounds(this)!=start)
+            {
+                CaptureIntentionalMonitorPlacement();
+                if(!OverlayMonitorLayout.SameMonitor(originalMonitor,CurrentMonitor) && FindScreen(CurrentMonitor) is { } target)
+                    RestoreOnMonitor(target,PositionFor(target),save:true);
+            }
+        }
+    }
     void LockClicked(object s,RoutedEventArgs e) { e.Handled=true; SetLocked(true); }
     void MainClicked(object s,RoutedEventArgs e) { e.Handled=true; owner.Restore(); }
     void AppearanceClicked(object s,RoutedEventArgs e) {e.Handled=true;owner.ShowAppearance();}
@@ -401,7 +420,11 @@ public partial class OverlayWindow : Window
     }
     void ToolbarEntered(object s,System.Windows.Input.MouseEventArgs e)=>ResetToolbarFade();
     void ToolbarLeft(object s,System.Windows.Input.MouseEventArgs e){ToolbarMaterial.SetInteraction(new(.25,0),false);toolbarDelay.Start();}
-    void RememberPosition(){var p=NativeWindow.Location(this);settings.OverlayLeft=p.Left;settings.OverlayTop=p.Top;}
+    void RememberPosition()
+    {
+        var p=NativeWindow.Location(this);settings.OverlayLeft=p.Left;settings.OverlayTop=p.Top;
+        RememberMonitorPlacement();
+    }
     double DefaultBottomInset()
     {
         var a=OverlayAppearance.From(settings);if(a.TwoLines)return 60;
@@ -413,5 +436,5 @@ public partial class OverlayWindow : Window
     internal double CurrentScreenY=>NativeWindow.Location(this).Top+LyricSurface.CurrentCenterY*VisualTreeHelper.GetDpi(this).DpiScaleY;
     internal double CurrentCenterOffset=>LyricSurface.CurrentCenterY-ActualHeight/2;
     internal void RestorePlacement(double? left,double? top)=>NativeWindow.Place(this,left,top,true,DefaultBottomInset());
-    public void ResetPosition() { settings.OverlayLeft=null; settings.OverlayTop=null;UpdateLayout();NativeWindow.Place(this,null,null,true,DefaultBottomInset()); }
+    public void ResetPosition() => ResetMonitorPosition();
 }
