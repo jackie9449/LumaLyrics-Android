@@ -4,6 +4,13 @@
 
 
 
+## 2026-12-26 — Android 1.3.39：六批统一版本及本地交付
+
+- 六批独立提交 d96507e、1d0cb46、df41db6、9b5df0a、8e7c45e、6d776b7 均验收后，统一 Android 1.3.39/code40，README/发布说明同步。未改 Windows 1.5.0。不改变 Android JIT/字体/视觉质量及已有个人数据语义。
+- 最终全量首次 2061/2061（Core586+Infrastructure1475）；Windows --no-incremental Release 与 Android ARM64 clean Release 均0警告/0错误，实际 JNI 两入口验证通过。aapt com.lumalyrics.android/1.3.39/code40/min29/target36/arm64-v8a；APK ZIP CRC 完整，11个ARM64原生库、138项 assets/res 路径与 SHA256 与1.3.38完全一致。
+- apksigner 实际验证两个本地包均使用 v3、同一既有 Android Debug 证书，SHA256 3e30e19dd47c902f06f479f2b06d86cb79f00da5195d9a22d09e70312e4df653。未更改签名凭证。签名/元数据符合原位升级条件；未实机安装或验证升级。
+- 本地交付 artifacts/LumaLyrics-android-arm64-v1.3.39-Signed.apk（32,771,773字节，SHA256 45decbcf01681cf5d60df0715c64797bef0b97c470ad68b583313e5c1215af12），附同名 .sha256；原1.3.38包 SHA256 a9205e6148385b1ca602ade53ce80f2329ad1bf18343222584bea1843db21000 不变。ADB 无实机、既有 AVD 缺内核。未测真机视觉/播放同步/电量/PSS，也不声称总体十倍增益；未推送、部署、安装。详见 [六批验收及实机测试方案](Android性能与耗电优化验收_20261226_1.md)。
+
 ## 2026-12-26 — Android 性能优化第 6 批（P2-16/17：短时峰值与运行时配置）
 
 - 字体下载仍按原镜像顺序串行、60秒超时、16 KiB–32 MiB边界、Content-Length与原头签名验证、临时文件及取消后不发布；64 KiB传输缓冲改池化，150ms进度节流保留，主线程只排一个待处理进度通知并读取最新状态。字体导入仍验证 TTF/OTF/TTC 文件签名和平台 Typeface、原 ZIP 路径及条目数/大小校验；使用64 KiB池化缓冲并沿读/写/解包及发布传递可选取消令牌。未新增会中断配置变更的自动取消 UI；现有下载取消、手动检索取消、桌面导入单作业 gate 保留。字体原有文件名冲突规则、-VF 后缀、选择/备份 ID 均保留；同一候选 ID 的完全相同字节在发布锁内复用，而不同字节/不同名字不合并、不覆盖。16 路并发相同文件夹具最终只有1个字体文件（原命名规则会产生16个）；仍需读取/验证源，不以 URI 或文件名假设内容相同。未改源、字体/视觉质量。
