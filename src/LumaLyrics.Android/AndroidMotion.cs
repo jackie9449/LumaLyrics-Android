@@ -118,6 +118,38 @@ internal static class AndroidMotion
         Start(motion, completed);
     }
 
+    // Smooth native property animation up to the next displayed second, rather
+    // than invoking a managed update handler 5 times per second plus every frame.
+    public static void AnimateTimelineProgress(ProgressBar bar, double? position, double? duration, double rate,
+        long? nextDelay, bool snap, ref ValueAnimator? animator, Action<ValueAnimator>? completed = null, bool allowMotion = true)
+    {
+        int actual = LumaLyrics.Infrastructure.AndroidPresentationTiming.ProgressValue(position, duration, bar.Max);
+        int target = nextDelay is long wait && position is double start
+            ? LumaLyrics.Infrastructure.AndroidPresentationTiming.ProgressValue(start + wait * rate, duration, bar.Max) : actual;
+        bool animate = allowMotion && SystemEnabled && bar.IsShown && nextDelay is > 0 && target > actual;
+        if (!animate)
+        {
+            Cancel(ref animator);
+            if (bar.Progress != actual) bar.Progress = actual;
+            return;
+        }
+        // Correct a seek/drift immediately; normal rounding differences stay smooth.
+        if (snap || Math.Abs(bar.Progress - actual) > 1)
+        {
+            Cancel(ref animator);
+            bar.Progress = actual;
+        }
+        if (animator is not null && animator.IsRunning &&
+            ProgressTargets.TryGetValue(animator, out var existing) && existing.Value == target) return;
+        Cancel(ref animator);
+        if (bar.Progress >= target) return;
+        var motion = animator = ObjectAnimator.OfInt(bar, "progress", bar.Progress, target)!;
+        ProgressTargets.AddOrUpdate(motion, new StrongBox<int>(target));
+        motion.SetInterpolator(Linear);
+        motion.SetDuration(Math.Max(1, nextDelay!.Value));
+        Start(motion, completed);
+    }
+
     public static void Start(ValueAnimator animator, Action<ValueAnimator>? completed)
     {
         animator.AnimationEnd += (_, _) =>

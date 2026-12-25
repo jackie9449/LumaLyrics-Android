@@ -56,7 +56,7 @@ public sealed partial record AndroidSettings
 }
 
 public sealed record LyricRenderFrame(string PrimaryLine, string TranslationLine, string NextLine,
-    bool Instrumental, string StatusText, Track? CurrentTrack, PlayState PlayState, double? PositionMs);
+    bool Instrumental, string StatusText, Track? CurrentTrack, PlayState PlayState, double? PositionMs, int ActiveIndex = -1);
 
 public sealed record ImmersiveLyricLine(int Index, string Primary, string Translation);
 
@@ -166,6 +166,7 @@ public sealed partial class AndroidAppRuntime
     public static AndroidAppRuntime Get(Context context) => instance ??= new(context.ApplicationContext!);
 
     private readonly Handler main = new(Looper.MainLooper!);
+    internal AndroidPresentationDispatcher Presentation { get; }
     private readonly Context context;
     private readonly string settingsPath, databasePath;
     private readonly ResilientLyricsProvider provider;
@@ -180,6 +181,9 @@ public sealed partial class AndroidAppRuntime
     private LyricsDocument? document;
     private string? cachedPlainRaw;
     private string cachedPlainFirstLine = "";
+    private LyricsDocument? cachedFrameDocument;
+    private int cachedFrameIndex = int.MinValue;
+    private string cachedFramePrimary = "", cachedFrameNext = "";
     private ChineseTranslation? translation;
     private string status = "等待播放器";
     private bool preserveOriginalScript;
@@ -205,6 +209,10 @@ public sealed partial class AndroidAppRuntime
     private int mediaConsumers;
     private long screenSuspends, screenResumes, overlayRenderAttempts, notificationPollAttempts, inactivePositionUpdates;
     private volatile bool overlayScreenInteractive = true;
+    private long notificationBuilds, notificationSkips, notificationDeferrals;
+    internal void RecordNotificationBuild() => Interlocked.Increment(ref notificationBuilds);
+    internal void RecordNotificationSkipped() => Interlocked.Increment(ref notificationSkips);
+    internal void RecordNotificationDeferred() => Interlocked.Increment(ref notificationDeferrals);
 
     internal void RecordOverlayScreenState(bool interactive)
     {
@@ -222,6 +230,7 @@ public sealed partial class AndroidAppRuntime
         // synthesize fresh position evidence for a stale player snapshot.
         clock.Invalidate();
         Media.Refresh(requestRebindIfNeeded: false, forcePublish: true);
+        Notify();
     }
 
     public void AcquireMediaConsumer()
@@ -251,10 +260,13 @@ public sealed partial class AndroidAppRuntime
     public bool Importing { get; private set; }
     public bool HasChineseOriginal { get; private set; }
     public event Action? Changed;
+    internal event Action? TimelineChanged;
+    private global::Android.Graphics.Bitmap? lastMediaArtwork;
 
     private AndroidAppRuntime(Context context)
     {
         this.context = context;
+        Presentation = new(main);
         DataRoot = Path.Combine(context.FilesDir!.AbsolutePath, "LumaLyricsData");
         PersonalLibraryArchive.EnsureOutsideSoftware(DataRoot);
         Directory.CreateDirectory(DataRoot);
@@ -632,6 +644,8 @@ public sealed partial class AndroidAppRuntime
                 $"Sessions={string.Join(",", Media.ActiveSessionPackages)} PlayState={snapshot?.Status ?? PlayState.Closed} " +
                 $"PositionQuality={snapshot?.Quality ?? PositionQuality.Unavailable} LastRefreshIssue={Media.LastRefreshIssue ?? "none"}",
             ["PerformanceMedia"] = Media.PerformanceSummary,
+            ["NotificationPerformance"] = $"Builds={Interlocked.Read(ref notificationBuilds)} Skips={Interlocked.Read(ref notificationSkips)} Deferred={Interlocked.Read(ref notificationDeferrals)}",
+            ["PresentationDeadlines"] = $"Wakes={Presentation.Wakes} Callbacks={Presentation.Callbacks}",
             ["PerformanceOverlay"] = $"Interactive={overlayScreenInteractive} ScreenSuspends={Interlocked.Read(ref screenSuspends)} " +
                 $"ScreenResumes={Interlocked.Read(ref screenResumes)} RenderAttempts={Interlocked.Read(ref overlayRenderAttempts)} " +
                 $"NotificationPollAttempts={Interlocked.Read(ref notificationPollAttempts)} InactivePositionUpdates={Interlocked.Read(ref inactivePositionUpdates)}",
@@ -808,7 +822,10 @@ public sealed partial class AndroidAppRuntime
             previous?.CanPlay != snapshot?.CanPlay || previous?.CanPause != snapshot?.CanPause ||
             previous?.CanNext != snapshot?.CanNext || previous?.CanPrevious != snapshot?.CanPrevious ||
             previous?.CanSeek != snapshot?.CanSeek;
-        if (Volatile.Read(ref mediaConsumers) > 0 || structural) Notify();
+        bool artworkChanged = !ReferenceEquals(lastMediaArtwork, Media.CurrentArtwork);
+        lastMediaArtwork = Media.CurrentArtwork;
+        if (structural || artworkChanged) Notify();
+        else if (Volatile.Read(ref mediaConsumers) > 0) TimelineChanged?.Invoke();
         else Interlocked.Increment(ref inactivePositionUpdates);
     }
 
@@ -1016,6 +1033,7 @@ public sealed partial class AndroidAppRuntime
         if (binding?.Instrumental == true) return new("", "", "", true, "纯音乐", track, playing, position);
 
         string primary = "", next = "", translated = "";
+        int activeIndex = -1;
         if (binding?.Plain == true)
         {
             if (cachedPlainRaw != binding.Raw)
@@ -1027,39 +1045,55 @@ public sealed partial class AndroidAppRuntime
         }
         else if (document is { IsSynced: true } && position is double time)
         {
-            int index = document.FindIndex(time, binding!.OffsetMs, Settings.GlobalOffsetMs);
-            if (index >= 0)
+            int index = activeIndex = document.FindIndex(time, binding!.OffsetMs, Settings.GlobalOffsetMs);
+            if (!ReferenceEquals(cachedFrameDocument, document) || cachedFrameIndex != index)
             {
-                primary = document.Groups[index].Text;
-                if (Settings.ShowChineseTranslation) translated = translation?.TextAt(index) ?? "";
+                cachedFrameDocument = document;
+                cachedFrameIndex = index;
+                cachedFramePrimary = index >= 0 ? document.Groups[index].Text : "";
+                cachedFrameNext = index + 1 < document.Groups.Count ? document.Groups[index + 1].Text : "";
             }
-            if (index + 1 < document.Groups.Count) next = document.Groups[index + 1].Text;
+            primary = cachedFramePrimary;
+            next = cachedFrameNext;
+            if (index >= 0 && Settings.ShowChineseTranslation) translated = translation?.TextAt(index) ?? "";
         }
 
         string message = document is { IsSynced: true } && position is null ? "等待播放进度"
             : binding?.Plain == true ? "静态歌词" : status;
         return new(Display(primary, preserveOriginalScript, ref primaryDisplay), Display(translated, false, ref translationDisplay),
-            Display(next, preserveOriginalScript, ref nextDisplay), false, message, track, playing, position);
+            Display(next, preserveOriginalScript, ref nextDisplay), false, message, track, playing, position, activeIndex);
     }
 
-    public long NextOverlayDelayMs(LyricRenderFrame frame, long? blankRemainingMs = null)
+    internal (Track? Track, PlayState State, double? Position, double Rate) ProgressFrame() =>
+        (media?.Track, media?.Status ?? PlayState.Closed, clock.PositionMs, AndroidPresentationTiming.Rate(media?.Rate));
+
+    internal int CurrentLyricIndex
     {
-        long delay = 250;
-        if (frame.PlayState == PlayState.Playing && !frame.Instrumental &&
-            binding is { Plain: false } && document is { IsSynced: true } && frame.PositionMs is double time)
+        get
         {
-            int next = document.FindIndex(time, binding.OffsetMs, Settings.GlobalOffsetMs) + 1;
-            if (next < document.Groups.Count)
-            {
-                double deltaMs = document.Groups[next].TimeMs + document.FileOffsetMs + binding.OffsetMs + Settings.GlobalOffsetMs - time;
-                double rate = media?.Rate is > 0 and <= 4 ? media.Rate.Value : 1.0;
-                double waitMs = deltaMs / rate;
-                delay = waitMs > 120 ? Math.Clamp((long)(waitMs - 60), 33, 250) : 33;
-            }
+            var position = clock.PositionMs;
+            return binding is { Plain: false, Instrumental: false } && document is { IsSynced: true } && position is double time
+                ? document.FindIndex(time, binding.OffsetMs, Settings.GlobalOffsetMs) : -1;
         }
-        if (blankRemainingMs is long remaining && remaining > 0)
-            delay = Math.Min(delay, Math.Max(33L, remaining));
-        return delay;
+    }
+
+    internal long? NextLyricDelayMs(int? presentedIndex = null, long? blankRemainingMs = null, bool? presentedPositionAvailable = null)
+    {
+        var position = clock.PositionMs;
+        if (document is { IsSynced: true } && presentedPositionAvailable is bool shown && shown != position.HasValue) return 1;
+        return AndroidPresentationTiming.LyricsDelay(binding is { Plain: false, Instrumental: false } ? document : null,
+            position, SongOffsetMs, GlobalOffsetMs, media?.Rate, media?.Track.DurationMs, media?.Status == PlayState.Playing,
+            document is { IsSynced: true } ? clock.EvidenceExpiryDelayMs : null, blankRemainingMs, presentedIndex);
+    }
+
+    internal long? NextProgressDelayMs(double? presentedPosition = null, bool checkPresented = false)
+    {
+        var position = clock.PositionMs;
+        if (checkPresented && (position.HasValue != presentedPosition.HasValue ||
+            position is double p && presentedPosition is double shown && Math.Floor(p / 1000) != Math.Floor(shown / 1000)))
+            return 1;
+        return AndroidPresentationTiming.ProgressDelay(position, media?.Track.DurationMs,
+            media?.Rate, media?.Status == PlayState.Playing, clock.EvidenceExpiryDelayMs);
     }
 
     public ImmersiveLyricFrame ImmersiveFrame()

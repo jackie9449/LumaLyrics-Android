@@ -95,7 +95,11 @@ public sealed class LyricsOverlayService : Service
     private string lastPrimary = "", lastTranslation = "", lastNext = "";
     private string lastNotifiedLine = "";
     private Track? lastNotifiedTrack;
-    private bool lastNotifiedBatch, lastNotifiedAlbum;
+    private bool lastNotifiedBatch, lastNotifiedAlbum, lastNotifiedImmersive;
+    private long? lastNotifiedGeneration, lastNotifiedRevision;
+    private AndroidNotificationPresentation? lastNotificationState;
+    private long lastNotificationAt;
+    private LyricRenderFrame? lastRenderedIdentity;
     private long lastNotifiedLineAt;
     private int originX, originY;
     private AndroidSettings? applied;
@@ -112,8 +116,7 @@ public sealed class LyricsOverlayService : Service
     private long lastPermissionCheckedAt;
     private bool explicitStop;
     private int activeImports;
-    private Java.Lang.Runnable autoStopCheck = null!, drawFrame = null!;
-    private Java.Lang.Runnable notificationPoll = null!;
+    private Java.Lang.Runnable autoStopCheck = null!;
 
     internal static Intent Command(Context context, string action) =>
         new Intent(context, typeof(LyricsOverlayService)).SetAction(action)!;
@@ -123,8 +126,6 @@ public sealed class LyricsOverlayService : Service
         base.OnCreate();
         viewportDirty = permissionDirty = true;
         autoStopCheck = new Java.Lang.Runnable(CheckAutoStop);
-        drawFrame = new Java.Lang.Runnable(DrawFrame);
-        notificationPoll = new Java.Lang.Runnable(PollNotificationLine);
         runtime = AndroidAppRuntime.Get(this);
         power = GetSystemService(PowerService) as PowerManager;
         screenInteractive = power?.IsInteractive ?? true;
@@ -152,6 +153,7 @@ public sealed class LyricsOverlayService : Service
         channel.EnableVibration(false);
         notifications.CreateNotificationChannel(channel);
         runtime.Changed += Refresh;
+        runtime.TimelineChanged += OnTimelineChanged;
         runtime.Batch.Changed += OnBackgroundTaskChanged;
         runtime.AlbumApply.Changed += OnBackgroundTaskChanged;
     }
@@ -163,11 +165,14 @@ public sealed class LyricsOverlayService : Service
         permissionDirty = true;
         if (!foreground)
         {
-            using var notification = BuildNotification();
+            var state = CaptureNotification(runtime.Frame(), out _);
+            using var notification = BuildNotification(state);
             if (OperatingSystem.IsAndroidVersionAtLeast(34))
                 StartForeground(NotificationId, notification, ForegroundService.TypeSpecialUse);
             else StartForeground(NotificationId, notification);
             foreground = true;
+            lastNotificationState = state;
+            lastNotificationAt = System.Environment.TickCount64;
         }
         if (intent?.Action == StopAction)
         {
@@ -389,9 +394,11 @@ public sealed class LyricsOverlayService : Service
 
     private void StopDrawing()
     {
-        handler.RemoveCallbacks(drawFrame);
-        handler.RemoveCallbacks(notificationPoll);
-        Detach();
+        runtime.Presentation.Cancel(AndroidPresentationSlot.Overlay, this);
+        runtime.Presentation.Cancel(AndroidPresentationSlot.NotificationLyrics, this);
+        runtime.Presentation.Cancel(AndroidPresentationSlot.WindowMaintenance, this);
+        lastRenderedIdentity = null;
+        if (attached || menuView is not null || closingMenu is not null) Detach();
     }
 
     public override void OnConfigurationChanged(global::Android.Content.Res.Configuration? newConfig)
@@ -420,21 +427,9 @@ public sealed class LyricsOverlayService : Service
         nightModeOverride ?? (((Resources?.Configuration?.UiMode ?? global::Android.Content.Res.UiMode.NightNo) &
             global::Android.Content.Res.UiMode.NightMask) == global::Android.Content.Res.UiMode.NightYes);
 
-    private Notification BuildNotification()
+    private AndroidNotificationPresentation CaptureNotification(LyricRenderFrame frame, out long? lineDelay)
     {
         bool isNight = IsSystemNightMode();
-        using var config = new global::Android.Content.Res.Configuration(Resources!.Configuration!);
-        config.UiMode = (config.UiMode & ~global::Android.Content.Res.UiMode.NightMask) |
-            (isNight ? global::Android.Content.Res.UiMode.NightYes : global::Android.Content.Res.UiMode.NightNo);
-        using var colorContext = CreateConfigurationContext(config)!;
-        Color ReadColor(int id) => new(colorContext.GetColor(id));
-        Color primaryTextColor = ReadColor(Resource.Color.notif_text_primary);
-        Color secondaryTextColor = ReadColor(Resource.Color.notif_text_secondary);
-        Color iconTintColor = ReadColor(Resource.Color.notif_icon_tint);
-        Color activeTextColor = ReadColor(Resource.Color.notif_btn_active_text);
-        Color accentColor = ReadColor(Resource.Color.notif_accent);
-        int buttonBackground = isNight ? Resource.Drawable.bg_notif_btn_dark : Resource.Drawable.bg_notif_btn_light;
-        int activeButtonBackground = isNight ? Resource.Drawable.bg_notif_btn_active_dark : Resource.Drawable.bg_notif_btn_active_light;
         var settings = runtime.Settings;
         var progress = runtime.Batch.Progress;
         bool batchRunning = runtime.Batch.IsRunning;
@@ -456,6 +451,56 @@ public sealed class LyricsOverlayService : Service
             : immersiveHidden ? "沉浸歌词中 · 悬浮已暂隐"
             : runtime.OverlayIssue ?? (!settings.OverlayVisible ? "悬浮歌词已隐藏"
                 : settings.OverlayLocked ? "悬浮歌词已启用 · 锁定穿透" : "悬浮歌词已启用 · 可拖动");
+        bool playing = media?.Status == PlayState.Playing;
+        string primary = batchRunning || albumRunning || immersiveHidden ? "" : frame.PrimaryLine;
+        long now = System.Environment.TickCount64;
+        bool reset = lastNotifiedTrack != track || lastNotifiedBatch != batchRunning || lastNotifiedAlbum != albumRunning ||
+            lastNotifiedImmersive != immersiveHidden || lastNotifiedGeneration != media?.Generation || lastNotifiedRevision != media?.Revision;
+        lineDelay = AndroidNotificationTiming.LineDelay(lastNotifiedLine, primary,
+            reset || !playing || frame.Instrumental, now - lastNotifiedLineAt);
+        if (reset || lineDelay == 0)
+        {
+            lastNotifiedTrack = track;
+            lastNotifiedBatch = batchRunning;
+            lastNotifiedAlbum = albumRunning;
+            lastNotifiedImmersive = immersiveHidden;
+            lastNotifiedGeneration = media?.Generation;
+            lastNotifiedRevision = media?.Revision;
+            lastNotifiedLine = primary;
+            lastNotifiedLineAt = now;
+            lineDelay = null;
+        }
+        string line = lastNotifiedLine;
+        string offsetStatus = $"偏移 {AndroidAppRuntime.FormatCompactOffsetSeconds(runtime.SongOffsetMs)} · {(settings.ShowChineseTranslation ? "译文开" : "译文关")}";
+        int maximum = bothRunning ? progress.Total + albumProgress!.Total : batchRunning ? progress.Total : albumProgress?.Total ?? 0;
+        int processed = (batchRunning ? Math.Max(0, progress.Total - progress.Pending) : 0) + (albumProgress?.Processed ?? 0);
+        bool indeterminate = bothRunning ? progress.Total == 0 || albumProgress!.Total == 0
+            : batchRunning ? progress.Total == 0 : albumProgress?.Total == 0;
+        return new(isNight, title, status,
+            !immersiveHidden && line.Length > 0 ? line : status,
+            bothRunning ? bothSummary : batchRunning ? progress.Message : albumProgress != null ? albumProgress.Message :
+            immersiveHidden ? status : line.Length > 0 ? line : runtime.OverlayIssue ?? offsetStatus,
+            settings.OverlayVisible, settings.OverlayLocked, settings.OverlayCenterMode, settings.ShowChineseTranslation,
+            playing, batchRunning, albumRunning, maximum, processed, indeterminate);
+    }
+
+    private Notification BuildNotification(AndroidNotificationPresentation state)
+    {
+        runtime.RecordNotificationBuild();
+        bool isNight = state.Night;
+        using var config = new global::Android.Content.Res.Configuration(Resources!.Configuration!);
+        config.UiMode = (config.UiMode & ~global::Android.Content.Res.UiMode.NightMask) |
+            (isNight ? global::Android.Content.Res.UiMode.NightYes : global::Android.Content.Res.UiMode.NightNo);
+        using var colorContext = CreateConfigurationContext(config)!;
+        Color ReadColor(int id) => new(colorContext.GetColor(id));
+        Color primaryTextColor = ReadColor(Resource.Color.notif_text_primary);
+        Color secondaryTextColor = ReadColor(Resource.Color.notif_text_secondary);
+        Color iconTintColor = ReadColor(Resource.Color.notif_icon_tint);
+        Color activeTextColor = ReadColor(Resource.Color.notif_btn_active_text);
+        Color accentColor = ReadColor(Resource.Color.notif_accent);
+        int buttonBackground = isNight ? Resource.Drawable.bg_notif_btn_dark : Resource.Drawable.bg_notif_btn_light;
+        int activeButtonBackground = isNight ? Resource.Drawable.bg_notif_btn_active_dark : Resource.Drawable.bg_notif_btn_active_light;
+        bool batchRunning = state.BatchRunning, albumRunning = state.AlbumRunning, bothRunning = batchRunning && albumRunning;
         using var open = new Intent(this, typeof(MainActivity));
         const PendingIntentFlags intentFlags = PendingIntentFlags.Immutable | PendingIntentFlags.UpdateCurrent;
         using var content = PendingIntent.GetActivity(this, 0, open, intentFlags);
@@ -464,58 +509,36 @@ public sealed class LyricsOverlayService : Service
             .SetSmallIcon(Resource.Drawable.ic_stat_luma)!
             .SetColor(accentColor.ToArgb())!
             .SetStyle(style)!
-            .SetContentTitle(title)!
-            .SetContentText(status)!
+            .SetContentTitle(state.Title)!
+            .SetContentText(state.Status)!
             .SetContentIntent(content)!
             .SetVisibility(NotificationVisibility.Public)!
             .SetOngoing(true)!
             .SetOnlyAlertOnce(true)!;
-        if (bothRunning)
-            builder.SetProgress(progress.Total + albumProgress!.Total,
-                Math.Max(0, progress.Total - progress.Pending) + albumProgress.Processed,
-                progress.Total == 0 || albumProgress.Total == 0);
-        else if (batchRunning) builder.SetProgress(progress.Total, Math.Max(0, progress.Total - progress.Pending), progress.Total == 0);
-        else if (albumProgress != null) builder.SetProgress(albumProgress.Total, albumProgress.Processed, albumProgress.Total == 0);
+        if (state.TaskRunning) builder.SetProgress(state.ProgressMax, state.ProgressValue, state.Indeterminate);
 
         using var compact = new RemoteViews(PackageName, Resource.Layout.notification_overlay_compact);
         using var expanded = new RemoteViews(PackageName, Resource.Layout.notification_overlay_expanded);
-        var frame = runtime.Frame();
-        string primary = batchRunning || albumRunning ? "" : frame.PrimaryLine;
-        bool playing = media?.Status == PlayState.Playing;
-        long now = System.Environment.TickCount64;
-        if (lastNotifiedTrack != track || lastNotifiedBatch != batchRunning || lastNotifiedAlbum != albumRunning ||
-            (lastNotifiedLine != primary && (!playing || frame.Instrumental || now - lastNotifiedLineAt >= 1000)))
-        {
-            lastNotifiedTrack = track;
-            lastNotifiedBatch = batchRunning;
-            lastNotifiedAlbum = albumRunning;
-            lastNotifiedLine = primary;
-            lastNotifiedLineAt = now;
-        }
-        string line = lastNotifiedLine;
-        string visibility = settings.OverlayVisible ? "隐藏" : "显示";
-        string locking = settings.OverlayLocked ? "解锁" : "锁定";
-        string translation = settings.ShowChineseTranslation ? "关译文" : "开译文";
-        string playback = playing ? "暂停" : "播放";
-        string offsetStatus = $"偏移 {AndroidAppRuntime.FormatCompactOffsetSeconds(runtime.SongOffsetMs)} · {(settings.ShowChineseTranslation ? "译文开" : "译文关")}";
-        compact.SetTextViewText(Resource.Id.notif_compact_title, title);
+        string visibility = state.Visible ? "隐藏" : "显示";
+        string locking = state.Locked ? "解锁" : "锁定";
+        string translation = state.Translation ? "关译文" : "开译文";
+        string playback = state.Playing ? "暂停" : "播放";
+        compact.SetTextViewText(Resource.Id.notif_compact_title, state.Title);
         compact.SetTextColor(Resource.Id.notif_compact_title, primaryTextColor);
-        compact.SetTextViewText(Resource.Id.notif_compact_subtitle, !immersiveHidden && line.Length > 0 ? line : status);
+        compact.SetTextViewText(Resource.Id.notif_compact_subtitle, state.CompactLine);
         compact.SetTextColor(Resource.Id.notif_compact_subtitle, secondaryTextColor);
         compact.SetOnClickPendingIntent(Resource.Id.notif_compact_title, content);
         compact.SetOnClickPendingIntent(Resource.Id.notif_compact_subtitle, content);
-        expanded.SetTextViewText(Resource.Id.notif_expanded_title, title);
+        expanded.SetTextViewText(Resource.Id.notif_expanded_title, state.Title);
         expanded.SetTextColor(Resource.Id.notif_expanded_title, primaryTextColor);
         expanded.SetOnClickPendingIntent(Resource.Id.notif_expanded_title, content);
-        expanded.SetTextViewText(Resource.Id.notif_subtitle, bothRunning ? bothSummary
-            : batchRunning ? progress.Message : albumProgress != null ? albumProgress.Message :
-            immersiveHidden ? status : line.Length > 0 ? line : runtime.OverlayIssue ?? offsetStatus);
+        expanded.SetTextViewText(Resource.Id.notif_subtitle, state.ExpandedLine);
         expanded.SetTextColor(Resource.Id.notif_subtitle, secondaryTextColor);
 
-        BindExpanded(Resource.Id.btn_notif_visible, 1, VisibleAction, visibility, settings.OverlayVisible);
-        BindExpanded(Resource.Id.btn_notif_lock, 2, LockAction, locking, settings.OverlayLocked);
-        BindExpanded(Resource.Id.btn_notif_center, 3, CenterAction, settings.OverlayCenterMode ? "取消居中" : "居中", settings.OverlayCenterMode);
-        BindExpanded(Resource.Id.btn_notif_translation, 4, TranslationAction, translation, settings.ShowChineseTranslation);
+        BindExpanded(Resource.Id.btn_notif_visible, 1, VisibleAction, visibility, state.Visible);
+        BindExpanded(Resource.Id.btn_notif_lock, 2, LockAction, locking, state.Locked);
+        BindExpanded(Resource.Id.btn_notif_center, 3, CenterAction, state.Center ? "取消居中" : "居中", state.Center);
+        BindExpanded(Resource.Id.btn_notif_translation, 4, TranslationAction, translation, state.Translation);
         BindExpanded(Resource.Id.btn_notif_prev, 5, MediaPrevAction, "上一曲");
         BindExpanded(Resource.Id.btn_notif_play, 6, MediaPlayPauseAction, playback);
         BindExpanded(Resource.Id.btn_notif_next, 7, MediaNextAction, "下一曲");
@@ -531,21 +554,21 @@ public sealed class LyricsOverlayService : Service
             BindExpanded(Resource.Id.btn_notif_stop_or_pause_batch, 12, StopAction, "停止");
         }
         else
-        {
             BindExpanded(Resource.Id.btn_notif_stop_or_pause_batch, 12, batchRunning ? PauseBatchAction : albumRunning ? CancelAlbumApplyAction : StopAction,
                 batchRunning ? "暂停批量" : albumRunning ? "停止专辑" : "停止");
-        }
+
         BindCompact(Resource.Id.btn_compact_visible, 13, VisibleAction, $"{visibility}悬浮歌词",
-            settings.OverlayVisible ? Resource.Drawable.ic_notif_eye : Resource.Drawable.ic_notif_eye_off, settings.OverlayVisible);
+            state.Visible ? Resource.Drawable.ic_notif_eye : Resource.Drawable.ic_notif_eye_off, state.Visible);
         BindCompact(Resource.Id.btn_compact_lock, 14, LockAction, $"{locking}悬浮歌词",
-            settings.OverlayLocked ? Resource.Drawable.ic_notif_lock : Resource.Drawable.ic_notif_unlock, settings.OverlayLocked);
+            state.Locked ? Resource.Drawable.ic_notif_lock : Resource.Drawable.ic_notif_unlock, state.Locked);
         BindCompact(Resource.Id.btn_compact_translation, 15, TranslationAction,
-            settings.ShowChineseTranslation ? "关闭中文译文" : "开启中文译文", Resource.Drawable.ic_notif_translate, settings.ShowChineseTranslation);
+            state.Translation ? "关闭中文译文" : "开启中文译文", Resource.Drawable.ic_notif_translate, state.Translation);
         BindCompact(Resource.Id.btn_compact_play, 16, MediaPlayPauseAction, playback,
-            playing ? Resource.Drawable.ic_notif_pause : Resource.Drawable.ic_notif_play);
+            state.Playing ? Resource.Drawable.ic_notif_pause : Resource.Drawable.ic_notif_play);
         builder.SetCustomContentView(compact);
         builder.SetCustomBigContentView(expanded);
         return builder.Build();
+
 
         void BindExpanded(int id, int requestCode, string command, string label, bool active = false, int? deltaMs = null)
         {
@@ -583,25 +606,58 @@ public sealed class LyricsOverlayService : Service
         }
     }
 
-    private void UpdateNotification()
+    private void UpdateNotification() => UpdateNotification(runtime.Frame());
+
+    private void UpdateNotification(LyricRenderFrame frame)
     {
-        if (!foreground) return;
-        using var notification = BuildNotification();
+        if (!foreground || destroying) return;
+        var state = CaptureNotification(frame, out long? lineDelay);
+        bool live = !state.TaskRunning && !(runtime.ImmersiveActive && runtime.Settings.OverlayVisible && runtime.OverlayIssue is null)
+            && AndroidMediaPowerPolicy.NeedsNotificationLyrics(screenInteractive, runtime.OverlayRunning,
+                frame.PlayState == PlayState.Playing, frame.Instrumental, frame.CurrentTrack is not null);
+        runtime.Presentation.Set(AndroidPresentationSlot.NotificationLyrics,
+            live ? AndroidPresentationTiming.Earlier(runtime.NextLyricDelayMs(frame.ActiveIndex, presentedPositionAvailable: frame.PositionMs.HasValue), lineDelay) : null, NotificationDeadline);
+
+        long now = System.Environment.TickCount64;
+        long? delay = AndroidNotificationTiming.PublishDelay(lastNotificationState, state, now - lastNotificationAt);
+        if (delay is null)
+        {
+            runtime.RecordNotificationSkipped();
+            runtime.Presentation.Cancel(AndroidPresentationSlot.NotificationProgress, this);
+            return;
+        }
+        if (delay > 0)
+        {
+            runtime.RecordNotificationDeferred();
+            runtime.Presentation.Set(AndroidPresentationSlot.NotificationProgress, delay, UpdateNotification);
+            return;
+        }
+        runtime.Presentation.Cancel(AndroidPresentationSlot.NotificationProgress, this);
+        using var notification = BuildNotification(state);
         notifications.Notify(NotificationId, notification);
+        lastNotificationState = state;
+        lastNotificationAt = now;
+    }
+
+    private void NotificationDeadline()
+    {
+        if (destroying || !screenInteractive || !runtime.OverlayRunning) return;
+        runtime.RecordNotificationPollAttempt();
+        UpdateNotification();
     }
 
     private void Refresh()
     {
         if (destroying) return;
         SyncMediaConsumer();
-        handler.RemoveCallbacks(drawFrame);
-        handler.RemoveCallbacks(notificationPoll);
-        if (!runtime.OverlayRunning) { if (attached || menuView is not null) StopDrawing(); return; }
+        if (!runtime.OverlayRunning)
+        {
+            StopDrawing();
+            UpdateNotification();
+            return;
+        }
         if (!screenInteractive)
         {
-            // Do not rebuild the invisible card or refresh lyrics repeatedly
-            // in a non-interactive screen state. Track/play changes still update
-            // notification controls; background progress has its own event.
             var track = runtime.CurrentTrack;
             var state = runtime.Media.Latest?.Status ?? PlayState.Closed;
             if (track != sleepingNotificationTrack || state != sleepingNotificationState)
@@ -613,64 +669,84 @@ public sealed class LyricsOverlayService : Service
             return;
         }
         var previousIssue = runtime.OverlayIssue;
-        RenderFrame(updateLyricNotification: false);
-        if (menuView is not null) RefreshMenu(runtime.Frame().PlayState);
-        UpdateNotification();
+        var frame = runtime.Frame();
+        RenderFrame(frame);
+        if (menuView is not null) RefreshMenu(frame.PlayState);
+        UpdateNotification(frame);
         if (previousIssue != runtime.OverlayIssue) handler.Post(runtime.Notify);
     }
 
-    private void DrawFrame() => RenderFrame(updateLyricNotification: true);
-
-    private void ScheduleNotificationPoll(long delayMs)
-    {
-        handler.RemoveCallbacks(notificationPoll);
-        if (screenInteractive && !destroying && runtime.OverlayRunning)
-            handler.PostDelayed(notificationPoll, delayMs);
-    }
-
-    private void PollNotificationLine()
+    private void OnTimelineChanged()
     {
         if (destroying || !runtime.OverlayRunning || !screenInteractive) return;
-        runtime.RecordNotificationPollAttempt();
-        bool waitingForPermission = runtime.Settings.OverlayVisible && !runtime.ImmersiveActive &&
-            (!cachedOverlayPermitted || runtime.OverlayIssue == "需要悬浮窗权限");
-        if (waitingForPermission)
+        var frame = runtime.Frame();
+        if (lastRenderedIdentity != (frame with { PositionMs = null }))
+            RenderFrame(frame);
+        else if (runtime.OverlayIssue is null && AndroidMediaPowerPolicy.NeedsOverlayWindow(screenInteractive,
+            runtime.OverlayRunning, runtime.Settings.OverlayVisible, runtime.ImmersiveActive, frame.Instrumental,
+            frame.CurrentTrack is not null))
+            ScheduleOverlay(frame);
+        // A corrected position may move backward or cross several lines. The
+        // notification's own deadline is recalculated and its state gate skips IPC
+        // if its visible content did not change.
+        UpdateNotification(frame);
+    }
+
+    private void DrawFrame()
+    {
+        if (destroying || !runtime.OverlayRunning || !screenInteractive) return;
+        var frame = runtime.Frame();
+        RenderFrame(frame);
+        UpdateNotification(frame);
+    }
+
+    private void ScheduleOverlay(LyricRenderFrame frame)
+    {
+        long? blankRemaining = attached && blankSinceTick is long since && runtime.Settings.OverlayBlankHideSeconds > 0
+            ? Math.Max(1, runtime.Settings.OverlayBlankHideSeconds * 1000L - (System.Environment.TickCount64 - since)) : null;
+        runtime.Presentation.Set(AndroidPresentationSlot.Overlay, runtime.NextLyricDelayMs(frame.ActiveIndex, blankRemaining, frame.PositionMs.HasValue), DrawFrame);
+    }
+
+    private void ScheduleWindowMaintenance(long? delay) =>
+        runtime.Presentation.Set(AndroidPresentationSlot.WindowMaintenance, delay, MaintainWindow);
+
+    private void MaintainWindow()
+    {
+        if (destroying || !screenInteractive || !runtime.OverlayRunning || !runtime.Settings.OverlayVisible ||
+            runtime.ImmersiveActive || runtime.CurrentTrack is null) return;
+        bool permitted = global::Android.Provider.Settings.CanDrawOverlays(this);
+        lastPermissionCheckedAt = System.Environment.TickCount64;
+        if (permitted != cachedOverlayPermitted || (permitted && runtime.OverlayIssue is not null))
         {
-            long now = System.Environment.TickCount64;
-            if (now - lastPermissionCheckedAt >= 500)
-            {
-                lastPermissionCheckedAt = now;
-                cachedOverlayPermitted = global::Android.Provider.Settings.CanDrawOverlays(this);
-                if (cachedOverlayPermitted)
-                {
-                    permissionDirty = true;
-                    Refresh();
-                    return;
-                }
-            }
-            ScheduleNotificationPoll(500);
+            cachedOverlayPermitted = permitted;
+            permissionDirty = true;
+            Refresh();
+            return;
         }
-        var frame = runtime.Frame();
-        if (!AndroidMediaPowerPolicy.NeedsNotificationLyrics(screenInteractive, runtime.OverlayRunning,
-            frame.PlayState == PlayState.Playing, frame.Instrumental, frame.CurrentTrack is not null)) return;
-        MaybeUpdateLyricNotification(frame.PrimaryLine);
-        if (!waitingForPermission) ScheduleNotificationPoll(250);
+        if (!permitted)
+        {
+            ScheduleWindowMaintenance(500);
+            return;
+        }
+        if (!attached) return;
+        var viewport = GetDisplayViewport();
+        if (viewport != lastViewport || lastDensity != Resources!.DisplayMetrics!.Density)
+        {
+            viewportDirty = true;
+            Refresh();
+            return;
+        }
+        ScheduleWindowMaintenance(1000);
     }
 
-    private void MaybeUpdateLyricNotification(string primary)
-    {
-        if (!runtime.Batch.IsRunning && !runtime.AlbumApply.IsRunning && primary != lastNotifiedLine &&
-            System.Environment.TickCount64 - lastNotifiedLineAt >= 1000)
-            UpdateNotification();
-    }
 
-    private void RenderFrame(bool updateLyricNotification)
+    private void RenderFrame(LyricRenderFrame frame)
     {
         if (destroying || !runtime.OverlayRunning || !screenInteractive) return;
-        var frame = runtime.Frame();
-        bool playing = frame.PlayState == PlayState.Playing;
+        runtime.Presentation.Cancel(AndroidPresentationSlot.Overlay, this);
+        runtime.Presentation.Cancel(AndroidPresentationSlot.WindowMaintenance, this);
+        lastRenderedIdentity = frame with { PositionMs = null };
         string primary = frame.PrimaryLine;
-        if (updateLyricNotification && playing) MaybeUpdateLyricNotification(primary);
 
         var settings = runtime.Settings;
         // Hidden/immersive/instrumental states do not need a window permission
@@ -699,8 +775,6 @@ public sealed class LyricsOverlayService : Service
                 permissionDirty = false;
                 runtime.OverlayIssue = cachedOverlayPermitted ? null : "需要悬浮窗权限";
             }
-            if (AndroidMediaPowerPolicy.NeedsNotificationLyrics(screenInteractive, runtime.OverlayRunning,
-                playing, frame.Instrumental, frame.CurrentTrack is not null)) ScheduleNotificationPoll(250);
             return;
         }
         runtime.RecordOverlayRenderAttempt();
@@ -716,7 +790,7 @@ public sealed class LyricsOverlayService : Service
             if (runtime.OverlayIssue is null) runtime.Log.Warn("AndroidOverlay", "Overlay permission is required.");
             runtime.OverlayIssue = "需要悬浮窗权限";
             Detach();
-            ScheduleNotificationPoll(500);
+            ScheduleWindowMaintenance(500);
             return;
         }
         runtime.OverlayIssue = null;
@@ -741,8 +815,8 @@ public sealed class LyricsOverlayService : Service
             blankSinceTick ??= now;
             if (settings.OverlayBlankHideSeconds > 0 && now - blankSinceTick.Value >= settings.OverlayBlankHideSeconds * 1000L)
             {
-                Detach();
-                if (frame.PlayState == PlayState.Playing) handler.PostDelayed(drawFrame, runtime.NextOverlayDelayMs(frame));
+                if (attached) Detach();
+                ScheduleOverlay(frame);
                 return;
             }
 
@@ -783,17 +857,12 @@ public sealed class LyricsOverlayService : Service
             runtime.Log.Warn("AndroidOverlay", "Could not display the overlay window.", e);
             runtime.OverlayIssue = "悬浮窗暂不可用";
             Detach();
-            if (playing) ScheduleNotificationPoll(250);
+            ScheduleWindowMaintenance(2000);
             return;
         }
 
-        if (playing)
-        {
-            long? blankRemainingMs = !hasText && !placeholder && settings.OverlayBlankHideSeconds > 0 && blankSinceTick.HasValue
-                ? Math.Max(0L, settings.OverlayBlankHideSeconds * 1000L - (System.Environment.TickCount64 - blankSinceTick.Value))
-                : null;
-            handler.PostDelayed(drawFrame, runtime.NextOverlayDelayMs(frame, blankRemainingMs));
-        }
+        ScheduleOverlay(frame);
+        if (attached) ScheduleWindowMaintenance(1000);
     }
 
     private int Dp(float value) => (int)Math.Round(value * Resources!.DisplayMetrics!.Density);
@@ -1614,6 +1683,9 @@ public sealed class LyricsOverlayService : Service
         lifetime.Cancel();
         lifetime.Dispose();
         runtime.Changed -= Refresh;
+        runtime.TimelineChanged -= OnTimelineChanged;
+        StopDrawing();
+        runtime.Presentation.Cancel(AndroidPresentationSlot.NotificationProgress, this);
         if (screenReceiverRegistered && screenReceiver is { } receiver)
         {
             screenReceiverRegistered = false;
@@ -1640,11 +1712,9 @@ public sealed class LyricsOverlayService : Service
         }
         roundedBlurBackground?.Dispose();
         roundedBlurBackground = null;
-        notificationPoll.Dispose();
         menuTimeout?.Dispose();
         menuPlacement?.Dispose();
         autoStopCheck.Dispose();
-        drawFrame.Dispose();
         runtime.OverlayRunning = false;
         runtime.OverlayIssue = null;
         runtime.Notify();

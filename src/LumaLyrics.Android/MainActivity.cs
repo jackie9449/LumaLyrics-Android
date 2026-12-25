@@ -1,4 +1,4 @@
-﻿using Android.Animation;
+using Android.Animation;
 using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using Android.App;
@@ -66,6 +66,7 @@ public sealed partial class MainActivity : Activity
     private LinearLayout root = null!, body = null!;
     private ScrollView scroll = null!;
     private Action? refresh, refreshHeader, tick, batchRefresh, reloadTrackList;
+    private double? presentedProgressPosition;
     private CancellationTokenSource? previewCts;
     private CancellationTokenSource? listCts;
     private AlertDialog? manualLyricsDialog, fontPickerDialog;
@@ -249,6 +250,7 @@ public sealed partial class MainActivity : Activity
             {
                 ApplyImmersiveWindow();
                 immersiveView?.Refresh();
+                ScheduleActivityDeadlines();
             }
             return;
         }
@@ -291,6 +293,7 @@ public sealed partial class MainActivity : Activity
             RegisterImmersiveBack();
         }
         runtime.Changed += Refresh;
+        runtime.TimelineChanged += OnTimelineChanged;
         runtime.Batch.Changed += RefreshBatch;
         runtime.AlbumApply.Changed += Refresh;
         runtime.FontPacks.Changed += RefreshFontPacks;
@@ -304,7 +307,7 @@ public sealed partial class MainActivity : Activity
         Refresh();
         RefreshBatch();
         if (listCts is null) reloadTrackList?.Invoke();
-        Tick();
+        ScheduleActivityDeadlines();
     }
 
     protected override void OnPause()
@@ -313,7 +316,7 @@ public sealed partial class MainActivity : Activity
         if (backdropHost is { } scene) scene.CaptureEnabled = false;
         AndroidMotion.Cancel(ref atmosphereAnimator);
         atmosphere?.UpdateColors(theme.AtmosphereColors());
-        handler.RemoveCallbacks(Tick);
+        CancelActivityDeadlines();
         CancelLibraryReads();
         pendingCacheRead = null;
         if (immersiveMode)
@@ -324,6 +327,7 @@ public sealed partial class MainActivity : Activity
         }
         CancelMotion();
         runtime.Changed -= Refresh;
+        runtime.TimelineChanged -= OnTimelineChanged;
         runtime.Batch.Changed -= RefreshBatch;
         runtime.AlbumApply.Changed -= Refresh;
         runtime.FontPacks.Changed -= RefreshFontPacks;
@@ -338,6 +342,7 @@ public sealed partial class MainActivity : Activity
 
     protected override void OnDestroy()
     {
+        CancelActivityDeadlines();
         activeOverlayPreviewLanguage = null;
         CancelMotion();
         ReleaseLiquidScene();
@@ -387,15 +392,17 @@ public sealed partial class MainActivity : Activity
     private void MountImmersiveView()
     {
         if (immersiveView is not null) return;
-        immersiveView = new AndroidImmersiveLyricsView(this, runtime, () => ExitImmersiveMode(manual: true), Control);
+        immersiveView = new AndroidImmersiveLyricsView(this, runtime, () => ExitImmersiveMode(manual: true), Control, ScheduleActivityDeadlines);
         SetContentView(immersiveView);
         runtime.SetImmersiveActive(true);
         immersiveView.Refresh();
+        ScheduleActivityDeadlines();
         if (AndroidMotion.SystemEnabled) AndroidMotion.Enter(immersiveView, 0f, .97f, 0f, 0f, 240);
     }
 
     private void ReleaseImmersiveView()
     {
+        CancelActivityDeadlines();
         immersiveView?.Detach();
         immersiveView = null;
         runtime.SetImmersiveActive(false);
@@ -699,6 +706,7 @@ public sealed partial class MainActivity : Activity
         refresh?.Invoke();
         tick?.Invoke();
         lastSettings = runtime.Settings;
+        ScheduleActivityDeadlines();
         var current = scroll;
         int offset = PositionsFor(renderedLandscape)[page];
         if (offset != 0) current.Post(() => current.ScrollTo(0, offset));
@@ -1010,6 +1018,7 @@ public sealed partial class MainActivity : Activity
         tick?.Invoke();
         backdropHost?.NotifyBackdropChanged();
         lastSettings = runtime.Settings;
+        ScheduleActivityDeadlines();
         var current = scroll;
         int offset = PositionsFor(renderedLandscape)[page];
         if (offset != 0) current.Post(() => current.ScrollTo(0, offset));
@@ -1032,6 +1041,7 @@ public sealed partial class MainActivity : Activity
         if (immersiveMode)
         {
             immersiveView?.Refresh();
+            ScheduleActivityDeadlines();
             return;
         }
         if (AppThemes.Find(runtime.Settings.UiTheme).Id != theme.Theme.Id)
@@ -1052,6 +1062,7 @@ public sealed partial class MainActivity : Activity
         refresh?.Invoke();
         tick?.Invoke();
         lastSettings = runtime.Settings;
+        ScheduleActivityDeadlines();
     }
 
     private void RefreshLiquidAtmosphere()
@@ -1080,12 +1091,78 @@ public sealed partial class MainActivity : Activity
         });
     }
 
-    private void Tick()
+    private void CancelActivityDeadlines()
+    {
+        if (runtime is null) return;
+        runtime.Presentation.Cancel(AndroidPresentationSlot.ImmersiveLyrics, this);
+        runtime.Presentation.Cancel(AndroidPresentationSlot.ActivityProgress, this);
+        runtime.Presentation.Cancel(AndroidPresentationSlot.ActivityClock, this);
+    }
+
+    private void ScheduleActivityDeadlines()
+    {
+        if (!resumed) { CancelActivityDeadlines(); return; }
+        if (immersiveMode && immersiveView is { } view)
+        {
+            runtime.Presentation.Set(AndroidPresentationSlot.ImmersiveLyrics,
+                runtime.NextLyricDelayMs(view.PresentedIndex, presentedPositionAvailable: view.PresentedPositionAvailable), ImmersiveDeadline);
+            runtime.Presentation.Set(AndroidPresentationSlot.ActivityProgress,
+                view.NeedsProgress ? runtime.NextProgressDelayMs(view.PresentedProgressPosition, checkPresented: true) : null, ProgressDeadline);
+            runtime.Presentation.Set(AndroidPresentationSlot.ActivityClock,
+                view.NeedsWallClock ? AndroidPresentationTiming.WallClockDelay(DateTime.Now) : null, WallClockDeadline);
+        }
+        else
+        {
+            runtime.Presentation.Cancel(AndroidPresentationSlot.ImmersiveLyrics, this);
+            runtime.Presentation.Cancel(AndroidPresentationSlot.ActivityClock, this);
+            runtime.Presentation.Set(AndroidPresentationSlot.ActivityProgress,
+                tick is not null ? runtime.NextProgressDelayMs(presentedProgressPosition, checkPresented: true) : null, ProgressDeadline);
+        }
+    }
+
+    private void OnTimelineChanged()
+    {
+        if (!resumed || (!immersiveMode && tick is null)) return;
+        if (immersiveMode && immersiveView is { } view)
+        {
+            view.RefreshLyricsIfNeeded();
+            if (view.NeedsProgress) view.RefreshProgress();
+        }
+        else tick?.Invoke();
+        ScheduleActivityDeadlines();
+    }
+
+    private void ImmersiveDeadline()
+    {
+        if (!resumed || !immersiveMode || immersiveView is not { } view) return;
+        view.RefreshLyricsIfNeeded();
+        runtime.Presentation.Set(AndroidPresentationSlot.ImmersiveLyrics,
+            runtime.NextLyricDelayMs(view.PresentedIndex, presentedPositionAvailable: view.PresentedPositionAvailable), ImmersiveDeadline);
+    }
+
+    private void ProgressDeadline()
     {
         if (!resumed) return;
-        if (immersiveMode) immersiveView?.Refresh();
-        else if (runtime.Media.Latest?.Status == PlayState.Playing) tick?.Invoke();
-        handler.PostDelayed(Tick, 200);
+        if (immersiveMode && immersiveView is { } view)
+        {
+            if (view.NeedsProgress) view.RefreshProgress();
+            runtime.Presentation.Set(AndroidPresentationSlot.ActivityProgress,
+                view.NeedsProgress ? runtime.NextProgressDelayMs(view.PresentedProgressPosition, checkPresented: true) : null, ProgressDeadline);
+        }
+        else
+        {
+            tick?.Invoke();
+            runtime.Presentation.Set(AndroidPresentationSlot.ActivityProgress,
+                tick is not null ? runtime.NextProgressDelayMs(presentedProgressPosition, checkPresented: true) : null, ProgressDeadline);
+        }
+    }
+
+    private void WallClockDeadline()
+    {
+        if (!resumed || !immersiveMode || immersiveView is not { } view) return;
+        view.RefreshWallClock();
+        runtime.Presentation.Set(AndroidPresentationSlot.ActivityClock,
+            view.NeedsWallClock ? AndroidPresentationTiming.WallClockDelay(DateTime.Now) : null, WallClockDeadline);
     }
 
     private void Playback()
@@ -1310,24 +1387,21 @@ public sealed partial class MainActivity : Activity
 
         tick = () =>
         {
-            var frame = runtime.Frame();
-            var duration = frame.CurrentTrack?.DurationMs;
-            int target = duration is > 0 && frame.PositionMs is double position
-                ? (int)Math.Clamp(position * 1000 / duration.Value, 0, 1000) : 0;
-            bool newTrack = progressTrack != frame.CurrentTrack;
-            bool playing = frame.PlayState == PlayState.Playing;
-            bool forceSnap = newTrack || !playing || !AndroidMotion.SystemEnabled || !progress.IsShown;
-            if (target != lastProgress || newTrack || (forceSnap && progressAnimator is not null))
-            {
-                AndroidMotion.AnimateProgress(progress, target, snap: forceSnap || lastProgress < 0 || target < lastProgress,
-                    ref progressAnimator, completed: ended =>
-                    {
-                        if (ReferenceEquals(progressAnimator, ended)) progressAnimator = null;
-                    });
-                lastProgress = target;
-                progressTrack = frame.CurrentTrack;
-            }
-            Set(elapsed, Time(frame.PositionMs));
+            var frame = runtime.ProgressFrame();
+            var duration = frame.Track?.DurationMs;
+            bool newTrack = progressTrack != frame.Track;
+            bool playing = frame.State == PlayState.Playing;
+            int target = AndroidPresentationTiming.ProgressValue(frame.Position, duration, progress.Max);
+            bool forceSnap = newTrack || !playing || !AndroidMotion.SystemEnabled || !progress.IsShown || lastProgress < 0 || target < lastProgress;
+            AndroidMotion.AnimateTimelineProgress(progress, frame.Position, duration, frame.Rate,
+                runtime.NextProgressDelayMs(frame.Position, checkPresented: true), forceSnap, ref progressAnimator, completed: ended =>
+                {
+                    if (ReferenceEquals(progressAnimator, ended)) progressAnimator = null;
+                });
+            lastProgress = target;
+            presentedProgressPosition = frame.Position;
+            progressTrack = frame.Track;
+            Set(elapsed, Time(frame.Position));
             Set(total, Time(duration));
             hasPlaybackBinding = true;
         };

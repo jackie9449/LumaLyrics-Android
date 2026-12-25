@@ -93,11 +93,14 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     private View TopHudView => topIsland?.Frame ?? (View)topHud;
     private View BottomHudView => bottomIsland?.Frame ?? (View)bottomHud;
 
-    public AndroidImmersiveLyricsView(Context context, AndroidAppRuntime runtime, Action exit, Action<string> control)
+    private readonly Action timelineDemandChanged;
+
+    public AndroidImmersiveLyricsView(Context context, AndroidAppRuntime runtime, Action exit, Action<string> control, Action timelineDemandChanged)
         : base(context)
     {
         this.runtime = runtime;
         this.control = control;
+        this.timelineDemandChanged = timelineDemandChanged;
         theme = new(context, AppThemes.Find(runtime.Settings.UiTheme));
         touchSlop = ViewConfiguration.Get(context)!.ScaledTouchSlop;
         hideHud = new Java.Lang.Runnable(HideHudIfIdle);
@@ -239,6 +242,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
 
         int previousIndex = activeIndex;
         activeIndex = frame.ActiveIndex;
+        PresentedPositionAvailable = frame.PositionMs.HasValue;
         if (rebuild || resizing || resetMotion || prevSynced != synced)
         {
             heightsDirty |= resizing;
@@ -262,43 +266,15 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             QueueScroll(snap: false);
         }
 
-        string time = DateTime.Now.ToString("HH:mm");
         string title = track?.Title ?? "等待播放";
         string artist = track?.Artist ?? "";
         string album = track?.Album ?? "";
         Text(hudTitle, Join(title, artist));
         Text(quietTitle, title);
-        Text(quietClock, time);
         Text(stageTitle, title);
         Text(stageArtist, Join(artist, album));
-        Text(stageClock, time);
-        string positionText = FormatTime(frame.PositionMs);
-        string durationText = FormatTime(track?.DurationMs);
-        Text(elapsed, positionText);
-        Text(duration, durationText);
-        Text(stageTimes, $"{positionText}  /  {durationText}");
         bool playing = frame.PlayState == PlayState.Playing;
-        int progress = track?.DurationMs is > 0 and var length && frame.PositionMs is double position
-            ? (int)Math.Clamp(position * hudProgress.Max / length, 0, hudProgress.Max) : 0;
-        bool hudForceSnap = newTrack || !playing || !motion || !hudVisible || !hudProgress.IsShown;
-        if (progress != lastHudProgress || newTrack || (hudForceSnap && hudProgressAnimator is not null))
-        {
-            bool snap = hudForceSnap || changeLayout || lastHudProgress < 0 || progress < lastHudProgress;
-            lastHudProgress = progress;
-            AndroidMotion.AnimateProgress(hudProgress, progress, snap, ref hudProgressAnimator,
-                completed: ended => { if (ReferenceEquals(hudProgressAnimator, ended)) hudProgressAnimator = null; });
-        }
-        if (stageProgress is { } meter)
-        {
-            bool stageForceSnap = newTrack || !playing || !motion || !meter.IsShown;
-            if (progress != lastStageProgress || newTrack || (stageForceSnap && stageProgressAnimator is not null))
-            {
-                bool snap = stageForceSnap || changeLayout || lastStageProgress < 0 || progress < lastStageProgress;
-                lastStageProgress = progress;
-                AndroidMotion.AnimateProgress(meter, progress, snap, ref stageProgressAnimator,
-                    completed: ended => { if (ReferenceEquals(stageProgressAnimator, ended)) stageProgressAnimator = null; });
-            }
-        }
+        RefreshProgress(force: newTrack || changeLayout || resetMotion);
 
         var media = runtime.Media.Latest;
         Enable(previous.Button, media?.CanPrevious == true);
@@ -362,6 +338,58 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             ApplyHudVisibility(animate: false);
         }
         else UpdateQuietHeader(motion);
+        RefreshWallClock();
+    }
+
+    internal int PresentedIndex => activeIndex;
+    internal bool PresentedPositionAvailable { get; private set; }
+    internal double? PresentedProgressPosition { get; private set; }
+    internal bool NeedsProgress => !detached && (hudVisible || stageProgress is not null);
+    internal bool NeedsWallClock => !detached && (quietVisible || stageClock is not null);
+
+    internal void RefreshLyricsIfNeeded()
+    {
+        if (!detached && (runtime.CurrentLyricIndex != activeIndex ||
+            PresentedPositionAvailable != runtime.ProgressFrame().Position.HasValue)) Refresh();
+    }
+
+    internal void RefreshWallClock()
+    {
+        if (!NeedsWallClock) return;
+        string time = DateTime.Now.ToString("HH:mm");
+        if (quietVisible) Text(quietClock, time);
+        if (stageClock is not null) Text(stageClock, time);
+    }
+
+    internal void RefreshProgress(bool force = false)
+    {
+        if (!NeedsProgress) return;
+        var frame = runtime.ProgressFrame();
+        var length = frame.Track?.DurationMs;
+        string positionText = FormatTime(frame.Position);
+        string durationText = FormatTime(length);
+        bool playing = frame.State == PlayState.Playing;
+        PresentedProgressPosition = frame.Position;
+        long? next = runtime.NextProgressDelayMs(frame.Position, checkPresented: true);
+        if (hudVisible)
+        {
+            Text(elapsed, positionText);
+            Text(duration, durationText);
+            AndroidMotion.AnimateTimelineProgress(hudProgress, frame.Position, length, frame.Rate, next,
+                force || !playing || !MotionEnabled || lastHudProgress < 0 ||
+                    AndroidPresentationTiming.ProgressValue(frame.Position, length, hudProgress.Max) < lastHudProgress, ref hudProgressAnimator,
+                completed: ended => { if (ReferenceEquals(hudProgressAnimator, ended)) hudProgressAnimator = null; }, allowMotion: MotionEnabled);
+            lastHudProgress = AndroidPresentationTiming.ProgressValue(frame.Position, length, hudProgress.Max);
+        }
+        if (stageProgress is { } meter)
+        {
+            Text(stageTimes, $"{positionText}  /  {durationText}");
+            AndroidMotion.AnimateTimelineProgress(meter, frame.Position, length, frame.Rate, next,
+                force || !playing || !MotionEnabled || lastStageProgress < 0 ||
+                    AndroidPresentationTiming.ProgressValue(frame.Position, length, meter.Max) < lastStageProgress, ref stageProgressAnimator,
+                completed: ended => { if (ReferenceEquals(stageProgressAnimator, ended)) stageProgressAnimator = null; }, allowMotion: MotionEnabled);
+            lastStageProgress = AndroidPresentationTiming.ProgressValue(frame.Position, length, meter.Max);
+        }
     }
 
     private void BuildStage()
@@ -857,11 +885,13 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         if (!visible)
         {
             AndroidMotion.Cancel(ref hudProgressAnimator);
-            if (lastHudProgress >= 0) hudProgress.Progress = lastHudProgress;
+            lastHudProgress = -1;
         }
         handler.RemoveCallbacks(hideHud);
         ApplyHudVisibility(MotionEnabled);
-        if (visible) RestartHudTimeout();
+        if (visible) { RefreshProgress(force: true); RestartHudTimeout(); }
+        RefreshWallClock();
+        timelineDemandChanged();
     }
 
     private void ApplyHudVisibility(bool animate)
