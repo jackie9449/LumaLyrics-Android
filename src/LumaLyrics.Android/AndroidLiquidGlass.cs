@@ -46,6 +46,7 @@ internal sealed class LiquidAtmosphereDrawable(LiquidAtmosphereColors colors) : 
     private Shader? baseShader, mainGlow, sideGlow, dockGlow, vignette;
     private LiquidAtmosphereColors colors = colors;
     private float phase;
+    private int boundsWidth, boundsHeight;
     private int opacity = 255;
     public LiquidAtmosphereColors Colors => colors;
     public override int Opacity => (int)Format.Translucent;
@@ -62,13 +63,15 @@ internal sealed class LiquidAtmosphereDrawable(LiquidAtmosphereColors colors) : 
     {
         if (phase == value) return;
         phase = value;
-        ApplyDrift(Bounds);
+        ApplyDrift();
         InvalidateSelf();
     }
 
     protected override void OnBoundsChange(Rect bounds)
     {
         base.OnBoundsChange(bounds);
+        boundsWidth = bounds.Width();
+        boundsHeight = bounds.Height();
         if (bounds.IsEmpty) return;
         RebuildColors(bounds);
         float w = bounds.Width(), h = bounds.Height();
@@ -96,17 +99,17 @@ internal sealed class LiquidAtmosphereDrawable(LiquidAtmosphereColors colors) : 
         mainGlow = Glow(x + w * .17f, y + h * .13f, span * .64f, colors.Glow, .58f);
         sideGlow = Glow(x + w * .93f, y + h * .62f, span * .54f, colors.GlowSecondary, .46f);
         dockGlow = Glow(x + w * .64f, y + h * .99f, span * .44f, colors.Accent, .24f);
-        ApplyDrift(bounds);
+        ApplyDrift();
 
         static RadialGradient Glow(float x, float y, float radius, Color color, float alpha) => new(x, y, radius,
             [LiquidOptics.Alpha(color, alpha).ToArgb(), LiquidOptics.Alpha(color, alpha * .40f).ToArgb(),
                 LiquidOptics.Alpha(color, 0).ToArgb()], [0f, .45f, 1f], Shader.TileMode.Clamp!);
     }
 
-    private void ApplyDrift(Rect bounds)
+    private void ApplyDrift()
     {
         float angle = phase * MathF.Tau;
-        float dx = MathF.Sin(angle) * bounds.Width(), dy = MathF.Sin(angle * 2) * bounds.Height();
+        float dx = MathF.Sin(angle) * boundsWidth, dy = MathF.Sin(angle * 2) * boundsHeight;
         Shift(mainGlow, dx * .035f, dy * .018f);
         Shift(sideGlow, -dx * .045f, dy * .021f);
         Shift(dockGlow, dx * .025f, -dy * .009f);
@@ -584,7 +587,12 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
     private bool captureEnabled, isCapturing, captureFailed, lensNotifyQueued;
     private bool backdropDirty = true, captureCooldownQueued;
     private long lastCaptureUptimeMs;
-    private (int Left, int Top, int Right, int Bottom)[] capturedRects = [];
+    // Scratch geometry belongs to this UI-thread host. Reuse Java peers and managed
+    // collections rather than allocate them on every dirty capture.
+    private readonly Rect unionRect = new(), sampleRect = new();
+    private readonly Path capturePath = new();
+    private readonly List<(int Left, int Top, int Right, int Bottom)> lensRects = [];
+    private readonly List<(int Left, int Top, int Right, int Bottom)> capturedRects = [];
     public LiquidAtmosphereDrawable? Atmosphere { get; set; }
     public bool HasBackdrop { get; private set; }
     public long BackdropGeneration { get; private set; }
@@ -674,9 +682,9 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
         backdropDirty = false;
         lastCaptureUptimeMs = now;
 
-        using var unionRect = new Rect();
-        using var rect = new Rect();
-        var lensRects = new List<(int Left, int Top, int Right, int Bottom)>();
+        unionRect.SetEmpty();
+        var rect = sampleRect;
+        lensRects.Clear();
         long sumArea = 0;
         int margin = (int)MathF.Ceiling(32f * Resources!.DisplayMetrics!.Density);
         foreach (var lens in lenses)
@@ -725,19 +733,24 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
             {
                 if (useClipPath)
                 {
-                    using var clipPath = new Path();
-                    clipPath.SetFillType(Path.FillType.Winding!);
-                    foreach (var rect in lensRects)
-                        clipPath.AddRect(rect.Left, rect.Top, rect.Right, rect.Bottom, Path.Direction.Cw!);
-                    recording.ClipPath(clipPath);
+                    // Equal geometry keeps the exact previous winding path.
+                    if (!capturedRects.SequenceEqual(lensRects))
+                    {
+                        capturePath.Rewind();
+                        capturePath.SetFillType(Path.FillType.Winding!);
+                        foreach (var rect in lensRects)
+                            capturePath.AddRect(rect.Left, rect.Top, rect.Right, rect.Bottom, Path.Direction.Cw!);
+                    }
+                    recording.ClipPath(capturePath);
                 }
                 else recording.ClipRect(unionRect);
                 DrawAtmosphere(recording);
                 base.DispatchDraw(recording);
             }
             finally { node.EndRecording(); }
-            capturedRects = useClipPath ? [.. lensRects] :
-                [(unionRect.Left, unionRect.Top, unionRect.Right, unionRect.Bottom)];
+            capturedRects.Clear();
+            if (useClipPath) capturedRects.AddRange(lensRects);
+            else capturedRects.Add((unionRect.Left, unionRect.Top, unionRect.Right, unionRect.Bottom));
             BackdropGeneration++;
             HasBackdrop = true;
             QueueLensRefresh();
@@ -766,7 +779,7 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
     private void ReleaseBackdrop()
     {
         HasBackdrop = false;
-        capturedRects = [];
+        capturedRects.Clear();
         backdropDirty = true;
         foreach (var lens in lenses) lens.OnBackdropReleased();
         backdropNode?.DiscardDisplayList();
@@ -792,7 +805,20 @@ internal sealed class LiquidBackdropHostLayout(Context context) : FrameLayout(co
         lensNotifyQueued = false;
         if (OperatingSystem.IsAndroidVersionAtLeast(31)) ReleaseBackdrop();
         lenses.Clear();
+        lensRects.Clear();
+        capturePath.Rewind();
         base.OnDetachedFromWindow();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            unionRect.Dispose();
+            sampleRect.Dispose();
+            capturePath.Dispose();
+        }
+        base.Dispose(disposing);
     }
 }
 

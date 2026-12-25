@@ -72,6 +72,7 @@ public static class AndroidOverlayFonts
     }
 
     private static int cacheVersion;
+    internal static int Generation { get { lock (CacheGate) return cacheVersion; } }
     private static readonly Lazy<HashSet<string>> InstalledFallbacks = new(() => LyricFontLanguages.All
         .Select(language => language.Fallback).Distinct(StringComparer.Ordinal)
         .Where(id => AndroidOverlayFontCatalog.FindBuiltIn(id)?.AssetPath is not null ||

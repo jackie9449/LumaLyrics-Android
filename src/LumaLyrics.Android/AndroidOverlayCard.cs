@@ -21,6 +21,7 @@ internal sealed class AndroidOverlayCard : LinearLayout
     public Action<Drawable>? SurfaceUpdated { get; set; }
     private const int TypefaceCacheLimit = 32;
     private readonly Dictionary<(string FontId, string Weight, string Root, string LanguageTag), Typeface> typefaces = new();
+    private int fontGeneration = -1;
     private bool transitionActive;
     private readonly Dictionary<TextView, string> renderedLines = new();
     private string dataRoot = "", chineseScript = "original";
@@ -133,6 +134,8 @@ internal sealed class AndroidOverlayCard : LinearLayout
         private float outlineWidth;
         private Color outlineColor;
         public bool HasChineseText { get; set; }
+        public Typeface? BoundTypeface { get; set; }
+        public string? BoundLanguage { get; set; }
 
         public void SetContrastOutline(float width, Color color)
         {
@@ -199,6 +202,14 @@ internal sealed class AndroidOverlayCard : LinearLayout
 
     public void ShowLines(string original, string translated, string following, string? originalLanguage = null)
     {
+        int generation = AndroidOverlayFonts.Generation;
+        if (fontGeneration != generation)
+        {
+            // Keep visible Java TextView references alive; only forget cached lookup results.
+            typefaces.Clear();
+            renderedLines.Clear();
+            fontGeneration = generation;
+        }
         if (this.originalLanguage != originalLanguage)
         {
             this.originalLanguage = originalLanguage;
@@ -272,11 +283,19 @@ internal sealed class AndroidOverlayCard : LinearLayout
                 if (typefaces.Count >= TypefaceCacheLimit) typefaces.Clear();
                 typefaces.Add(key, typeface);
             }
-            view.Typeface = typeface;
-            using var locale = global::Java.Util.Locale.ForLanguageTag(language);
-            view.TextLocale = locale!;
-            view.TextDirection = LyricFontLanguages.Get(language).Script is "Arab" or "Hebr"
-                ? TextDirection.Rtl : TextDirection.FirstStrongLtr;
+            if (!ReferenceEquals(view.BoundTypeface, typeface))
+            {
+                view.Typeface = typeface;
+                view.BoundTypeface = typeface;
+            }
+            if (view.BoundLanguage != language)
+            {
+                using var locale = global::Java.Util.Locale.ForLanguageTag(language);
+                view.TextLocale = locale!;
+                view.TextDirection = LyricFontLanguages.Get(language).Script is "Arab" or "Hebr"
+                    ? TextDirection.Rtl : TextDirection.FirstStrongLtr;
+                view.BoundLanguage = language;
+            }
         }
         if (changed) view.Text = text;
         var visibility = text.Length == 0 ? ViewStates.Gone : ViewStates.Visible;

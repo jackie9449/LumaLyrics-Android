@@ -24,6 +24,8 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
     public Color DetailSurface => Mix(palette.Panel, palette.Control, .34f);
     public Color QuietBorder => WithAlpha(palette.Border, .30f);
     private Palette palette = CreatePalette(theme, null);
+    private WeakReference<Bitmap>? lastArtwork;
+    private Palette? lastArtworkPalette;
 
     private sealed record Palette(Color Start, Color End, Color Panel, Color Raised, Color Control,
         Color Soft, Color Border, Color Accent, Color Glow, Color GlowSecondary, Color Muted, Color AccentText);
@@ -52,7 +54,19 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
         if (Theme.Id is not ("liquid" or "frost")) return;
         if (bitmap is null)
         {
+            lastArtwork = null;
+            lastArtworkPalette = null;
             palette = CreatePalette(Theme, null);
+            return;
+        }
+        if (lastArtwork is null || !lastArtwork.TryGetTarget(out var last) || !ReferenceEquals(last, bitmap))
+        {
+            lastArtwork = new(bitmap);
+            lastArtworkPalette = null;
+        }
+        if (lastArtworkPalette is { } cached)
+        {
+            palette = cached;
             return;
         }
         if (IsLiquid)
@@ -60,29 +74,39 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
             const int size = 12;
             var samples = new ArtworkColor[size * size];
             int width = bitmap.Width, height = bitmap.Height;
+            // Sample the same coordinates/ARGB values as before, but transfer a
+            // whole native row at a time (12 JNI calls rather than 144).
+            var row = new int[width];
             for (int y = 0; y < size; y++)
-            for (int x = 0; x < size; x++)
             {
-                var pixel = new Color(bitmap.GetPixel((2 * x + 1) * width / (2 * size),
-                    (2 * y + 1) * height / (2 * size)));
-                samples[y * size + x] = new ArtworkColor(pixel.R, pixel.G, pixel.B, pixel.A);
+                bitmap.GetPixels(row, 0, width, 0, AndroidRenderPowerPolicy.CenterSample(y, height, size), width, 1);
+                for (int x = 0; x < size; x++)
+                {
+                    var pixel = new Color(row[AndroidRenderPowerPolicy.CenterSample(x, width, size)]);
+                    samples[y * size + x] = new ArtworkColor(pixel.R, pixel.G, pixel.B, pixel.A);
+                }
             }
             var artworkTheme = ArtworkPalette.Extract(samples)?.ApplyTo(Theme) ?? Theme;
-            palette = CreatePalette(artworkTheme, null);
+            palette = lastArtworkPalette = CreatePalette(artworkTheme, null);
             return;
         }
 
         // Frosted retains its existing cover tint and contrast.
         int red = 0, green = 0, blue = 0, n = 0;
+        int coverWidth = bitmap.Width, coverHeight = bitmap.Height;
+        var coverRow = new int[coverWidth];
         for (int y = 1; y <= 5; y++)
-        for (int x = 1; x <= 5; x++)
         {
-            uint argb = unchecked((uint)bitmap.GetPixel(x * bitmap.Width / 6, y * bitmap.Height / 6));
-            if ((argb >> 24) < 128) continue;
-            red += (int)((argb >> 16) & 0xff);
-            green += (int)((argb >> 8) & 0xff);
-            blue += (int)(argb & 0xff);
-            n++;
+            bitmap.GetPixels(coverRow, 0, coverWidth, 0, y * coverHeight / 6, coverWidth, 1);
+            for (int x = 1; x <= 5; x++)
+            {
+                uint argb = unchecked((uint)coverRow[x * coverWidth / 6]);
+                if ((argb >> 24) < 128) continue;
+                red += (int)((argb >> 16) & 0xff);
+                green += (int)((argb >> 8) & 0xff);
+                blue += (int)(argb & 0xff);
+                n++;
+            }
         }
         Color? cover = null;
         if (n > 0)
@@ -93,7 +117,7 @@ internal sealed class AndroidThemeRenderer(Context context, AppTheme theme)
             if (Math.Max(red, Math.Max(green, blue)) - Math.Min(red, Math.Min(green, blue)) >= 10)
                 cover = Color.Rgb(red, green, blue);
         }
-        palette = CreatePalette(Theme, cover);
+        palette = lastArtworkPalette = CreatePalette(Theme, cover);
     }
 
     public int[] BackgroundColors() => [palette.Start.ToArgb(), palette.End.ToArgb()];

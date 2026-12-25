@@ -189,12 +189,22 @@ internal static class AndroidMotion
     internal sealed class ArtworkFade(ImageView current, ImageView outgoing) : IDisposable
     {
         private Bitmap? snapshot, previous;
+        private WeakReference<Bitmap>? source;
         private ValueAnimator? animator;
 
         public void Show(Bitmap? artwork, bool animate, long durationMs)
         {
             AndroidMotion.Cancel(ref animator);
             ClearOutgoing();
+            // A motion reset or identical presentation keeps the owned immutable
+            // snapshot. Never borrow/dispose the media source's active bitmap.
+            if (!animate && artwork is not null && snapshot is not null &&
+                source is not null && source.TryGetTarget(out var last) && ReferenceEquals(last, artwork))
+            {
+                current.Alpha = 1f;
+                return;
+            }
+            source = artwork is null ? null : new(artwork);
             previous = snapshot;
             snapshot = AndroidMotion.TryCopyBitmap(artwork);
             current.SetImageBitmap(snapshot ?? artwork);
@@ -241,6 +251,7 @@ internal static class AndroidMotion
             current.SetImageDrawable(null);
             snapshot?.Dispose();
             snapshot = null;
+            source = null;
         }
 
         private void ClearOutgoing()

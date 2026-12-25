@@ -51,6 +51,8 @@ public sealed class AndroidMediaSessionSource : IPlaybackSource
     public string? LastRefreshIssue { get; private set; }
     public PlaybackSnapshot? Latest { get; private set; }
     public Bitmap? CurrentArtwork { get; private set; }
+    // Bound missed-art retries; a metadata callback always resets the deadline.
+    private long artworkRetryAt;
     public event Action<PlaybackSnapshot?>? Changed;
     internal event Action? DiagnosticsChanged;
 
@@ -302,6 +304,7 @@ public sealed class AndroidMediaSessionSource : IPlaybackSource
         if (ReferenceEquals(selected, entry)) return;
         selected = entry;
         selectedTrack = null;
+        artworkRetryAt = 0;
         SetArtwork(null);
         generation++;
         nativeTimeline = 0;
@@ -345,6 +348,7 @@ public sealed class AndroidMediaSessionSource : IPlaybackSource
             if (string.IsNullOrWhiteSpace(title))
             {
                 selectedTrack = null;
+                artworkRetryAt = 0;
                 SetArtwork(null);
                 Publish(null, force: forcePublish);
                 return;
@@ -356,7 +360,7 @@ public sealed class AndroidMediaSessionSource : IPlaybackSource
             bool recordingChanged = Latest?.Track != track || Latest.Generation != generation;
             if (recordingChanged) revision++;
             selectedTrack = track;
-            if (recordingChanged || CurrentArtwork is null)
+            if (AndroidRenderPowerPolicy.ShouldProbeArtwork(recordingChanged, CurrentArtwork is not null, lastProbeAt, artworkRetryAt))
             {
                 using var cover = metadata.GetBitmap(MediaMetadata.MetadataKeyAlbumArt) ?? metadata.GetBitmap(MediaMetadata.MetadataKeyArt);
                 Bitmap? artwork = null;
@@ -366,6 +370,7 @@ public sealed class AndroidMediaSessionSource : IPlaybackSource
                     artwork = scale < 1 ? Bitmap.CreateScaledBitmap(cover, Math.Max(1, (int)(cover.Width * scale)),
                         Math.Max(1, (int)(cover.Height * scale)), true) : cover.Copy(Bitmap.Config.Argb8888!, false);
                 }
+                artworkRetryAt = AndroidRenderPowerPolicy.ArtworkRetryAt(artwork is not null, lastProbeAt);
                 artworkChanged = CurrentArtwork is not null || artwork is not null;
                 SetArtwork(artwork);
             }
@@ -467,6 +472,7 @@ public sealed class AndroidMediaSessionSource : IPlaybackSource
         if (!entry.Alive || !sessions.Contains(entry)) return;
         Interlocked.Increment(ref metadataEvents);
         if (!ReferenceEquals(selected, entry)) return;
+        artworkRetryAt = 0;
         metadataDirty = true;
         QueueEvents();
     }

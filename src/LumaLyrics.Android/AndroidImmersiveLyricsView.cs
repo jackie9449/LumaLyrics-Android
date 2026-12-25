@@ -54,6 +54,12 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     private bool? stackedTransport;
     private Keycode? pendingConfirmKey;
     private readonly List<PreparedLine> preparedLines = [];
+    // Retain exact native TextView measurements across changes of the active
+    // line's fallback language; keyed by the actual per-line locale and face.
+    private const int MeasurementCacheLimit = 1024;
+    private readonly Dictionary<PreparedLine, int> measurementCache = new();
+    private readonly Dictionary<string, PreparedLine[]> languageVariants = new(StringComparer.Ordinal);
+    private (int Width, float FontSize, float FontScale, int DensityDpi, string Configuration)? measurementKey;
     private readonly Dictionary<int, LyricRowHolder> mountedRows = new();
     private readonly Stack<LyricRowHolder> recycledPool = new();
     private readonly List<int> recycleIndices = [];
@@ -62,6 +68,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
     private int topPad, bottomPad, totalContentHeight, measuredContentWidth, measuredViewportHeight;
     private float measuredFontScale, measuredFontSize;
     private bool heightsDirty;
+    private int fontAssetGeneration = -1;
     private string? primaryLanguage;
     private bool showTranslation;
     private readonly Rect touchBounds = new();
@@ -219,15 +226,23 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         }
 
         track = frame.CurrentTrack;
-        bool rebuild = changeLayout || newTrack || !ReferenceEquals(lines, frame.Lines) ||
-            primaryLanguage != frame.PrimaryLanguage || showTranslation != settings.ShowChineseTranslation ||
+        int currentFontGeneration = AndroidOverlayFonts.Generation;
+        bool changedDocument = fontAssetGeneration != currentFontGeneration || changeLayout || newTrack || !ReferenceEquals(lines, frame.Lines) ||
+            showTranslation != settings.ShowChineseTranslation ||
             fontTypography?.Appearance != typography.Appearance ||
             fontTypography?.UniversalFamily != typography.UniversalFamily || script != settings.ChineseScript;
+        bool rebuild = changedDocument || primaryLanguage != frame.PrimaryLanguage;
+        if (changedDocument)
+        {
+            measurementCache.Clear();
+            languageVariants.Clear();
+        }
+        fontAssetGeneration = currentFontGeneration;
         bool resizing = fontSize != typography.SizeSp;
         fontSize = typography.SizeSp;
         bool prevSynced = synced;
         synced = frame.IsSynced;
-        if (rebuild)
+        if (changedDocument)
         {
             lines = frame.Lines;
             primaryLanguage = frame.PrimaryLanguage;
@@ -237,8 +252,27 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             fontTypography = typography;
             BuildLyrics(frame, typography);
         }
-        else if (lines?.Count == 0)
-            Text(emptyStatusView, frame.Instrumental ? "" : frame.StatusText);
+        else
+        {
+            if (primaryLanguage != frame.PrimaryLanguage)
+            {
+                primaryLanguage = frame.PrimaryLanguage;
+                // The old renderer would rebuild every row using the new fallback.
+                // Keep that exact fallback semantics, but don't destroy/recreate the
+                // existing views or remeasure unaffected lines on mixed-language songs.
+                if (frame.Lines.Count > 0)
+                {
+                    var variant = PrepareLyrics(frame, typography);
+                    for (int i = 0; i < variant.Length; i++)
+                    {
+                        if (preparedLines[i] == variant[i]) continue;
+                        preparedLines[i] = variant[i];
+                        heightsDirty = true;
+                    }
+                }
+            }
+            if (lines?.Count == 0) Text(emptyStatusView, frame.Instrumental ? "" : frame.StatusText);
+        }
 
         int previousIndex = activeIndex;
         activeIndex = frame.ActiveIndex;
@@ -483,7 +517,13 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             return;
         }
         heightsDirty = true;
+        preparedLines.AddRange(PrepareLyrics(frame, typography));
+    }
+
+    private PreparedLine[] PrepareLyrics(ImmersiveLyricFrame frame, AndroidImmersiveFonts.Typography typography)
+    {
         string originalFallback = frame.PrimaryLanguage;
+        if (languageVariants.TryGetValue(originalFallback, out var cached)) return cached;
         string translatedLanguage = script == "traditional" ? "zh-Hant" : "zh-Hans";
         var faces = new Dictionary<string, Typeface>(StringComparer.Ordinal);
         Typeface Face(string tag)
@@ -493,13 +533,18 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             return face;
         }
         var translatedFont = Face(translatedLanguage);
-        foreach (var line in frame.Lines)
+        var prepared = new PreparedLine[frame.Lines.Count];
+        for (int i = 0; i < prepared.Length; i++)
         {
+            var line = frame.Lines[i];
             string tag = AndroidOverlayFonts.DetectLanguage(line.Primary, originalFallback);
             if (tag is ("zh-Hans" or "zh-Hant") && script is ("simplified" or "traditional"))
                 tag = translatedLanguage;
-            preparedLines.Add(new(line.Primary, line.Translation, tag, translatedLanguage, Face(tag), translatedFont));
+            prepared[i] = new(line.Primary, line.Translation, tag, translatedLanguage, Face(tag), translatedFont);
         }
+        if (languageVariants.Count < 4 && prepared.Length <= MeasurementCacheLimit)
+            languageVariants.TryAdd(originalFallback, prepared);
+        return prepared;
     }
 
     private void ClearRows()
@@ -581,13 +626,28 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
                 rowHeights = new int[preparedLines.Count];
                 rowTops = new int[preparedLines.Count];
             }
+            var key = (width, (float)fontSize, scale, (int)(Resources?.DisplayMetrics?.DensityDpi ?? 0),
+                Resources?.Configuration?.ToString() ?? "");
+            if (measurementKey != key)
+            {
+                measurementCache.Clear();
+                measurementKey = key;
+            }
             for (int i = 0; i < preparedLines.Count; i++)
             {
+                var line = preparedLines[i];
+                if (measurementCache.TryGetValue(line, out int cachedHeight))
+                {
+                    rowHeights[i] = cachedHeight;
+                    continue;
+                }
                 BindText(template, i);
                 // The offscreen template never receives a layout pass between bindings.
                 template.Container.ForceLayout();
                 template.Container.Measure(w, h);
                 rowHeights[i] = template.Container.MeasuredHeight;
+                if (measurementCache.Count < MeasurementCacheLimit)
+                    measurementCache.TryAdd(line, rowHeights[i]);
             }
             measuredContentWidth = width;
             measuredFontScale = scale;
@@ -983,6 +1043,18 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         UpdateAtmosphereDrift();
     }
 
+    protected override void OnWindowVisibilityChanged(ViewStates visibility)
+    {
+        base.OnWindowVisibilityChanged(visibility);
+        if (IsAttachedToWindow && !detached) UpdateAtmosphereDrift();
+    }
+
+    protected override void OnVisibilityChanged(View changedView, ViewStates visibility)
+    {
+        base.OnVisibilityChanged(changedView, visibility);
+        if (IsAttachedToWindow && !detached) UpdateAtmosphereDrift();
+    }
+
     protected override void OnDetachedFromWindow()
     {
         Detach();
@@ -1001,6 +1073,8 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         AndroidMotion.Cancel(ref stageProgressAnimator);
         AndroidMotion.Cancel(ref backgroundAnimator);
         AndroidMotion.Cancel(ref atmosphereDrift);
+        measurementCache.Clear();
+        languageVariants.Clear();
         if (backdropHost is { } scene) scene.CaptureEnabled = false;
         ClearRows();
         lyricsScroll = null;
@@ -1185,6 +1259,7 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
         base.OnConfigurationChanged(newConfig);
         if (detached) return;
         UpdateTransportLayout();
+        measurementCache.Clear();
         heightsDirty = true;
         QueueScroll(snap: true);
     }
@@ -1345,7 +1420,16 @@ internal sealed class AndroidImmersiveLyricsView : FrameLayout
             AndroidMotion.Cancel(ref atmosphereDrift);
             return;
         }
-        if (atmosphereDrift is not null) return;
+        if (WindowVisibility != ViewStates.Visible || !IsShown)
+        {
+            if (atmosphereDrift is { IsPaused: false } hidden) hidden.Pause();
+            return;
+        }
+        if (atmosphereDrift is { } existing)
+        {
+            if (existing.IsPaused) existing.Resume();
+            return;
+        }
         int phaseStep = -1;
         var motion = atmosphereDrift = ValueAnimator.OfFloat(0f, 1f)!;
         motion.SetDuration(18_000);

@@ -1015,6 +1015,14 @@ public sealed class LyricsOverlayService : Service
     private void SyncDialogWindowParams(Window hostWindow)
     {
         var attrs = hostWindow.Attributes!;
+        if (attrs.Type == WindowManagerTypes.ApplicationOverlay &&
+            attrs.Format == Format.Translucent &&
+            attrs.Width == layout!.Width &&
+            attrs.Height == ViewGroup.LayoutParams.WrapContent &&
+            attrs.Gravity == layout.Gravity && attrs.X == layout.X && attrs.Y == layout.Y &&
+            attrs.Flags == layout.Flags && attrs.Alpha == layout.Alpha &&
+            attrs.LayoutInDisplayCutoutMode == layout.LayoutInDisplayCutoutMode)
+            return; // Preserve all live system blur attributes and avoid equal Binder layout updates.
         attrs.Type = WindowManagerTypes.ApplicationOverlay;
         attrs.Format = Format.Translucent;
         attrs.Width = layout!.Width;
