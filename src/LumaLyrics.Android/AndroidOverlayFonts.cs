@@ -390,7 +390,7 @@ public static class AndroidOverlayFonts
     internal static async Task<string> ImportAsync(Context context, string dataRoot, string pathOrUri) =>
         (await ImportBatchAsync(context, dataRoot, [pathOrUri]).ConfigureAwait(false))[0];
 
-    internal static async Task<IReadOnlyList<string>> ImportBatchAsync(Context context, string dataRoot, IReadOnlyList<string> pathsOrUris)
+    internal static async Task<IReadOnlyList<string>> ImportBatchAsync(Context context, string dataRoot, IReadOnlyList<string> pathsOrUris, CancellationToken token = default)
     {
         string directory = Path.Combine(dataRoot, "fonts");
         Directory.CreateDirectory(directory);
@@ -398,17 +398,18 @@ public static class AndroidOverlayFonts
         Exception? lastFailure = null;
         foreach (string source in pathsOrUris.Distinct(StringComparer.Ordinal))
         {
+            token.ThrowIfCancellationRequested();
             try
             {
                 var (stream, name) = OpenImportSource(context, source);
                 using var input = stream;
-                byte[] header = await ReadImportHeaderAsync(input).ConfigureAwait(false);
+                byte[] header = await ReadImportHeaderAsync(input, token).ConfigureAwait(false);
                 bool archive = Path.GetExtension(name).Equals(".zip", StringComparison.OrdinalIgnoreCase) ||
                     header.AsSpan().SequenceEqual("PK\x03\x04"u8);
                 if (archive)
-                    await ImportArchiveAsync(input, header, directory, imported).ConfigureAwait(false);
+                    await ImportArchiveAsync(input, header, directory, imported, token).ConfigureAwait(false);
                 else
-                    imported.Add(await SaveImportedFontAsync(input, header, name, directory).ConfigureAwait(false));
+                    imported.Add(await SaveImportedFontAsync(input, header, name, directory, token).ConfigureAwait(false));
             }
             catch (Exception e) when (e is InvalidDataException or IOException or UnauthorizedAccessException or
                 ArgumentException or Java.Lang.SecurityException or Java.IO.IOException)
@@ -418,7 +419,7 @@ public static class AndroidOverlayFonts
         }
         if (imported.Count == 0)
             throw new InvalidDataException("未能导入字体。请选择 1 KiB 至 32 MiB 的有效 TTF、OTF、TTC 文件或包含字体的 ZIP。", lastFailure);
-        return imported.AsReadOnly();
+        return imported.Distinct(StringComparer.Ordinal).ToList().AsReadOnly();
     }
 
     private static (Stream Stream, string Name) OpenImportSource(Context context, string pathOrUri)
@@ -439,15 +440,15 @@ public static class AndroidOverlayFonts
         return (input, Path.GetFileName(name));
     }
 
-    private static async Task<byte[]> ReadImportHeaderAsync(Stream input)
+    private static async Task<byte[]> ReadImportHeaderAsync(Stream input, CancellationToken token)
     {
         byte[] header = new byte[4];
-        if (await input.ReadAtLeastAsync(header, header.Length, false).ConfigureAwait(false) != header.Length)
+        if (await input.ReadAtLeastAsync(header, header.Length, false, token).ConfigureAwait(false) != header.Length)
             throw new InvalidDataException("字体文件不完整。");
         return header;
     }
 
-    private static async Task ImportArchiveAsync(Stream input, byte[] header, string directory, List<string> imported)
+    private static async Task ImportArchiveAsync(Stream input, byte[] header, string directory, List<string> imported, CancellationToken token)
     {
         if (input.CanSeek)
         {
@@ -460,7 +461,7 @@ public static class AndroidOverlayFonts
         string temporary = Path.Combine(directory, $".{Guid.NewGuid():N}.tmp");
         await using var archiveFile = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None,
             81920, FileOptions.Asynchronous | FileOptions.DeleteOnClose);
-        await CopyImportStreamAsync(input, archiveFile, header, MaximumArchiveBytes).ConfigureAwait(false);
+        await CopyImportStreamAsync(input, archiveFile, header, MaximumArchiveBytes, token).ConfigureAwait(false);
         archiveFile.Position = 0;
         await ExtractFontsAsync(archiveFile).ConfigureAwait(false);
 
@@ -470,6 +471,7 @@ public static class AndroidOverlayFonts
             int importedBeforeArchive = imported.Count;
             foreach (var entry in archive.Entries)
             {
+                token.ThrowIfCancellationRequested();
                 string path = entry.FullName.Replace('\\', '/');
                 if (path.StartsWith('/') || path.Split('/').Contains("..") || path.Contains(':')) continue;
                 string name = Path.GetFileName(path);
@@ -477,8 +479,8 @@ public static class AndroidOverlayFonts
                 try
                 {
                     using var stream = entry.Open();
-                    byte[] fontHeader = await ReadImportHeaderAsync(stream).ConfigureAwait(false);
-                    imported.Add(await SaveImportedFontAsync(stream, fontHeader, name, directory).ConfigureAwait(false));
+                    byte[] fontHeader = await ReadImportHeaderAsync(stream, token).ConfigureAwait(false);
+                    imported.Add(await SaveImportedFontAsync(stream, fontHeader, name, directory, token).ConfigureAwait(false));
                 }
                 catch (InvalidDataException) { continue; }
                 if (imported.Count - importedBeforeArchive == MaximumArchiveFonts) break;
@@ -486,7 +488,7 @@ public static class AndroidOverlayFonts
         }
     }
 
-    private static async Task<string> SaveImportedFontAsync(Stream input, byte[] header, string name, string directory)
+    private static async Task<string> SaveImportedFontAsync(Stream input, byte[] header, string name, string directory, CancellationToken token)
     {
         string extension = ImportedFontExtension(header);
         string stem = Path.GetFileNameWithoutExtension(name);
@@ -498,21 +500,13 @@ public static class AndroidOverlayFonts
         {
             await using (var output = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                await CopyImportStreamAsync(input, output, header, MaximumFontBytes).ConfigureAwait(false);
+                await CopyImportStreamAsync(input, output, header, MaximumFontBytes, token).ConfigureAwait(false);
                 if (output.Length < MinimumFontBytes) throw new InvalidDataException("字体文件不能小于 1 KiB。");
             }
             using var face = TryCreateFromFile(temporary, 400) ?? throw new InvalidDataException("无法读取字体内容。");
 
-            for (int suffix = 1; ; suffix++)
-            {
-                string id = stem + extension;
-                if (suffix > 1)
-                    id = stem.EndsWith("-VF", StringComparison.OrdinalIgnoreCase)
-                        ? $"{stem[..^3]} ({suffix}){stem[^3..]}{extension}" : $"{stem} ({suffix}){extension}";
-                string target = Path.Combine(directory, id);
-                try { File.Move(temporary, target); return id; }
-                catch (IOException) when (File.Exists(target)) { }
-            }
+            token.ThrowIfCancellationRequested();
+            return ImportedFontFiles.Publish(temporary, directory, stem, extension, token);
         }
         finally { File.Delete(temporary); }
     }
@@ -525,15 +519,9 @@ public static class AndroidOverlayFonts
         throw new InvalidDataException("请选择有效的 TrueType、OpenType 或字体集合文件。");
     }
 
-    private static async Task CopyImportStreamAsync(Stream input, Stream output, byte[] header, long maximumBytes)
+    private static async Task CopyImportStreamAsync(Stream input, Stream output, byte[] header, long maximumBytes, CancellationToken token)
     {
-        await output.WriteAsync(header).ConfigureAwait(false);
-        byte[] buffer = new byte[81920];
-        int count;
-        while ((count = await input.ReadAsync(buffer).ConfigureAwait(false)) > 0)
-        {
-            if (output.Length + count > maximumBytes) throw new InvalidDataException("导入文件超过大小上限。");
-            await output.WriteAsync(buffer.AsMemory(0, count)).ConfigureAwait(false);
-        }
+        await output.WriteAsync(header, token).ConfigureAwait(false);
+        await BoundedStreamCopy.CopyAsync(input, output, maximumBytes, header.Length, token).ConfigureAwait(false);
     }
 }

@@ -557,16 +557,9 @@ public sealed class AndroidBatchPrefetchController
     private async Task<LibrarySnapshot> ReadMusicDbAsync(string? path, CancellationToken token)
     {
         using var stream = Open(path);
-        using var bytes = new MemoryStream();
-        var buffer = new byte[81920];
-        int count;
-        while ((count = await stream.ReadAsync(buffer, token)) != 0)
-        {
-            if (bytes.Length + count > MaxMusicDbBytes) throw new InvalidDataException("资料库文件超过 256 MiB。");
-            bytes.Write(buffer, 0, count);
-        }
+        var bytes = await MusicDbInput.ReadAsync(stream, MaxMusicDbBytes, token, context.CacheDir!.AbsolutePath);
         token.ThrowIfCancellationRequested();
-        return new AppleMusicLibraryReader().Parse(bytes.ToArray(), path!);
+        return new AppleMusicLibraryReader().Parse(bytes, path!);
     }
 
     private Stream Open(string? path)

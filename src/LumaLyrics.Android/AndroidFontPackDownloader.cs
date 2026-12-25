@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Net.Http;
 using Android.OS;
@@ -17,6 +18,7 @@ public sealed class AndroidFontPackDownloader(string dataRoot, AppLog log)
     private readonly object gate = new();
     private readonly Handler handler = new(Looper.MainLooper!);
     private CancellationTokenSource? active;
+    private int notificationPending;
     private FontPackDownloadProgress progress = new(false, 0, 0, null, 0, 0, "");
 
     public event Action<FontPackDownloadProgress>? Changed;
@@ -148,10 +150,12 @@ public sealed class AndroidFontPackDownloader(string dataRoot, AppLog log)
                 await using (var output = File.Create(temporary))
                 await using (var input = await response.Content.ReadAsStreamAsync(attempt.Token).ConfigureAwait(false))
                 {
-                    var buffer = new byte[64 * 1024];
+                    var buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+                    try
+                    {
                     long lastReport = System.Environment.TickCount64;
                     int read;
-                    while ((read = await input.ReadAsync(buffer, attempt.Token).ConfigureAwait(false)) > 0)
+                    while ((read = await input.ReadAsync(buffer.AsMemory(0, 64 * 1024), attempt.Token).ConfigureAwait(false)) > 0)
                     {
                         if (output.Length + read > MaximumBytes) throw new InvalidDataException("Font file is too large.");
                         await output.WriteAsync(buffer.AsMemory(0, read), attempt.Token).ConfigureAwait(false);
@@ -159,6 +163,8 @@ public sealed class AndroidFontPackDownloader(string dataRoot, AppLog log)
                         lastReport = System.Environment.TickCount64;
                         Publish(new(true, finished, total, font.Name, output.Length, length ?? font.ApproxBytes, $"正在下载 {font.Name}"));
                     }
+                    }
+                    finally { ArrayPool<byte>.Shared.Return(buffer); }
                     if (length is long expected && output.Length != expected)
                         throw new InvalidDataException("Incomplete font download.");
                 }
@@ -191,10 +197,13 @@ public sealed class AndroidFontPackDownloader(string dataRoot, AppLog log)
 
     private void Publish(FontPackDownloadProgress state)
     {
+        if (state == Progress) return;
         Volatile.Write(ref progress, state);
+        if (Interlocked.Exchange(ref notificationPending, 1) != 0) return;
         handler.Post(() =>
         {
-            if (ReferenceEquals(Progress, state)) Changed?.Invoke(state);
+            Interlocked.Exchange(ref notificationPending, 0);
+            Changed?.Invoke(Progress);
         });
     }
 

@@ -4,6 +4,14 @@
 
 
 
+## 2026-12-26 — Android 性能优化第 6 批（P2-16/17：短时峰值与运行时配置）
+
+- 字体下载仍按原镜像顺序串行、60秒超时、16 KiB–32 MiB边界、Content-Length与原头签名验证、临时文件及取消后不发布；64 KiB传输缓冲改池化，150ms进度节流保留，主线程只排一个待处理进度通知并读取最新状态。字体导入仍验证 TTF/OTF/TTC 文件签名和平台 Typeface、原 ZIP 路径及条目数/大小校验；使用64 KiB池化缓冲并沿读/写/解包及发布传递可选取消令牌。未新增会中断配置变更的自动取消 UI；现有下载取消、手动检索取消、桌面导入单作业 gate 保留。字体原有文件名冲突规则、-VF 后缀、选择/备份 ID 均保留；同一候选 ID 的完全相同字节在发布锁内复用，而不同字节/不同名字不合并、不覆盖。16 路并发相同文件夹具最终只有1个字体文件（原命名规则会产生16个）；仍需读取/验证源，不以 URI 或文件名假设内容相同。未改源、字体/视觉质量。
+- 手动原词与译文搜索仅在相同对话框、歌名/歌手（原 trim）、来源完全一致且请求仍在运行时忽略重复触发；改词/改来源仍取消替换，同一请求结束后可重试。目标录音、候选筛选、手动绑定及译文匹配逻辑不变；不为短时检索减少候选或来源。
+- Android MusicDB 读取保留 256 MiB 上限，seekable 输入只按长度分配一个原始数组并确认读尽；非 seekable 文档流按同一上限池化复制至应用私有 cache 临时文件（DeleteOnClose），再精确读取。调用原 AES/ZLib/记录/歌单解析器，未更改其内部解压或元数据语义。最大 256 MiB 原始输入阶段不再保留 MemoryStream 容量+ToArray 两份约 512 MiB 的原始字节；仍需原始数组及解析器后续解密/解压内存，不承诺总峰值降至 256 MiB。管道增加临时磁盘 I/O，源文件只读、无个人数据迁移。7个专项测试覆盖限长、取消、清理、原始字节/元数据/歌单等价、并发去重及同名异内容保留。
+- P2-17：实际安装的 Android SDK 36.1.2 targets 中 RunAOTCompilation=true 且 PublishTrimmed=false 会触发 XA1030 硬错误；启用 AOT 默认启用 AndroidEnableProfiledAot，存在 247616 字节默认 profile。不是能在当前不裁剪条件下安全独立切换的实验。没有可用真实 Android 设备（adb devices 无条目，已有 AVD 缺内核），不能验证冷启动/PSS/反射 JSON、SQLite、视觉和安装升级净收益，因此不改变现有 JIT、EmbedAssembliesIntoApk=true、PublishTrimmed=false、RunAOTCompilation=false，不做裁剪/AOT候选包或声称包体收益。当前 ARM64 编译包 32,771,773 字节（批5 32,767,677；原已交付 32,747,197）；对原交付包 assets/ 与 res/ 全部138项路径与 SHA256 完全一致；唯一 ABI arm64-v8a，11个原生库含 SQLite、Mono、JNI 与压缩/加密库；aapt 1.3.38/code39。后续基于真机分别验冷启动、播放 JIT/PSS、稳定及交互质量，再试 AOT+受控裁剪而非作为本次发版前提。
+- 实测：专项7/7；全测首次2060/2061（已有时间敏感 ProviderPacingTests 非网易云上界680ms，实际682.6466ms），不更改测试阈值，原构建全测复跑2061/2061（Core586 + Infrastructure1475）。Windows --no-incremental Release 与 Android ARM64 clean Release 均0警告/0错误，实际 APK 中 MainActivity/LyricsOverlayService JNI marshal 符号通过。Android编译包 SHA256 A411E4838EFC1D9C2FA8FE63C76B439EFE5836ECD4E93EB017B8EE411759B94F；未覆盖 artifacts 原签名 APK（a9205e6148385b1ca602ade53ce80f2329ad1bf18343222584bea1843db21000），未安装/推送/发布。缺真机字体/检索/视觉/耗电实测。第6批独立完成，版本仍1.3.38/code39，接下来才统一发本地1.3.39。
+
 ## 2026-12-26 — Android 性能优化第 5 批（P1-13/14/15：数据 I/O、词库列表与诊断）
 
 - SQLite 原词/译文库各自的完成标记记录 schema cookie、兼容 user_version、迁移修订，必须满足 WAL 才走快速路径，原词再核对匹配策略版本。每个 repository 自己打开连接、启用外键；不跨线程共享连接，初始化串行，旧库/替换/恢复/DDL 变化与策略变化重新走原来的迁移、备份及事务。原词库关闭底层连接池，避免同路径替换后的旧句柄；该取舍可能增加连接打开成本，尚无手机真实库测量。没有新增业务索引、修改绑定/原文/译文/偏移或删历史。

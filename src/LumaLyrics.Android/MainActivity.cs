@@ -1864,6 +1864,7 @@ public sealed partial class MainActivity : Activity
         using var builder = CreateDialogBuilder();
         var dialog = manualLyricsDialog = builder.SetView(dialogScroll)!.Create()!;
         CancellationTokenSource? searchCts = null;
+        (string Title, string Artist, string Source)? activeSearchKey = null;
         bool dismissed = false, saving = false;
         activePickerKind = ActivePickerKind.ManualLyrics;
         activePickerCapture = () => saving || dismissed || !dialog.IsShowing ? null :
@@ -1906,7 +1907,10 @@ public sealed partial class MainActivity : Activity
         async Task RunSearch(string? title, string? artist)
         {
             if (saving || dismissed) return;
+            var key = (Title: title?.Trim() ?? "", Artist: artist?.Trim() ?? "", Source: selectedSource);
+            if (searchCts is not null && activeSearchKey == key) return;
             CancelSearch();
+            activeSearchKey = key;
             Show(candidateScroll, false);
             candidates.RemoveAllViews();
             if (string.IsNullOrWhiteSpace(title) && string.IsNullOrWhiteSpace(artist))

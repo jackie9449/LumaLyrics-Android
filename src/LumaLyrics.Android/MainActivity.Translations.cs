@@ -40,6 +40,7 @@ public sealed partial class MainActivity
         var dialog = manualLyricsDialog = builder.SetView(scroll)!.Create()!;
         var lifetime = new CancellationTokenSource();
         CancellationTokenSource? searchCts = null;
+        (string Title, string Artist, CommunityTranslationSource? Source)? activeSearchKey = null;
         CommunityTranslationSource? selectedSource = restore?.Source;
         if (selectedSource is { } restoredSource) Set(sourceButton, CommunityTranslationLookup.SourceName(restoredSource));
         bool dismissed = false, saving = false;
@@ -85,10 +86,13 @@ public sealed partial class MainActivity
         async Task RunSearch()
         {
             if (dismissed || saving) return;
+            string title = titleInput.Text?.Trim() ?? "", artist = artistInput.Text?.Trim() ?? "";
+            var key = (title, artist, selectedSource);
+            if (searchCts is not null && activeSearchKey == key) return;
             CancelSearch();
+            activeSearchKey = key;
             Show(candidateScroll, false);
             candidates.RemoveAllViews();
-            string title = titleInput.Text?.Trim() ?? "", artist = artistInput.Text?.Trim() ?? "";
             if (title.Length == 0 && artist.Length == 0)
             {
                 Set(searchStatus, "请输入歌名或关键词");
