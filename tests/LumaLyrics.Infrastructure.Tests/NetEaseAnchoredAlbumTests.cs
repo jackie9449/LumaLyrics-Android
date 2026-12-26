@@ -23,7 +23,8 @@ public sealed class NetEaseAnchoredAlbumTests
     [InlineData("duration off", false)]
     [InlineData("missing disc", false)]
     [InlineData("different edition", false)]
-    [InlineData("conflicting anchors", false)]
+    [InlineData("independent editions", true)]
+    [InlineData("wrong secondary position", false)]
     public async Task FetchesOnlyVerifiedAlbumPosition(string variant, bool accepted)
     {
         var http = new Handler(NetEase);
@@ -32,10 +33,11 @@ public sealed class NetEaseAnchoredAlbumTests
         if (accepted)
         {
             Assert.NotNull(answer);
-            Assert.Equal(94102L, answer.Id);
+            Assert.Equal(variant == "independent editions" ? 95102L : 94102L, answer.Id);
             Assert.Equal(Translation, answer.Translated);
-            Assert.Equal(1, http.Paths.Count(uri => uri.AbsolutePath == "/api/song/lyric"));
-            Assert.Contains("id=94102", http.Paths.Single(uri => uri.AbsolutePath == "/api/song/lyric").Query);
+            var requests = http.Paths.Where(uri => uri.AbsolutePath == "/api/song/lyric").ToArray();
+            Assert.Equal(variant == "independent editions" ? 2 : 1, requests.Length);
+            Assert.Contains($"id={answer.Id}", requests.Last().Query);
             var provenance = answer.OriginalCandidate.RawJson;
             var binding = new LyricsBinding("1", "2", answer.Original, "NetEase album", false, 0, false, ProviderJson: provenance);
             Assert.True(LibraryPrefetcher.QualityOf(binding, TrackAt(2)));
@@ -48,8 +50,9 @@ public sealed class NetEaseAnchoredAlbumTests
 
         LyricsBinding? ReadBinding(Track local)
         {
-            if (local == TrackAt(1) && variant != "no manual anchor") return Anchor(local, variant == "wrong anchor position" ? 94102 : 94101, NetEaseAlbumId);
-            if (local == TrackAt(3) && variant == "conflicting anchors") return Anchor(local, 94501, 95001);
+            if (local == TrackAt(1) && variant != "no manual anchor") return Anchor(local, variant is "wrong anchor position" or "wrong secondary position" ? 94102 : 94101, NetEaseAlbumId);
+            if (local == TrackAt(3) && variant is "independent editions" or "wrong secondary position")
+                return Anchor(local, variant == "independent editions" ? 95103 : 95101, 95001);
             return null;
         }
 
@@ -67,13 +70,16 @@ public sealed class NetEaseAnchoredAlbumTests
 
         object NetEase(Uri uri)
         {
+            if (variant == "independent editions" && uri.Query.Contains("id=94102"))
+                return new { code = 200, lrc = new { lyric = "[00:00.00-1] 作词 : Composer A" } };
             if (uri.AbsolutePath == "/api/song/lyric")
                 return new { code = 200, lrc = new { lyric = Original }, tlyric = new { lyric = Translation } };
             Assert.Contains("/album/", uri.AbsolutePath);
-            var album = new { id = NetEaseAlbumId, name = variant == "different edition" ? Album + " Deluxe" : Album,
+            var second = uri.AbsolutePath.EndsWith("/95001");
+            var album = new { id = second ? 95001 : NetEaseAlbumId, name = variant == "different edition" ? Album + " Deluxe" : Album,
                 size = variant == "wrong album count" ? 4 : 3,
                 artist = new { id = 94002, name = variant == "wrong album artist" ? "Another artist" : Artist } };
-            object Song(int i) => new { id = 94100 + i, name = TrackAt(i).Title,
+            object Song(int i) => new { id = (second ? 95100 : 94100) + i, name = TrackAt(i).Title,
                 no = variant == "swapped tracks" && i < 3 ? 3 - i : i,
                 cd = i == 3 && variant == "missing disc" ? "" : "1",
                 duration = i == 3 ? variant == "missing duration" ? null : TrackAt(i).DurationMs + (variant == "duration off" ? 3000 : 0) : TrackAt(i).DurationMs,

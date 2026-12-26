@@ -56,8 +56,11 @@ public partial class MainWindow
         {
             var parts=new List<string>{UiText.F($"成功 {progress.Updated}")};
             if(progress.SkippedProtected>0)parts.Add(UiText.F($"受保护跳过 {progress.SkippedProtected}"));
-            if(progress.NotFound>0)parts.Add(UiText.F($"未找到 {progress.NotFound}"));
-            if(progress.Mismatch>0)parts.Add(UiText.F($"匹配或质量未通过 {progress.Mismatch}"));
+            if(progress.MissingOriginal>0)parts.Add(UiText.F($"无可用原词 {progress.MissingOriginal} 首"));
+            if(progress.MissingTranslation>0)parts.Add(UiText.F($"无译文 {progress.MissingTranslation} 首"));
+            if(progress.IncompatibleTranslation>0)parts.Add(UiText.F($"译文未通过校验 {progress.IncompatibleTranslation} 首"));
+            if(progress.OtherNotFound>0)parts.Add(UiText.F($"未找到 {progress.OtherNotFound}"));
+            if(progress.OtherMismatch>0)parts.Add(UiText.F($"匹配或质量未通过 {progress.OtherMismatch}"));
             if(progress.Instrumental>0)parts.Add(UiText.F($"确认纯音乐 {progress.Instrumental} 首"));
             if(progress.NotRequired>0)parts.Add(UiText.F($"无需处理 {progress.NotRequired} 首"));
             if(progress.SeedSkipped>0)parts.Add(UiText.F($"当前曲目已应用 {progress.SeedSkipped} 首"));

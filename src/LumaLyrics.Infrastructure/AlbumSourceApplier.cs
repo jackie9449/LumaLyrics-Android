@@ -113,9 +113,11 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
         if (mode == TranslationOnly && old is { Instrumental:true }) return new(Instrumental,Reason:"existing-confirmed-instrumental");
         try
         {
+            IReadOnlyList<TranslationCandidate>? references = null;
             if (mode == TranslationOnly && (old == null || old.StaticFallback))
             {
                 var choices = await provider.LookupAsync(t,token).ConfigureAwait(false);
+                references = (choices as LyricsLookupResult)?.TranslationCandidates;
                 var best = AutomaticLyricsMatcher.Select(t,choices,provider.PreferredProvider)?.Candidate;
                 if (best == null && choices is LyricsLookupResult { UnavailableSources.Count:>0 }) return new(TransientError,Reason:"reference-source-unavailable");
                 if (best == null && provider.AlbumNetEase is {} net && lyrics.HasManualNetEaseAlbumAnchor(t))
@@ -123,6 +125,7 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
                     var fallback = await net.LookupAnchoredAlbumDetailedAsync(t,lyrics.FindEligibleAlbumAnchor,token);
                     if (fallback.TransientError) return new(TransientError);
                     best = fallback.Candidate?.OriginalCandidate;
+                    if (fallback.Candidate is {} anchor) references = [anchor];
                 }
                 if (best == null) return new(choices.Count == 0 ? NotFound : QualityRejected,Reason:"no-reference-original");
                 if (best.Instrumental) return new(Instrumental,Reason:"verified-reference-instrumental");
@@ -136,7 +139,7 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
             var reliable = TranslationRepository.Reliable(t,old);
             if (mode == TranslationOnly && !reliable) return new(NotRequired,Reason:"no-reliable-reference");
             var doc = reliable ? new LrcParser().Parse(old!.Raw) : null;
-            var lookup = await Lookup(t,source.Value,mode,old,doc,lyrics,token).ConfigureAwait(false);
+            var lookup = await Lookup(t,source.Value,mode,old,doc,lyrics,token,references).ConfigureAwait(false);
             token.ThrowIfCancellationRequested();
             if (lookup.Status == TransientError) return new(TransientError,Reason:"lookup-unavailable");
             if (old is { Instrumental:true } && lookup.Status == NotFound) return new(Instrumental,Reason:"existing-confirmed-instrumental");
@@ -151,7 +154,7 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
                         if (mode != TranslationOnly) repo.MarkAttempt(p,t,null);
                         if (mode != LyricsOnly && hash != null) repo.MarkAttempt(p,t,hash);
                     }
-                    return new AlbumSourceTrackResult(lookup.Status,Reason:"lookup-"+lookup.Status);
+                    return new AlbumSourceTrackResult(lookup.Status,Reason:lookup.Reason ?? "lookup-"+lookup.Status);
                 }
                 var write = new AlbumWrite(t,expected,source.Value,mode,AlbumApplyOrigin.Batch,
                     lookup.Original,lookup.Translation,revision,guard);
@@ -175,14 +178,21 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
     }
 
     async Task<AlbumLookup> Lookup(Track t, AlbumLyricSource source, AlbumSourceApplyMode mode, LyricsBinding? old,
-        LyricsDocument? doc, LyricsRepository lyrics, CancellationToken token)
+        LyricsDocument? doc, LyricsRepository lyrics, CancellationToken token, IReadOnlyList<TranslationCandidate>? references)
     {
         var translate = mode != LyricsOnly;
         var only = mode == TranslationOnly;
         if (only && (!CommunityTranslationLookup.CanTranslate(doc!) || source == AlbumLyricSource.Lrclib)) return new(NotRequired);
         if (source is AlbumLyricSource.NetEase or AlbumLyricSource.Lrclib)
         {
-            var results = await provider.LookupSingleOriginalProviderAsync(t,source,token);
+            if (only && source == AlbumLyricSource.NetEase && references != null)
+            {
+                foreach (var candidate in references)
+                    if (NetEaseTranslationProvider.RecordingMatches(t,candidate) &&
+                        Align(candidate,doc) is {} translation)
+                        return new(Found,null,translation);
+            }
+            var results = await provider.LookupSingleOriginalProviderAsync(t,source,token,translate);
             var best = AutomaticLyricsMatcher.Select(t,results)?.Candidate;
             var candidates = results.TranslationCandidates ?? [];
             if (!only && best is { Instrumental:true }) return new(Instrumental);
@@ -190,32 +200,50 @@ public sealed class AlbumSourceApplier(string root, ResilientLyricsProvider prov
             {
                 foreach (var c in candidates)
                 {
-                    if (string.IsNullOrWhiteSpace(c.Translated) || !AutomaticLyricsMatcher.Assess(c.OriginalCandidate).Accepted ||
-                        !only && c.Id != best?.Id) continue;
-                    var original = new LrcParser().Parse(c.Original);
-                    if (!only && !CommunityTranslationLookup.CanTranslate(original)) continue;
-                    var pair = CommunityTranslationPreprocessing.Prepare(c.Track,original,new LrcParser().Parse(c.Translated));
-                    var aligned = TranslationAlignment.Align(only ? CommunityTranslationPreprocessing.Local(doc!,t) : pair.Original,
-                        pair.Original,pair.Translation,$"网易云音乐 #{c.Id}",c.SourceUrl);
-                    if (aligned != null) return new(Found,only ? null : best,pair.MarkOrigin(aligned,CommunityTranslationSource.NetEase));
+                    if (Align(c,only ? doc : null) is not {} aligned) continue;
+                    if (only) return new(Found,null,aligned);
+                    // Keep the pair from one independently accepted recording.
+                    if (AutomaticLyricsMatcher.Select(t,[c.OriginalCandidateFor(t)]) is {} match)
+                        return new(Found,match.Candidate,aligned);
                 }
             }
-            if (source == AlbumLyricSource.NetEase && (only || best == null) &&
+            ChineseTranslation? Align(TranslationCandidate c, LyricsDocument? local)
+            {
+                if (c.Instrumental || c.Uncollected || string.IsNullOrWhiteSpace(c.Translated) ||
+                    !AutomaticLyricsMatcher.Assess(c.OriginalCandidate).Accepted) return null;
+                var original = new LrcParser().Parse(c.Original);
+                if (local == null && !CommunityTranslationLookup.CanTranslate(original)) return null;
+                var pair = CommunityTranslationPreprocessing.Prepare(c.Track,original,new LrcParser().Parse(c.Translated));
+                var aligned = TranslationAlignment.Align(local == null ? pair.Original : CommunityTranslationPreprocessing.Local(local,t),
+                    pair.Original,pair.Translation,$"网易云音乐 #{c.Id}",c.SourceUrl);
+                return aligned == null ? null : pair.MarkOrigin(aligned,CommunityTranslationSource.NetEase);
+            }
+            if (source == AlbumLyricSource.NetEase && (only || best == null ||
+                translate && CommunityTranslationLookup.CanTranslate(new LrcParser().Parse(best.Content))) &&
                 provider.AlbumNetEase is {} net && lyrics.HasManualNetEaseAlbumAnchor(t))
             {
-                var fallback = await net.LookupAnchoredAlbumDetailedAsync(t,lyrics.FindEligibleAlbumAnchor,token);
+                ChineseTranslation? aligned = null;
+                bool Accept(TranslationCandidate candidate)
+                {
+                    if (!translate) return true;
+                    var local = only ? doc! : new LrcParser().Parse(candidate.Original);
+                    aligned = TranslationWorkflow.AlignAnchored(t,local,candidate);
+                    return aligned != null;
+                }
+                var fallback = await net.LookupAnchoredAlbumDetailedAsync(t,lyrics.FindEligibleAlbumAnchor,token,Accept,
+                    allowOriginalOnly: !only && best == null);
                 if (fallback.TransientError) return new(TransientError);
                 if (fallback.Candidate is {} found)
-                {
-                    var aligned = translate ? TranslationWorkflow.AlignAnchored(t,doc != null && only ? doc :
-                        new LrcParser().Parse(found.Original),found) : null;
-                    if (!only || aligned != null) return new(Found,only ? null : found.OriginalCandidate,aligned);
-                }
+                    return new(Found,only ? null : found.OriginalCandidate,aligned);
             }
             if (results.UnavailableSources.Count > 0 && translate) return new(TransientError);
             if (!only && best is { Instrumental:false } && !string.IsNullOrWhiteSpace(best.SyncedLyrics))
                 return new(Found,best);
-            return new(results.UnavailableSources.Count > 0 ? TransientError : results.Count == 0 ? NotFound : Mismatch);
+            string? reason = source != AlbumLyricSource.NetEase ? null :
+                results.Count == 0 ? results.CatalogStatus == LyricsCatalogStatus.MatchedWithoutLyrics ? "missing-original" : null :
+                !only ? "quality-rejected" : candidates.Any(c => !string.IsNullOrWhiteSpace(c.Translated))
+                    ? "translation-incompatible" : "missing-translation";
+            return new(results.UnavailableSources.Count > 0 ? TransientError : results.Count == 0 ? NotFound : Mismatch,Reason:reason);
         }
         var communitySource = AlbumSourceInfo.ToCommunitySource(source)!.Value;
         AppleLocalizedRelease? release = null;

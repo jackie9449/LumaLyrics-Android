@@ -198,8 +198,11 @@ public sealed class AndroidAlbumSourceRunner(AlbumSourceApplier applier, AppleAl
             return $"已保存当前曲目与《{p.Album}》来源偏好；暂未查到其余专辑曲目，后续播放本专辑新曲时将自动沿用";
         return $"《{p.Album}》已应用{AlbumSourceInfo.DisplayName(p.Source)}{AlbumSourceInfo.ModeLabel(p.Mode)}：更新 {p.Updated} 首"
             + (p.SkippedProtected > 0 ? $"，保留手动 {p.SkippedProtected} 首" : "")
-            + (p.NotFound > 0 ? $"，未找到 {p.NotFound} 首" : "")
-            + (p.Mismatch > 0 ? $"，匹配或质量未通过 {p.Mismatch} 首" : "")
+            + (p.MissingOriginal > 0 ? $"，无可用原词 {p.MissingOriginal} 首" : "")
+            + (p.MissingTranslation > 0 ? $"，无译文 {p.MissingTranslation} 首" : "")
+            + (p.IncompatibleTranslation > 0 ? $"，译文未通过校验 {p.IncompatibleTranslation} 首" : "")
+            + (p.OtherNotFound > 0 ? $"，未找到 {p.OtherNotFound} 首" : "")
+            + (p.OtherMismatch > 0 ? $"，匹配或质量未通过 {p.OtherMismatch} 首" : "")
             + (p.Instrumental > 0 ? $"，纯音乐 {p.Instrumental} 首" : "")
             + (p.NotRequired > 0 ? $"，无需处理 {p.NotRequired} 首" : "")
             + (p.SeedSkipped > 0 ? $"，当前曲目已应用 {p.SeedSkipped} 首" : "")

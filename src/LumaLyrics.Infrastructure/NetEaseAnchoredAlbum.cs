@@ -62,7 +62,8 @@ public sealed partial class NetEaseTranslationProvider
         => (await LookupAnchoredAlbumDetailedAsync(track, readBinding, token)).Candidate;
 
     public async Task<(TranslationCandidate? Candidate, bool TransientError)> LookupAnchoredAlbumDetailedAsync(
-        Track track, Func<Track, LyricsBinding?> readBinding, CancellationToken token)
+        Track track, Func<Track, LyricsBinding?> readBinding, CancellationToken token,
+        Func<TranslationCandidate, bool>? accept = null, bool allowOriginalOnly = false)
     {
         track = TrackMetadata.FromAppleSession(track);
         long started = Environment.TickCount64;
@@ -109,54 +110,90 @@ public sealed partial class NetEaseTranslationProvider
                 anchors[pos] = source;
                 anchorBindings[song.Track] = bound.Id;
             }
-            // There must be an independent anchor from another song; conflicting manual selections
-            // from multiple candidate releases are not safe evidence for filling the album.
             anchorCount = anchors.Count;
-            if (!anchors.Keys.Any(pos => pos != target) ||
-                anchors.Values.Select(anchor => anchor.CatalogAlbumId).Distinct().ToArray() is not [long sourceAlbumId])
-                return Finish("independent-anchor-or-source-album-unconfirmed");
-            sourceAlbum = sourceAlbumId;
-            var directory = await ReadAnchoredSourceAlbumAsync(sourceAlbumId, ct);
-            if (directory is null) return Finish("source-directory-unconfirmed");
-            trackCount = directory.Tracks.Count;
-            var anchorIds = anchors.ToDictionary(pair => pair.Key, pair => pair.Value.Id);
-            var sourceTracks = directory.Tracks.Select(song => new AnchoredAlbumTrack(
-                song.Candidate.Id, song.Disc, song.Number, song.Candidate.Track)).ToArray();
-
-            var compatible = editions.FirstOrDefault(apple => apple.Count == apple.Songs.Count &&
-                CatalogRecordingMatch.SameName(apple.Name, directory.Album.Name) &&
-                CatalogRecordingMatch.SameName(apple.Artist, directory.Album.Artist) &&
-                AnchoredAlbumMatch.Confirm(apple.Songs.Select(song =>
-                    new AnchoredAlbumTrack(song.Id, song.Disc, song.Number, song.Track)).ToArray(), sourceTracks,
-                    anchorIds, target) != null);
-            if (compatible is null) return Finish("full-directory-mismatch");
-            var selected = directory.Tracks.Single(song => (song.Disc, song.Number) == target);
-            sourceSong = selected.Candidate.Id;
-            if (!RecordingMatches(track, selected.Candidate))
+            // Different editions may have different coverage. Never borrow an anchor
+            // from another edition, or use the target itself as independent evidence.
+            var groups = anchors.GroupBy(pair => pair.Value.CatalogAlbumId!.Value)
+                .Where(group => group.Any(pair => pair.Key != target))
+                .OrderByDescending(group => group.Count()).ThenBy(group => group.Key).Take(4);
+            bool unavailable = false;
+            TranslationCandidate? originalOnly = null;
+            foreach (var group in groups)
             {
-                var alias = compatible.Songs.Single(song => (song.Disc, song.Number) == target);
-                var display = editions.SelectMany(edition => edition.Songs)
-                    .FirstOrDefault(song => (song.Disc, song.Number) == target && AnchoredAlbumMatch.Matches(track, song.Track));
-                if (display is null) return Finish("display-alias-unconfirmed");
-                var proof = new NetEaseReleaseEvidence(alias.AlbumId, alias.Id, sourceAlbumId, selected.Candidate.Id,
-                    compatible.Count, display.Track, alias.Track, selected.Candidate.Track)
+                ct.ThrowIfCancellationRequested();
+                sourceSong = 0;
+                trackCount = 0;
+                try
                 {
-                    ApplePublished = display.AlbumId == alias.AlbumId ? null : new(display.AlbumId, display.Id)
-                };
-                if (proof.Confirm(selected.Candidate, selected.AlbumId) is not {} match ||
-                    !match.Confirms(track, selected.Candidate)) return Finish("release-proof-invalid");
-                selected = selected with { Candidate = selected.Candidate with { CatalogMatch = match }, ReleaseEvidence = proof };
+                    var result = await CheckEdition(group.Key, group.ToDictionary(pair => pair.Key, pair => pair.Value.Id));
+                    if (result.Candidate != null) return result;
+                }
+                catch (Exception ex) when (ex is LyricsProviderException or HttpRequestException or IOException or JsonException)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    unavailable = true;
+                    Finish("edition-unavailable", true);
+                }
             }
-            var lyric = await FetchLyricsAsync(selected, ct);
-            if (lyric is null) return Finish("lyrics-not-returned");
-            if (lyric.Instrumental) return Finish("instrumental");
-            if (lyric.Uncollected) return Finish("uncollected");
-            if (!RecordingMatches(track, lyric)) return Finish("recording-mismatch");
-            if (!AutomaticLyricsMatcher.Assess(lyric.OriginalCandidate).Accepted) return Finish("quality-rejected");
-            if (!new LrcParser().Parse(lyric.Original).IsSynced) return Finish("untimed-original");
             ct.ThrowIfCancellationRequested();
-            return anchorBindings.All(anchor => readBinding(anchor.Key)?.Id == anchor.Value)
-                ? Finish("accepted", candidate: lyric) : Finish("anchor-changed");
+            if (!unavailable && originalOnly != null && anchorBindings.All(anchor => readBinding(anchor.Key)?.Id == anchor.Value))
+            {
+                sourceSong = originalOnly.Id;
+                sourceAlbum = originalOnly.CatalogAlbumId!.Value;
+                return Finish("original-only", candidate: originalOnly);
+            }
+            return Finish("no-verified-edition", unavailable);
+
+            async Task<(TranslationCandidate? Candidate, bool TransientError)> CheckEdition(long sourceAlbumId,
+                IReadOnlyDictionary<(int Disc, int Number), long> anchorIds)
+            {
+                sourceAlbum = sourceAlbumId;
+                var directory = await ReadAnchoredSourceAlbumAsync(sourceAlbumId, ct);
+                if (directory is null) return Finish("source-directory-unconfirmed");
+                trackCount = directory.Tracks.Count;
+                var sourceTracks = directory.Tracks.Select(song => new AnchoredAlbumTrack(
+                    song.Candidate.Id, song.Disc, song.Number, song.Candidate.Track)).ToArray();
+
+                var compatible = editions.FirstOrDefault(apple => apple.Count == apple.Songs.Count &&
+                    CatalogRecordingMatch.SameName(apple.Name, directory.Album.Name) &&
+                    CatalogRecordingMatch.SameName(apple.Artist, directory.Album.Artist) &&
+                    AnchoredAlbumMatch.Confirm(apple.Songs.Select(song =>
+                        new AnchoredAlbumTrack(song.Id, song.Disc, song.Number, song.Track)).ToArray(), sourceTracks,
+                        anchorIds, target) != null);
+                if (compatible is null) return Finish("full-directory-mismatch");
+                var selected = directory.Tracks.Single(song => (song.Disc, song.Number) == target);
+                sourceSong = selected.Candidate.Id;
+                if (!RecordingMatches(track, selected.Candidate))
+                {
+                    var alias = compatible.Songs.Single(song => (song.Disc, song.Number) == target);
+                    var display = editions.SelectMany(edition => edition.Songs)
+                        .FirstOrDefault(song => (song.Disc, song.Number) == target && AnchoredAlbumMatch.Matches(track, song.Track));
+                    if (display is null) return Finish("display-alias-unconfirmed");
+                    var proof = new NetEaseReleaseEvidence(alias.AlbumId, alias.Id, sourceAlbumId, selected.Candidate.Id,
+                        compatible.Count, display.Track, alias.Track, selected.Candidate.Track)
+                    {
+                        ApplePublished = display.AlbumId == alias.AlbumId ? null : new(display.AlbumId, display.Id)
+                    };
+                    if (proof.Confirm(selected.Candidate, selected.AlbumId) is not {} match ||
+                        !match.Confirms(track, selected.Candidate)) return Finish("release-proof-invalid");
+                    selected = selected with { Candidate = selected.Candidate with { CatalogMatch = match }, ReleaseEvidence = proof };
+                }
+                var lyric = await FetchLyricsAsync(selected, ct);
+                if (lyric is null) return Finish("lyrics-not-returned");
+                if (lyric.Instrumental) return Finish("instrumental");
+                if (lyric.Uncollected) return Finish("uncollected");
+                if (!RecordingMatches(track, lyric)) return Finish("recording-mismatch");
+                if (!AutomaticLyricsMatcher.Assess(lyric.OriginalCandidate).Accepted) return Finish("quality-rejected");
+                if (!new LrcParser().Parse(lyric.Original).IsSynced) return Finish("untimed-original");
+                ct.ThrowIfCancellationRequested();
+                if (!anchorBindings.All(anchor => readBinding(anchor.Key)?.Id == anchor.Value)) return Finish("anchor-changed");
+                if (accept != null && !accept(lyric))
+                {
+                    if (allowOriginalOnly) originalOnly ??= lyric;
+                    return Finish("candidate-not-applicable");
+                }
+                return Finish("accepted", candidate: lyric);
+            }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { return Finish("timeout", true); }
         catch (OperationCanceledException) { Finish("cancelled"); throw; }

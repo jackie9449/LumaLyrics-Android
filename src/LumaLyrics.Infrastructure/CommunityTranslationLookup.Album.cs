@@ -11,7 +11,7 @@ public sealed partial class ResilientLyricsProvider
         AlbumNetEase?.TryFindVerifiedReleaseAsync(t,token) ?? Task.FromResult<AppleLocalizedRelease?>(null);
 
     internal async Task<LyricsLookupResult> LookupSingleOriginalProviderAsync(Track track, AlbumLyricSource source,
-        CancellationToken token)
+        CancellationToken token, bool seekPair=false)
     {
         if (source == AlbumLyricSource.Lrclib)
         {
@@ -21,18 +21,20 @@ public sealed partial class ResilientLyricsProvider
         if (source != AlbumLyricSource.NetEase) throw new ArgumentOutOfRangeException(nameof(source));
         IReadOnlyList<TranslationCandidate> candidates;
         bool unavailable = false;
+        var status = LyricsCatalogStatus.None;
         if (secondary is NetEaseTranslationProvider net)
         {
-            var result = await net.LookupRecordingsAsync(track,token);
+            var result = await net.LookupRecordingsAsync(track,token,seekPair:seekPair);
             candidates = result.Candidates;
             unavailable = result.CatalogUnavailable;
+            status = result.CatalogStatus;
             if (net.EnablePersonalLabelLookup && !candidates.Any(c => c.Instrumental || AutomaticLyricsMatcher.Assess(c.Recording).Accepted)
                 && await net.FindPersonalLabelAsync(TrackMetadata.FromAppleSession(track),token) is {} related)
                 candidates = [related, .. candidates];
         }
         else candidates = await secondary.LookupAsync(track,token);
         var matches = candidates.Where(c => NetEaseTranslationProvider.RecordingMatches(track,c)).ToArray();
-        return new(matches.Select(c => c.OriginalCandidateFor(track)), unavailable ? ["NetEase"] : [], matches);
+        return new(matches.Select(c => c.OriginalCandidateFor(track)), unavailable ? ["NetEase"] : [], matches, status);
     }
 }
 

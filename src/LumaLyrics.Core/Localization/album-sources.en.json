@@ -83,5 +83,8 @@
   "匹配或质量未通过 {0}": "Match/quality rejected {0}",
   "确认纯音乐 {0} 首": "Instrumental {0}",
   "无需处理 {0} 首": "Not required {0}",
-  "当前曲目已应用 {0} 首": "Seed already selected {0}"
+  "当前曲目已应用 {0} 首": "Seed already selected {0}",
+  "无可用原词 {0} 首": "No usable lyrics {0}",
+  "无译文 {0} 首": "No translation {0}",
+  "译文未通过校验 {0} 首": "Translation not verified {0}"
 }

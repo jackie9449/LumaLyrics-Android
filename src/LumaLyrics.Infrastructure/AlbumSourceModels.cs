@@ -52,6 +52,11 @@ public sealed record AlbumSourceProgress(bool Running, string Album, AlbumLyricS
     int NotRequired = 0, int Instrumental = 0, int Mismatch = 0, int SeedSkipped = 0)
 {
     public int Processed => Completed + Failed;
+    public int MissingOriginal { get; init; }
+    public int MissingTranslation { get; init; }
+    public int IncompatibleTranslation { get; init; }
+    public int OtherNotFound => NotFound - MissingOriginal;
+    public int OtherMismatch => Mismatch - MissingTranslation - IncompatibleTranslation;
     public AlbumSourceProgress Count(AlbumSourceTrackResult result)
     {
         if (result.Updated) return this with { Updated=Updated+1, Completed=Completed+1 };
@@ -61,8 +66,11 @@ public sealed record AlbumSourceProgress(bool Running, string Album, AlbumLyricS
             AlbumSourceLookupStatus.TransientError => this with { Failed=Failed+1 },
             AlbumSourceLookupStatus.NotRequired => this with { NotRequired=NotRequired+1, Completed=Completed+1 },
             AlbumSourceLookupStatus.Instrumental => this with { Instrumental=Instrumental+1, Completed=Completed+1 },
-            AlbumSourceLookupStatus.NotFound => this with { NotFound=NotFound+1, Completed=Completed+1 },
-            _ => this with { Mismatch=Mismatch+1, Completed=Completed+1 }
+            AlbumSourceLookupStatus.NotFound => this with { NotFound=NotFound+1, Completed=Completed+1,
+                MissingOriginal=MissingOriginal+(result.Reason is "missing-original" or "no-reference-original" ? 1 : 0) },
+            _ => this with { Mismatch=Mismatch+1, Completed=Completed+1,
+                MissingTranslation=MissingTranslation+(result.Reason=="missing-translation" ? 1 : 0),
+                IncompatibleTranslation=IncompatibleTranslation+(result.Reason=="translation-incompatible" ? 1 : 0) }
         };
     }
 }
@@ -76,6 +84,6 @@ public sealed record AlbumSourceTrackResult(AlbumSourceLookupStatus Status, bool
 public sealed record AlbumOriginalExpectation(LyricsBinding? Binding, string? ExpectedOldTranslationRevision,
     bool Ambiguous = false, bool Applied = false, bool IndividualTranslation = false);
 internal sealed record AlbumLookup(AlbumSourceLookupStatus Status, LyricsCandidate? Original = null,
-    ChineseTranslation? Translation = null);
+    ChineseTranslation? Translation = null, string? Reason = null);
 internal sealed record AlbumBindingSnapshot(string? TrackId, LyricsBinding? Binding, bool Ambiguous, string? Origin);
 

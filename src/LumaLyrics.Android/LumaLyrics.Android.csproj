@@ -5,8 +5,8 @@
     <SupportedOSPlatformVersion>29</SupportedOSPlatformVersion>
     <ApplicationId>com.lumalyrics.android</ApplicationId>
     <ApplicationTitle>Luma Lyrics</ApplicationTitle>
-    <ApplicationDisplayVersion>1.3.39</ApplicationDisplayVersion>
-    <ApplicationVersion>40</ApplicationVersion>
+    <ApplicationDisplayVersion>1.3.40</ApplicationDisplayVersion>
+    <ApplicationVersion>41</ApplicationVersion>
     <AndroidManifest>AndroidManifest.xml</AndroidManifest>
     <EmbedAssembliesIntoApk>true</EmbedAssembliesIntoApk>
     <PublishTrimmed>false</PublishTrimmed>

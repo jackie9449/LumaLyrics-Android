@@ -117,6 +117,56 @@ public sealed class AlbumSourceApplyTests : IDisposable
     }
 
     [Fact]
+    public async Task ElevenTrackBatchCanUseTranslatedReissueAfterCreditsOnlyDirectory()
+    {
+        var tracks = Enumerable.Range(1,11).Select(i => Song with { Title=$"Fixture song {i}" }).ToArray();
+        int directoryReads=0, placeholders=0;
+        object Row(int i,bool reissue=false) => new {
+            id=(reissue ? 200 : 100)+i, name=tracks[i].Title, artists=new[]{new{name=Song.Artist}},
+            album=new{id=reissue ? 22 : 11,name=reissue ? "Earlier collection" : Song.Album},
+            duration=Song.DurationMs, disc=1, position=i+1 };
+        var handler = new Http(uri =>
+        {
+            if (uri.AbsolutePath=="/api/search/get")
+            {
+                var query=Uri.UnescapeDataString(uri.Query);
+                int i=Array.FindIndex(tracks,t=>query.StartsWith("?s="+t.Title+" ",StringComparison.Ordinal));
+                Assert.InRange(i,0,10);
+                return new { code=200,result=new {songs=i==0 ? new[]{Row(i)} : new[]{Row(i),Row(i,true)}} };
+            }
+            if (uri.AbsolutePath=="/api/album/11")
+            {
+                directoryReads++;
+                return new { code=200,album=new{id=11,name=Song.Album,artist=new{name=Song.Artist},size=11},
+                    songs=Enumerable.Range(0,11).Select(i=>Row(i)).ToArray() };
+            }
+            Assert.Equal("/api/song/lyric",uri.AbsolutePath);
+            long id=long.Parse(uri.Query.Split('&')[0][4..]);
+            if (id is >100 and <200)
+            {
+                placeholders++;
+                return new {code=200,lrc=new {lyric="[00:00.00-1] 作词 : Composer A"}};
+            }
+            return new {code=200,lrc=new {lyric=Raw},tlyric=new {lyric=Chinese}};
+        });
+        using var net = new NetEaseTranslationProvider(handler,TimeSpan.Zero);
+        using var service = new ResilientLyricsProvider(stub,net,preferNetEase:true);
+        var batch = new AlbumSourceApplier(Root,service,lookup);
+        Assert.Single(await net.LookupAsync(tracks[0],default));
+        using var catalog = new AppleAlbumCatalog(new Http(_=>new {resultCount=0,results=Array.Empty<object>()}));
+        var p=repo.UpsertPreference(tracks[0],null,NetEase,NetEase,true,true);
+        var result=await batch.ApplyAlbumBatchAsync(tracks[0],new(p,TranslationOnly),catalog,tracks,default);
+        Assert.Equal((11,1,10,0),(result.Total,result.SeedSkipped,result.Updated,result.Failed));
+        Assert.Equal(1,directoryReads);
+        Assert.Equal(10,placeholders);
+        foreach (var track in tracks.Skip(1))
+        {
+            Assert.Equal(Raw,lyrics.FindReadOnly(track)!.Raw);
+            Assert.NotNull(repo.FindActive(track,Parse(Raw)));
+        }
+    }
+
+    [Fact]
     public async Task BatchLeavesMembershipAndOtherAlbumsIntact()
     {
         var sibling = Song with {Title="Track two"};
@@ -455,6 +505,30 @@ public sealed class AlbumSourceApplyTests : IDisposable
     AlbumWrite Pair(AlbumSourcePreference p,LyricsCandidate candidate,ChineseTranslation translation) =>
         new(Song,Expect(),p.LyricsSource!.Value,LyricsAndTranslation,AlbumApplyOrigin.Batch,candidate,translation,
             repo.FindActive(Song,Parse(candidate.Content))?.Revision,new(p,LyricsAndTranslation));
+
+    [Fact]
+    public void DetailedReasonsPartitionExistingTotals()
+    {
+        var progress = new AlbumSourceProgress(true,"album",NetEase,TranslationOnly,0,5,0,0,0,0,"")
+            .Count(new(NotFound,Reason:"missing-original")).Count(new(NotFound))
+            .Count(new(Mismatch,Reason:"missing-translation")).Count(new(Mismatch,Reason:"translation-incompatible"))
+            .Count(new(QualityRejected));
+        Assert.Equal(5,progress.Processed);
+        Assert.Equal(2,progress.NotFound);
+        Assert.Equal(3,progress.Mismatch);
+        Assert.Equal((1,1,1,1,1),(progress.OtherNotFound,progress.OtherMismatch,progress.MissingOriginal,
+            progress.MissingTranslation,progress.IncompatibleTranslation));
+    }
+
+    [Fact]
+    public async Task TranslationOnlyReusesVerifiedReferenceWithoutSecondLookup()
+    {
+        var result = await Run(Set(),TranslationOnly);
+        Assert.True(result.Updated);
+        Assert.Equal(1,stub.Calls);
+        Assert.Equal(Raw,lyrics.FindReadOnly(Song)!.Raw);
+        Assert.NotNull(repo.FindActive(Song,Parse(Raw)));
+    }
 
     [Fact]
     public void DirectoryIdentityConflictsAndIndependentAttempts()
