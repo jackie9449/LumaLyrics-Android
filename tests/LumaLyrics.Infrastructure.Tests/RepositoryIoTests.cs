@@ -120,7 +120,7 @@ public sealed class RepositoryIoTests : IDisposable
         Assert.Contains("failure",lines[2]);
         Assert.Contains("failure",log.BuildDiagnosticBundle("test summary"));
     }
-    
+
     [Fact]
     public void OrderedRowsOnlyRecreateChangedValuesAndRetainExactOrder()
     {

@@ -86,4 +86,3 @@ public sealed record AlbumOriginalExpectation(LyricsBinding? Binding, string? Ex
 internal sealed record AlbumLookup(AlbumSourceLookupStatus Status, LyricsCandidate? Original = null,
     ChineseTranslation? Translation = null, string? Reason = null);
 internal sealed record AlbumBindingSnapshot(string? TrackId, LyricsBinding? Binding, bool Ambiguous, string? Origin);
-
